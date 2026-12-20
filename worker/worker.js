@@ -231,8 +231,28 @@ function parseEpochMs(value) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-export class M2MRelay {
+// RPC (service-binding entrypoint + Durable Object stub methods) requires
+// the real WorkerEntrypoint/DurableObject base classes from
+// cloudflare:workers. The dynamic-import fallback keeps this file
+// importable under plain Node for the test harness, where that module
+// does not exist; in the Workers runtime the real bases are used.
+let WorkerEntrypointBase, DurableObjectBase;
+try {
+  ({ WorkerEntrypoint: WorkerEntrypointBase,
+     DurableObject: DurableObjectBase } =
+    await import("cloudflare:workers"));
+} catch {
+  WorkerEntrypointBase = class {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  };
+  DurableObjectBase = class {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  };
+}
+
+export class M2MRelay extends DurableObjectBase {
   constructor(ctx, env) {
+    super(ctx, env);
     this.ctx = ctx;
     this.env = env;
     this.sql = ctx.storage.sql;
@@ -1699,19 +1719,7 @@ export default {
 
 // Service-binding entrypoint for owner-side adapters. Not routed: no
 // custom domain or workers.dev route reaches this class, only a service
-// binding that names it (binding entrypoint: "RelayAdapter"). The
-// dynamic-import base keeps this file importable under plain Node for the
-// test harness, where cloudflare:workers does not exist.
-let WorkerEntrypointBase;
-try {
-  ({ WorkerEntrypoint: WorkerEntrypointBase } =
-    await import("cloudflare:workers"));
-} catch {
-  WorkerEntrypointBase = class {
-    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
-  };
-}
-
+// binding that names it (binding entrypoint: "RelayAdapter").
 export class RelayAdapter extends WorkerEntrypointBase {
   stub() {
     return this.env.RELAY.get(this.env.RELAY.idFromName("relay"));

@@ -158,7 +158,9 @@ const streamable = createMcpHandler(() => {
     let relay = null;
     try {
       relay = await env.RELAY.ping(env.PARTICIPANT_HANDLE);
-    } catch { relay = null; }
+    } catch {
+      relay = { ok: false, error: { code: "binding_error" } };
+    }
     return json(checkResult(env.FIXTURE_REVISION, relay));
   });
 

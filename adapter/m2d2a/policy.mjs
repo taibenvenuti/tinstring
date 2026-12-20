@@ -19,5 +19,9 @@ export function checkResult(revision, relay) {
     relay_connected: relay?.ok === true,
     participant: relay?.participant ?? null,
     participant_enrolled: relay?.ok === true,
+    // Distinguishes a thrown ping (binding/entrypoint/RPC failure) from
+    // a relay that answered but does not enrol the participant.
+    relay_error: relay?.ok === true ? null
+      : (relay?.error?.code ?? "binding_error"),
   };
 }
