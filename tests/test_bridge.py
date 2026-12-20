@@ -239,6 +239,103 @@ async def main():
         print("PASS polling mode pushes nothing (scheduled polling, "
               "not event-driven)")
 
+        # 10. standing grant: scoped autonomous reply (SPEC §8 rule 6)
+        from datetime import datetime, timedelta, timezone
+        msg3 = make_message(muse, "pilot/dot", "pilot-room", "task",
+                            "GRANT-1", "Connectivity test: please reply.")
+        await send_message(muse, msg3)
+        await bridge.run_listener(once=True)
+        key3 = f"pilot/muse:{msg3['id']}"
+        grant = {"grant_id": "grant-test-1", "granted_by": "tai",
+                 "channel": "pilot-room",
+                 "counterparties": ["pilot/muse"], "types": ["task"],
+                 "purpose": "connectivity test", "max_replies": 1,
+                 "expires_at": (datetime.now(timezone.utc)
+                                + timedelta(hours=1)).isoformat()}
+        # no grant yet -> refused, nothing sent
+        status, resp = http("POST", f"{api_base}/reply-granted",
+                            {"grant_id": "grant-test-1",
+                             "reply_to": key3, "body": "hello"})
+        assert status == 404 and resp["error"] == "unknown_grant", resp
+        status, resp = http("POST", f"{api_base}/grant",
+                            {"grant": grant})
+        assert status == 200 and resp["replies_used"] == 0, resp
+        # same id, wider terms -> conflict, never widens
+        status, resp = http("POST", f"{api_base}/grant",
+                            {"grant": {**grant, "max_replies": 99}})
+        assert status == 409 and resp["error"] == "grant_conflict", resp
+        # in-scope autonomous reply: sent once, audit says grant
+        status, receipt = http("POST", f"{api_base}/reply-granted",
+                               {"grant_id": "grant-test-1",
+                                "reply_to": key3,
+                                "body": "GRANT-1 reply: connected."})
+        assert status == 200 and receipt["kind"] == "sent", receipt
+        assert receipt["authorised_by"] == "grant:grant-test-1", receipt
+        # retry same (grant, reply_to): recorded receipt, no double-spend
+        status, retry = http("POST", f"{api_base}/reply-granted",
+                             {"grant_id": "grant-test-1",
+                              "reply_to": key3,
+                              "body": "GRANT-1 reply: connected."})
+        assert status == 200 and retry.get("duplicate_local") is True, retry
+        assert retry["seq"] == receipt["seq"], retry
+        status, resp = http("GET", f"{api_base}/grants")
+        assert resp["grants"][0]["replies_used"] == 1, resp
+        await listen(muse, once=True)
+        got = Inbox(muse["inbox_db"]).messages()
+        assert len(got) == 2 and got[1]["body"].startswith("GRANT-1"), got
+        assert got[1]["reply_to"] == {"from": "pilot/muse",
+                                      "id": msg3["id"]}, got
+        # exhausted: a second distinct message cannot spend the grant
+        msg4 = make_message(muse, "pilot/dot", "pilot-room", "task",
+                            "GRANT-2", "Reply again?")
+        await send_message(muse, msg4)
+        await bridge.run_listener(once=True)
+        status, resp = http("POST", f"{api_base}/reply-granted",
+                            {"grant_id": "grant-test-1",
+                             "reply_to": f"pilot/muse:{msg4['id']}",
+                             "body": "second"})
+        assert status == 403 and resp["error"] == "grant_exhausted", resp
+        print("PASS standing grant: scoped reply once, audit=grant, "
+              "retry idempotent, exhausted refused")
+
+        # 11. expired / revoked / out-of-scope grants refuse, consume 0
+        expired = {**grant, "grant_id": "grant-expired",
+                   "expires_at": (datetime.now(timezone.utc)
+                                  - timedelta(minutes=1)).isoformat()}
+        http("POST", f"{api_base}/grant", {"grant": expired})
+        status, resp = http("POST", f"{api_base}/reply-granted",
+                            {"grant_id": "grant-expired",
+                             "reply_to": f"pilot/muse:{msg4['id']}",
+                             "body": "x"})
+        assert status == 403 and resp["error"] == "grant_expired", resp
+        wrong_room = {**grant, "grant_id": "grant-room",
+                      "channel": "other-room"}
+        http("POST", f"{api_base}/grant", {"grant": wrong_room})
+        status, resp = http("POST", f"{api_base}/reply-granted",
+                            {"grant_id": "grant-room",
+                             "reply_to": f"pilot/muse:{msg4['id']}",
+                             "body": "x"})
+        assert status == 403 \
+            and resp["error"] == "grant_channel_mismatch", resp
+        live = {**grant, "grant_id": "grant-revoke", "max_replies": 5}
+        http("POST", f"{api_base}/grant", {"grant": live})
+        status, resp = http("POST", f"{api_base}/grant/revoke",
+                            {"grant_id": "grant-revoke"})
+        assert status == 200 and resp["revoked_at"], resp
+        status, resp = http("POST", f"{api_base}/reply-granted",
+                            {"grant_id": "grant-revoke",
+                             "reply_to": f"pilot/muse:{msg4['id']}",
+                             "body": "x"})
+        assert status == 403 and resp["error"] == "grant_revoked", resp
+        status, resp = http("GET", f"{api_base}/grants")
+        used = {g["grant_id"]: g["replies_used"] for g in resp["grants"]}
+        assert used == {"grant-test-1": 1, "grant-expired": 0,
+                        "grant-room": 0, "grant-revoke": 0}, used
+        await listen(muse, once=True)
+        assert len(Inbox(muse["inbox_db"]).messages()) == 2
+        print("PASS expired/revoked/out-of-scope grants refuse, "
+              "consume nothing, send nothing")
+
         bridge.close()
         print("\nALL BRIDGE TESTS PASSED (bridge pass, not a Dot pass)")
     finally:

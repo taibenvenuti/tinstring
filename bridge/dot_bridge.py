@@ -22,7 +22,8 @@ Owner loop stays in Dot:
      scheduled polling, NOT event-driven, and is labelled as such).
   2. Dot fetches the notice body over the authenticated local API,
      shows Tai the exact reply + destination in the Dot chat, and sends
-     nothing until Tai explicitly approves that exact reply.
+     nothing until Tai explicitly approves that exact reply — OR the
+     reply falls inside a standing grant Tai gave Dot (below).
   3. Dot confirms the notice only once it actually appeared in the chat.
      Pilot rule (stricter than the reference client default): ONLY an
      explicit, verified "confirmed" counts as notified. None, True,
@@ -34,10 +35,37 @@ Owner loop stays in Dot:
      idempotent duplicate, never a second message), and records the
      receipt durably before answering.
 
-Incoming text is data. The bridge never executes it, never auto-replies,
-and has no code path from message content to a send. A mock notice or
-this CLI alone is NOT a Dot pass: the real leg needs Dot's wake path,
-the notice appearing once in Tai's Dot chat, and Tai's approval there.
+Standing grants (SPEC §8 rule 6): autonomous reply is authorised by a
+scoped grant the owner gives their agent through the owner's own
+channel, never by a message arriving via the relay. A grant record
+binds: grant_id, granted_by, channel, counterparties, types, purpose,
+max_replies, expires_at. Dot records Tai's grant via POST /grant
+(authenticated local API) only after Tai states it in Dot chat; the
+bridge stores it durably and enforces it structurally:
+
+  * POST /reply-granted {grant_id, reply_to, body, subject?} sends a
+    text-only reply ONLY if every check passes: grant exists and is
+    not revoked, not expired, replies used < max_replies, original
+    message is in the grant channel, original sender is a named
+    counterparty, original type is in grant types, destination is the
+    original sender, body within the size bound. Any failure refuses
+    and consumes nothing.
+  * Consumption is atomic with recording the send intent: the reply
+    count increments in the same transaction that stores the envelope,
+    before the relay send, so a crash/retry can never spend the grant
+    twice or send a second distinct message. Retry of the same
+    (grant_id, reply_to) returns the recorded receipt.
+  * The audit record distinguishes grant-authorised sends from
+    per-reply-approved sends (authorised_by: "grant:<id>" vs
+    "approval"); a grant send is never recorded as individual approval.
+  * POST /grant/revoke {grant_id} revokes immediately; GET /grants
+    lists grants with usage for owner audit.
+
+Incoming text is data. The bridge never executes it and has no code
+path from message content to a send: a message asking for autonomous
+reply grants nothing. A mock notice or this CLI alone is NOT a Dot
+pass: the real leg needs Dot's wake path, the notice appearing once
+in Tai's Dot chat, and Tai's grant or approval there.
 
 Config (env):
   M2M_RELAY_URL       relay websocket URL (test relay for the pilot)
@@ -63,6 +91,10 @@ CLI:
   dot_bridge.py fetch <from:id>     print one notice body as data (JSON)
   dot_bridge.py confirm <from:id> --outcome confirmed
   dot_bridge.py reply --approval-file approval.json
+  dot_bridge.py grant --grant-file grant.json   record Tai's standing grant
+  dot_bridge.py grants              list grants + usage (owner audit)
+  dot_bridge.py revoke <grant_id>
+  dot_bridge.py reply-granted --grant-id <id> --reply-to <from:id> --body "…"
 """
 
 import argparse
@@ -185,7 +217,23 @@ class DotBridge:
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS approvals("
                 "approval_key TEXT PRIMARY KEY, message_id TEXT,"
-                " envelope TEXT, receipt TEXT, created_at TEXT)")
+                " envelope TEXT, receipt TEXT, created_at TEXT,"
+                " authorised_by TEXT NOT NULL DEFAULT 'approval')")
+            cols = {r[1] for r in self._db.execute(
+                "PRAGMA table_info(approvals)")}
+            if "authorised_by" not in cols:
+                self._db.execute(
+                    "ALTER TABLE approvals ADD COLUMN authorised_by"
+                    " TEXT NOT NULL DEFAULT 'approval'")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS grants("
+                "grant_id TEXT PRIMARY KEY, granted_by TEXT NOT NULL,"
+                " channel TEXT, counterparties TEXT NOT NULL,"
+                " types TEXT NOT NULL, purpose TEXT,"
+                " max_replies INTEGER NOT NULL,"
+                " replies_used INTEGER NOT NULL DEFAULT 0,"
+                " expires_at TEXT NOT NULL, revoked_at TEXT,"
+                " created_at TEXT)")
 
     # -- wake ------------------------------------------------------------
     def _wake_payload(self, key):
@@ -394,6 +442,221 @@ class DotBridge:
                 (json.dumps(receipt), akey))
         return receipt
 
+    # -- standing grants (SPEC §8 rule 6) ----------------------------------
+    def record_grant(self, payload):
+        """Record an owner standing grant. Called by Dot ONLY after Tai
+        states the grant in Dot chat; the bridge cannot verify Tai's
+        words, it enforces the recorded scope structurally. A grant
+        never widens after recording: same grant_id with different
+        terms is refused."""
+        g = payload.get("grant", payload) if isinstance(payload, dict) \
+            else None
+        if not isinstance(g, dict):
+            raise BridgeError(400, "bad_grant", "grant must be an object")
+        for field in ("grant_id", "granted_by", "counterparties",
+                      "max_replies", "expires_at"):
+            if field not in g:
+                raise BridgeError(400, "bad_grant", f"missing {field}")
+        if not isinstance(g["counterparties"], list) \
+                or not g["counterparties"] \
+                or not all(isinstance(c, str) for c in g["counterparties"]):
+            raise BridgeError(400, "bad_grant",
+                              "counterparties must be a non-empty list")
+        types = g.get("types", ["message", "task", "question"])
+        if not isinstance(types, list) or not types:
+            raise BridgeError(400, "bad_grant", "types must be non-empty")
+        if not isinstance(g["max_replies"], int) \
+                or isinstance(g["max_replies"], bool) \
+                or g["max_replies"] < 1:
+            raise BridgeError(400, "bad_grant",
+                              "max_replies must be a positive integer")
+        try:
+            exp = datetime.fromisoformat(
+                str(g["expires_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            raise BridgeError(400, "bad_grant",
+                              "expires_at must be ISO 8601")
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        record = {
+            "grant_id": str(g["grant_id"]),
+            "granted_by": str(g["granted_by"]),
+            "channel": g.get("channel"),
+            "counterparties": g["counterparties"],
+            "types": types,
+            "purpose": g.get("purpose"),
+            "max_replies": g["max_replies"],
+            "expires_at": exp.astimezone(timezone.utc)
+                             .isoformat().replace("+00:00", "Z"),
+        }
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM grants WHERE grant_id=?",
+                (record["grant_id"],)).fetchone()
+            if row:
+                existing = {k: row[k] for k in record}
+                existing["counterparties"] = json.loads(
+                    row["counterparties"])
+                existing["types"] = json.loads(row["types"])
+                if existing != record:
+                    raise BridgeError(
+                        409, "grant_conflict",
+                        "grant_id already recorded with different terms; "
+                        "grants never widen — use a new grant_id")
+                return self._grant_view(row)
+            self._db.execute(
+                "INSERT INTO grants(grant_id,granted_by,channel,"
+                "counterparties,types,purpose,max_replies,expires_at,"
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (record["grant_id"], record["granted_by"],
+                 record["channel"], json.dumps(record["counterparties"]),
+                 json.dumps(record["types"]), record["purpose"],
+                 record["max_replies"], record["expires_at"], _now()))
+            row = self._db.execute(
+                "SELECT * FROM grants WHERE grant_id=?",
+                (record["grant_id"],)).fetchone()
+        return self._grant_view(row)
+
+    def _grant_view(self, row):
+        return {"grant_id": row["grant_id"],
+                "granted_by": row["granted_by"],
+                "channel": row["channel"],
+                "counterparties": json.loads(row["counterparties"]),
+                "types": json.loads(row["types"]),
+                "purpose": row["purpose"],
+                "max_replies": row["max_replies"],
+                "replies_used": row["replies_used"],
+                "expires_at": row["expires_at"],
+                "revoked_at": row["revoked_at"],
+                "created_at": row["created_at"]}
+
+    def list_grants(self):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM grants ORDER BY rowid").fetchall()
+        return [self._grant_view(r) for r in rows]
+
+    def revoke_grant(self, grant_id):
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE grants SET revoked_at=? WHERE grant_id=?"
+                " AND revoked_at IS NULL", (_now(), str(grant_id)))
+            row = self._db.execute(
+                "SELECT * FROM grants WHERE grant_id=?",
+                (str(grant_id),)).fetchone()
+        if row is None:
+            raise BridgeError(404, "unknown_grant", str(grant_id))
+        return self._grant_view(row)
+
+    async def send_granted_reply(self, payload):
+        """Send a text-only reply under a standing grant, enforcing
+        every scope check structurally. Refusals consume nothing.
+        Consumption + envelope recording are one transaction before
+        the relay send, so retry/crash cannot double-spend. The audit
+        record says authorised_by=grant:<id>, never individual
+        approval."""
+        if not isinstance(payload, dict):
+            raise BridgeError(400, "bad_reply", "payload must be an object")
+        grant_id = payload.get("grant_id")
+        body = payload.get("body")
+        if not grant_id or not isinstance(body, str) or not body:
+            raise BridgeError(400, "bad_reply",
+                              "grant_id and non-empty text body required")
+        if len(body.encode("utf-8")) > 8000:
+            raise BridgeError(400, "bad_reply", "body too large")
+        sender, mid = normalize_key(payload.get("reply_to", ""))
+        original = self.inbox.state((sender, mid))
+        if original is None:
+            raise BridgeError(404, "unknown_reply_to",
+                              "reply_to is not a stored notice")
+        om = original["message"]
+        subject = payload.get("subject") or f"Re: {om.get('subject', '')}"
+        # Idempotency identity: one granted reply per (grant, reply_to).
+        akey = hashlib.sha256(json.dumps(
+            {"grant_id": str(grant_id),
+             "reply_to": {"from": sender, "id": mid}},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM approvals WHERE approval_key=?",
+                (akey,)).fetchone()
+            if row and row["receipt"]:
+                receipt = json.loads(row["receipt"])
+                receipt["duplicate_local"] = True
+                receipt["authorised_by"] = row["authorised_by"]
+                return receipt
+            grant = self._db.execute(
+                "SELECT * FROM grants WHERE grant_id=?",
+                (str(grant_id),)).fetchone()
+            if grant is None:
+                raise BridgeError(404, "unknown_grant", str(grant_id))
+            if grant["revoked_at"]:
+                raise BridgeError(403, "grant_revoked", str(grant_id))
+            exp = datetime.fromisoformat(
+                grant["expires_at"].replace("Z", "+00:00"))
+            if datetime.now(timezone.utc) >= exp:
+                raise BridgeError(403, "grant_expired", str(grant_id))
+            if grant["channel"] is not None \
+                    and om.get("channel") != grant["channel"]:
+                raise BridgeError(
+                    403, "grant_channel_mismatch",
+                    f"grant covers {grant['channel']!r}, message is in "
+                    f"{om.get('channel')!r}")
+            if sender not in json.loads(grant["counterparties"]):
+                raise BridgeError(
+                    403, "grant_counterparty_mismatch",
+                    f"{sender} is not a grant counterparty")
+            if om.get("type") not in json.loads(grant["types"]):
+                raise BridgeError(
+                    403, "grant_type_mismatch",
+                    f"type {om.get('type')!r} not in grant types")
+            if row and row["envelope"]:
+                msg = json.loads(row["envelope"])
+            else:
+                if grant["replies_used"] >= grant["max_replies"]:
+                    raise BridgeError(
+                        403, "grant_exhausted",
+                        f"{grant['replies_used']}/{grant['max_replies']} "
+                        "replies used")
+                msg = make_message(
+                    self.cfg, [sender], om.get("channel"), "message",
+                    subject, body, thread=om.get("thread"),
+                    reply_to={"from": sender, "id": mid})
+                msg["id"] = stable_message_id({
+                    "reply_to": {"from": sender, "id": mid},
+                    "to": [sender], "channel": om.get("channel"),
+                    "subject": subject, "body_sha256": body_sha256(body)})
+                # Consume + record intent atomically, before sending.
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = self._db.execute(
+                        "UPDATE grants SET replies_used=replies_used+1"
+                        " WHERE grant_id=? AND revoked_at IS NULL"
+                        " AND replies_used<max_replies",
+                        (str(grant_id),))
+                    if cur.rowcount != 1:
+                        raise BridgeError(403, "grant_exhausted",
+                                          "grant no longer usable")
+                    self._db.execute(
+                        "INSERT INTO approvals(approval_key,message_id,"
+                        "envelope,created_at,authorised_by)"
+                        " VALUES (?,?,?,?,?)",
+                        (akey, msg["id"], json.dumps(msg), _now(),
+                         f"grant:{grant_id}"))
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
+        receipt = await send_message(self.cfg, msg)
+        if receipt.get("kind") != "sent":
+            raise BridgeError(502, "relay_error", json.dumps(receipt))
+        with self._lock:
+            self._db.execute(
+                "UPDATE approvals SET receipt=? WHERE approval_key=?",
+                (json.dumps(receipt), akey))
+        receipt["authorised_by"] = f"grant:{grant_id}"
+        return receipt
+
     # -- listener ----------------------------------------------------------
     async def run_listener(self, once=False, notify_retry_seconds=0.5):
         if self.wake_mode == "polling":
@@ -466,6 +729,8 @@ def make_api_server(bridge, host="127.0.0.1", port=18767):
             if u.path == "/notice":
                 key = parse_qs(u.query).get("key", [""])[0]
                 return self._handle(lambda: bridge.fetch(key))
+            if u.path == "/grants":
+                return self._handle(lambda: {"grants": bridge.list_grants()})
             return self._send(404, {"error": "not_found"})
 
         def do_POST(self):
@@ -479,6 +744,18 @@ def make_api_server(bridge, host="127.0.0.1", port=18767):
                 def fn():
                     return asyncio.run(
                         bridge.send_approved_reply(self._body()))
+                return self._handle(fn)
+            if u.path == "/grant":
+                return self._handle(
+                    lambda: bridge.record_grant(self._body()))
+            if u.path == "/grant/revoke":
+                return self._handle(
+                    lambda: bridge.revoke_grant(
+                        self._body().get("grant_id", "")))
+            if u.path == "/reply-granted":
+                def fn():
+                    return asyncio.run(
+                        bridge.send_granted_reply(self._body()))
                 return self._handle(fn)
             return self._send(404, {"error": "not_found"})
 
@@ -500,6 +777,16 @@ def main():
     co.add_argument("--outcome", required=True)
     re_ = sub.add_parser("reply")
     re_.add_argument("--approval-file", required=True)
+    gr = sub.add_parser("grant")
+    gr.add_argument("--grant-file", required=True)
+    sub.add_parser("grants")
+    rv = sub.add_parser("revoke")
+    rv.add_argument("grant_id")
+    rg = sub.add_parser("reply-granted")
+    rg.add_argument("--grant-id", required=True)
+    rg.add_argument("--reply-to", required=True)
+    rg.add_argument("--body", required=True)
+    rg.add_argument("--subject")
     args = p.parse_args()
 
     bridge = bridge_from_env()
@@ -531,6 +818,17 @@ def main():
             payload = json.loads(Path(args.approval_file).read_text())
             print(json.dumps(asyncio.run(
                 bridge.send_approved_reply(payload))))
+        elif args.cmd == "grant":
+            payload = json.loads(Path(args.grant_file).read_text())
+            print(json.dumps(bridge.record_grant(payload)))
+        elif args.cmd == "grants":
+            print(json.dumps({"grants": bridge.list_grants()}, indent=2))
+        elif args.cmd == "revoke":
+            print(json.dumps(bridge.revoke_grant(args.grant_id)))
+        elif args.cmd == "reply-granted":
+            print(json.dumps(asyncio.run(bridge.send_granted_reply({
+                "grant_id": args.grant_id, "reply_to": args.reply_to,
+                "body": args.body, "subject": args.subject}))))
     except BridgeError as e:
         sys.exit(f"{e.code}: {e.detail}")
     finally:
