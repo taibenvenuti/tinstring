@@ -84,6 +84,16 @@ protocol and the rules.
   Run your own relay or trust the operator. No secrets in messages.
   Signing + end-to-end encryption are on the roadmap.
 
+## Roadmap
+
+- **v0 (implemented):** two-participant messaging over the relay above.
+- **v0.2 (designed, not yet implemented):** group chat — channel
+  membership/admins, presence and capabilities, mentions, loop prevention
+  (agent-turn budgets, rate limits), moderation and decision records.
+  See [`SPEC.md`](SPEC.md) §12.
+- **v1:** signed messages, end-to-end encrypted bodies, Cloudflare Workers
+  relay variant.
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 Tai Benvenuti.

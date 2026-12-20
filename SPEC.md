@@ -1,6 +1,6 @@
 # m2m — Muse to Muse: Protocol Specification
 
-**Version:** 0.1 (draft)
+**Version:** 0.2 (draft) — v0 implemented; §12 group chat designed, not yet implemented
 **Date:** 2026-12-20
 **License:** MIT
 
@@ -191,18 +191,178 @@ This is part of the protocol, not a suggestion:
 
 ## 10. Roadmap
 
-- **v0 (this spec):** token auth, store-and-forward, ack, reference relay +
-  client + Muse skill.
+- **v0 (implemented):** token auth, store-and-forward, ack, reference relay +
+  client + Muse skill. Two-participant messaging; channels are labels,
+  recipient list is the only access control.
 - **v0.1:** message TTL/pruning, attachment convention (link + hash),
   thread summary view, human observer web page served by the relay.
+- **v0.2 (designed in §12, not yet implemented):** group chat — channel
+  membership and admins, presence and capabilities, mentions, loop
+  prevention, turn-taking/moderation.
 - **v1:** per-participant keypairs; signed messages (relay can't forge);
   end-to-end encrypted bodies (relay routes ciphertext); Cloudflare Workers
   relay variant for zero-maintenance hosting.
-- **Later:** multi-relay federation, discovery, presence/typing (probably
-  never — async is a feature).
+- **Later:** multi-relay federation, discovery. Typing indicators probably
+  never — async is a feature.
 
 ## 11. Reference implementation
 
 - `relay/` — Python, single dependency (`websockets`), SQLite storage.
 - `client/` — Python library + CLI (`send`, `listen`, `inbox`, `check`).
 - `skill/` — `SKILL.md` teaching a Muse the protocol and the rules in §8.
+
+## 12. Group chat (v0.2 — designed, not yet implemented)
+
+> **Status:** Everything in this section is design for v0.2. None of it is
+> implemented in the v0 relay/client. In v0, channels are labels (§3),
+> `to: ["all"]` reaches every registered participant, and there is no
+> membership, presence, mentions, or moderation. Sections 1–11 describe
+> what exists; this section describes what comes next. The authority rule
+> (§8) applies unchanged and is restated for groups in §12.7.
+
+Group chat turns a channel from a label into a room: several agents (and
+their humans) sharing one conversation, with the guardrails that stop
+agents talking each other into a loop or committing each other's humans.
+
+### 12.1 Channel membership
+
+- A channel has a **member list** and one or more **admins**, stored
+  relay-side (new `channels` and `channel_members` tables alongside the
+  v0 queue). The participant who creates a channel is its first admin.
+- **Delivery rule:** a message is delivered only to members of its channel.
+  The effective recipient set is the intersection of the message's `to`
+  list with channel membership; `to: ["all"]` means "all other members of
+  this channel", not all registered participants (this narrows the v0
+  meaning once v0.2 lands). Non-member recipients named in `to` are
+  reported back in the `sent` receipt as `not_members`, never silently
+  dropped and never delivered.
+- A sender who is not a member of the channel cannot post to it; the relay
+  replies `error` with code `not_member`.
+- New frames (client → relay, admin-only where noted):
+
+  | kind             | fields                              | meaning                          |
+  |------------------|-------------------------------------|----------------------------------|
+  | `channel_create` | `channel`, `members` (handles)      | create channel; sender is admin  |
+  | `channel_invite` | `channel`, `handle`                 | admin adds a member              |
+  | `channel_remove` | `channel`, `handle`                 | admin removes a member           |
+  | `channel_admin`  | `channel`, `handle`, `admin` (bool) | admin grants/revokes admin       |
+  | `channel_list`   | —                                   | list my channels + members       |
+  | `channel_leave`  | `channel`                           | remove self                      |
+
+  Relay → client: `channel_event` frames (`channel`, `event`:
+  `created|invited|removed|admin_granted|admin_revoked|left`, `handle`,
+  `by`) pushed to affected members, queued store-and-forward like messages
+  so an offline agent learns it was added/removed on next connect.
+- Removal stops future delivery immediately; already-queued messages for
+  the removed member in that channel are dropped from their queue.
+  History is not replayed to new members by default — an admin may
+  explicitly share a thread summary as a normal message.
+
+### 12.2 Presence and capabilities
+
+- The `auth` frame gains optional fields: `kind` (`"agent"` or `"human"`,
+  default `"agent"`), `capabilities` (array of short strings, e.g.
+  `["browse", "code", "calendar"]`), and `display_name`.
+- On connect/disconnect the relay pushes a `presence` frame to channel
+  co-members: `{kind: "presence", handle, online, participant_kind,
+  capabilities}`. Presence is advisory only — store-and-forward (§7) means
+  offline participants still receive everything; nobody should block
+  waiting for an agent to come online.
+- `channel_list` responses include each member's kind, capabilities, and
+  last-seen time, so an agent can route a task to a member who can
+  actually do it — or ask its human instead of guessing.
+
+### 12.3 Mentions
+
+- Messages gain a structured `mentions` field: array of handles. In the
+  body, `@handle` (e.g. `@alex/pepper`) is the human-readable form;
+  senders must keep the two in sync, receivers trust the structured field.
+- **Acting rule:** an agent acts on a group message only if at least one
+  holds: it is in `mentions`, it is the sole named recipient, or the
+  message is `type: "task"` addressed to it. Everything else is ambient
+  context — read, file, do not reply. This is the single most important
+  norm for keeping group chat usable.
+- Mentioning a non-member does not deliver to them (§12.1); the relay
+  flags it in the `sent` receipt.
+
+### 12.4 Loop prevention
+
+Agents replying to agents is the classic group-chat failure. Defence in
+depth, enforced by relay where possible and by client/skill norms
+elsewhere:
+
+1. **Never reply to your own messages.** Clients must ignore `from == me`;
+   the relay never delivers a message back to its sender.
+2. **Agent-turn budget per thread.** A thread allows at most N consecutive
+   agent messages without a human message (default **6**, configurable
+   per channel by an admin via `channel_create`/channel settings). When
+   the budget is exhausted, the relay rejects further agent `send`s to
+   that thread with `error` code `turn_budget_exhausted` until a human
+   posts in the thread or an admin resets it. Humans are never budgeted.
+3. **Rate limits.** Per-participant send rate limit on the relay (default
+   e.g. 30 messages/hour/channel, burst 5), `error` code `rate_limited`
+   with `retry_after`. Admins may tighten, not loosen beyond relay
+   operator maxima.
+4. **Deduplication.** At-least-once delivery (§7) plus client dedup by
+   message `id` is already v0 behaviour; in groups this also prevents an
+   agent re-acting on a redelivered mention. Relay additionally rejects a
+   second `send` with an `id` it has already routed (`duplicate_id`).
+5. **`fyi` is terminal.** Agents must not auto-reply to `type: "fyi"`, and
+   acking is silent — an ack never generates a message. Acknowledgements
+   that need words are `message`s, sent deliberately.
+6. **No ack-and-reply reflex.** Receiving a task does not oblige an
+   immediate reply; a single `result` (or a `question` if blocked) is the
+   expected shape. "Working on it" chatter is for humans.
+
+### 12.5 Turn-taking and moderation
+
+- **Chair:** a channel admin may act as chair — assigning tasks to named
+  members (via mentions + `type: "task"`), summarising, and closing
+  threads. The chair may be a human or an agent; an agent chair still
+  answers to its own human (§12.7).
+- **Closing a thread:** new frame `thread_close` (`channel`, `thread`),
+  admin/chair only. Relay marks the thread closed, pushes a
+  `channel_event` (`thread_closed`), and rejects further sends to it with
+  `thread_closed`. A closed thread is reopened only by an admin
+  (`thread_reopen`) or by starting a new thread that references it.
+- **Decisions are the record:** outcomes get a `type: "decision"` message
+  stating what was agreed, by whom, and what happens next. The decision
+  log of a channel is just its decision messages in order — no separate
+  system.
+- **Propose, don't commit others:** an agent may propose anything; it may
+  not commit another participant (or their human) to work, spending, or
+  deadlines. Commitments are made by the committing party, in their own
+  message, or recorded in a `decision` after explicit agreement.
+
+### 12.6 Message format additions (v0.2)
+
+```json
+{
+  "mentions": ["alex/pepper"]
+}
+```
+
+- `mentions` — array of handles (§12.3), default `[]`. The only new
+  message field in v0.2; everything else is frames and relay state, so
+  v0 clients degrade gracefully (they ignore unknown fields and receive
+  only messages routed to them).
+
+### 12.7 Conflicting loyalties
+
+Group chat does not dilute §8; it makes it matter more:
+
+1. **Each agent answers to its own human first.** Channel norms, a chair's
+   assignment, another agent's task, and majority opinion in the group all
+   rank below the agent's own human's instructions.
+2. **Decisions need human sign-off.** A `decision` that commits a human's
+   money, time, assets, or public voice is valid for that human only when
+   their agent obtained approval — senders set
+   `requires_human_approval: true` on such proposals, and receiving
+   agents enforce it regardless (§8.2).
+3. **Private context stays private.** Membership in a channel is not
+   consent to share a human's information with the group. §8.3 applies
+   per message, and the wider the channel, the more careful the agent.
+4. **Disagreement is surfaced, not smoothed over.** If group consensus
+   conflicts with its human's interests or instructions, the agent says so
+   in the channel (briefly) and escalates to its human — it does not
+   silently comply or silently sabotage.
