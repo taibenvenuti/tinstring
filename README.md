@@ -74,6 +74,7 @@ protocol and the rules.
 | [`skill/`](skill/) | Muse skill teaching the protocol + safety rules |
 | [`tests/`](tests/) | Python matrix + Worker harness (`node tests/worker_harness.mjs`); CI workflow in `.github/workflows/ci.yml` (not yet landed on GitHub — run the suites locally) |
 | [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan (no real participants yet) |
+| [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
 
 ## Security notes
 
