@@ -23,6 +23,17 @@
 // stays claimed and keeps its cap slot until it completes, is released
 // by a definitive denial on retry, or ages out (24 h, matching the old
 // idempotency window; sent receipts are kept 7 days).
+//
+// Daily cap accounting is by UTC day of acceptance, not claim: a
+// pending claim resumed on a later UTC day is re-checked against
+// today's cap inside the claim transaction and its reservation moves
+// to today (yesterday's slot is freed) before any send. If today is
+// already full, the stale claim is expired (row deleted) and the
+// retry is denied daily_limit_exceeded — the caller may retry the
+// identical reply on a later day, which then claims fresh. The
+// outgoing ID and envelope `created` instant never change, so a
+// resumed send is still byte-identical and dedupes at the relay if
+// the original attempt was in fact accepted yesterday.
 
 const DAY_MS = 86_400_000;
 export const CLAIM_TTL_MS = DAY_MS;
@@ -95,6 +106,20 @@ export function createLedger({ exec, transaction }) {
           return view(existing, { duplicate: true, repliesToday });
         }
         if (existing?.state === "claimed") {
+          if (existing.day < day) {
+            // Resumed after UTC midnight: the send will be accepted
+            // today, so it must count against today's cap, not
+            // yesterday's reservation.
+            if (repliesToday >= maxPerDay) {
+              exec("DELETE FROM replies WHERE claim_key = ?", claimKey);
+              return { state: "denied", code: "daily_limit_exceeded",
+                       repliesToday, claimExpired: true };
+            }
+            exec("UPDATE replies SET day = ?, updated_at = ? " +
+                 "WHERE claim_key = ?", day, now, claimKey);
+            return view(row(claimKey),
+              { resumed: true, repliesToday: repliesToday + 1 });
+          }
           return view(existing, { resumed: true, repliesToday });
         }
         if (repliesToday >= maxPerDay) {

@@ -3,32 +3,22 @@
 The GitHub App used by Lödra cannot push `.github/workflows/*` changes,
 so this patch is prepared here instead of applied. It adds an `adapter`
 job to `.github/workflows/ci.yml` running the single adapter test
-entrypoint (unit tests + Miniflare worker/issuer/bootstrap checks
-against the real relay Worker + relay harness). No secrets needed.
+entrypoint (unit tests + Miniflare worker/issuer/bootstrap/lost-receipt
+checks against the real relay Worker + relay harness). Dependencies
+install with `npm ci` from the committed
+`adapter/m2d2a/package-lock.json`. No secrets needed.
 
-Apply by adding this job under `jobs:` in `.github/workflows/ci.yml`
-(or `git apply` the diff below):
-
-```yaml
-  adapter:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      # Grant/ledger/policy unit tests, Miniflare worker + issuer +
-      # bootstrap checks (real relay worker.js, no stub, no secrets),
-      # and the relay harness.
-      - run: cd adapter && npm test
-```
-
-Equivalent diff:
+Save the diff below to a file and `git apply` it from the repo root
+(verified with `git apply --check` against the current
+`.github/workflows/ci.yml`), or add the `adapter` job under `jobs:`
+by hand:
 
 ```diff
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -35,3 +35,13 @@ jobs:
+@@ -35,3 +35,16 @@ jobs:
+       # Hosted rollout/hibernation still needs a wrangler smoke test.
        - run: node --check worker/worker.js
        - run: node tests/worker_harness.mjs
 +
@@ -40,7 +30,8 @@ Equivalent diff:
 +        with:
 +          node-version: "22"
 +      # Grant/ledger/policy unit tests, Miniflare worker + issuer +
-+      # bootstrap checks (real relay worker.js, no stub, no secrets),
-+      # and the relay harness.
++      # bootstrap + lost-receipt checks (real relay worker.js, no
++      # stub, no secrets), and the relay harness. Dependencies are
++      # installed with npm ci from the committed package-lock.json.
 +      - run: cd adapter && npm test
 ```

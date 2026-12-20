@@ -114,6 +114,63 @@ test("definitive denial releases the cap slot; sent never releases", () => {
     { claimKey: claimArgs("b").claimKey }).state, "sent");
 });
 
+test("claim resumed after UTC midnight counts against today", () => {
+  const ledger = makeLedger();
+  const beforeMidnight = Date.parse("2026-12-20T23:59:00Z");
+  const afterMidnight = Date.parse("2026-12-21T00:01:00Z");
+  const first = ledger.claim(claimArgs("late",
+    { maxPerDay: 2, now: beforeMidnight }));
+  assert.equal(first.state, "claimed");
+  assert.equal(ledger.countToday(beforeMidnight), 1);
+  // One other reply already accepted today; cap is 2.
+  ledger.claim(claimArgs("today one",
+    { maxPerDay: 2, now: afterMidnight }));
+  const resumed = ledger.claim(claimArgs("late",
+    { maxPerDay: 2, now: afterMidnight + 1000 }));
+  assert.equal(resumed.state, "claimed");
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.outgoingId, first.outgoingId);
+  assert.equal(resumed.envelopeCreated, first.envelopeCreated);
+  assert.equal(resumed.repliesToday, 2);
+  assert.equal(ledger.countToday(afterMidnight), 2);
+  assert.equal(ledger.countToday(beforeMidnight), 0); // yesterday freed
+  // Today is now full: a further distinct claim is denied.
+  assert.equal(ledger.claim(claimArgs("one too many",
+    { maxPerDay: 2, now: afterMidnight + 2000 })).code,
+    "daily_limit_exceeded");
+});
+
+test("stale claim resumed into a full today is denied and expired", () => {
+  const ledger = makeLedger();
+  const beforeMidnight = Date.parse("2026-12-20T23:59:00Z");
+  const afterMidnight = Date.parse("2026-12-21T00:01:00Z");
+  ledger.claim(claimArgs("late", { maxPerDay: 1, now: beforeMidnight }));
+  ledger.claim(claimArgs("today", { maxPerDay: 1, now: afterMidnight }));
+  const resumed = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: afterMidnight + 1000 }));
+  assert.equal(resumed.state, "denied");
+  assert.equal(resumed.code, "daily_limit_exceeded");
+  assert.equal(resumed.claimExpired, true);
+  assert.equal(ledger.countToday(afterMidnight), 1);
+  // Expired, not wedged: next day the identical reply claims fresh.
+  const nextDay = Date.parse("2026-12-22T00:01:00Z");
+  const fresh = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: nextDay }));
+  assert.equal(fresh.state, "claimed");
+  assert.equal(fresh.resumed, false);
+});
+
+test("same-day resume does not re-check or double-count the cap", () => {
+  const ledger = makeLedger();
+  ledger.claim(claimArgs("only", { maxPerDay: 1 }));
+  const resumed = ledger.claim(claimArgs("only",
+    { maxPerDay: 1, now: NOW + 60_000 }));
+  assert.equal(resumed.state, "claimed");
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.repliesToday, 1);
+  assert.equal(ledger.countToday(NOW), 1);
+});
+
 test("stale claims age out; cap resets next UTC day", () => {
   const ledger = makeLedger();
   ledger.claim(claimArgs("old", { maxPerDay: 1 }));

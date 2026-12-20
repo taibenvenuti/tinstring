@@ -95,6 +95,11 @@ fixes a stable outgoing envelope ID; if the Worker crashes after the
 relay accepted a reply but before the receipt was stored, retrying
 the identical reply resumes the same claim and re-sends the
 byte-identical envelope, which the relay dedupes on `(sender, id)`.
+The cap counts replies by UTC day of acceptance: a pending claim
+resumed after UTC midnight is re-checked against the new day's cap
+and its reservation moves to that day before sending; if the new day
+is already full, the stale claim expires and the retry is denied
+`daily_limit_exceeded` (retrying on a later day claims fresh).
 Outcomes are reported distinctly — denied, sent with receipt, or
 `outcome_unknown` (retry the identical reply; never alter body or
 target). Every attempt is also audited in the `AUDIT_KV` namespace
@@ -179,12 +184,16 @@ and a Google account.
 cd adapter && npm test
 ```
 
-That single entrypoint runs the grant/ledger/policy unit tests, the
-Miniflare worker + issuer + bootstrap checks (against the real relay
-`worker.js`, never a stub; bootstrap asserts sign-in shows the owner
-ID, issues no access, and replies deny `replies_disabled` while
-inbox/check work), and the relay harness. No Cloudflare account or
-secrets needed.
+That single entrypoint installs dependencies with `npm ci` from the
+committed `m2d2a/package-lock.json`, then runs the
+grant/ledger/policy unit tests, the Miniflare worker + issuer +
+bootstrap + lost-receipt checks (against the real relay `worker.js`,
+never a stub; bootstrap asserts sign-in shows the owner ID, issues
+no access, and replies deny `replies_disabled` while inbox/check
+work; lost-receipt drives `m2m_reply` through an actual relay
+acceptance whose receipt is dropped, then verifies the identical
+retry dedupes to exactly one copy with the stored receipt), and the
+relay harness. No Cloudflare account or secrets needed.
 
 CI note: `.github/workflows/ci.yml` does not run the adapter suites
 yet. The exact workflow patch is prepared in
