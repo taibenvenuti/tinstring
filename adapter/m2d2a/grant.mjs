@@ -22,13 +22,14 @@
 //   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working
 //   GRANT_MAX_REPLIES_PER_DAY daily reply cap (UTC day), default 10
 //   GRANT_MAX_BODY_CHARS      reply body cap, default 4000
-//   GRANT_PARTICIPANT_GUID    optional pin: the relay-reported GUID
-//                             for PARTICIPANT_HANDLE (from ping) must
-//                             match, else deny guid_mismatch
-//   GRANT_COUNTERPARTY_GUID   optional pin: the relay-reported GUID
-//                             for GRANT_COUNTERPARTY (from lookup's
-//                             from_guid) must match, else deny
-//                             guid_mismatch
+//   GRANT_PARTICIPANT_GUID    optional pin: passed into every relay
+//                             RPC; the relay enforces it inside the
+//                             operation, else deny guid_mismatch
+//   GRANT_COUNTERPARTY_GUID   optional pin: lookup enforces it
+//                             against the sender GUID captured at
+//                             acceptance, send against the current
+//                             counterparty GUID at the insert
+//                             boundary; mismatch denies guid_mismatch
 //
 // Handles are `<user>/<type>/<instance>` (tai/dot/1, tai/muse/1);
 // display names ("Törla") are mutable labels for chat surfaces only

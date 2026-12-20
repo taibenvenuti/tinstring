@@ -106,6 +106,24 @@ clients a `wss://` URL.
   before starting the relay. Do not remove-then-re-add in separate
   edits: that is a deprovisioning and strips memberships/queue. A
   pure display-name change is just an enrolled `display_name` update.
+  Renames are resolved against the identity registry before anything
+  moves: if the destination handle is occupied by a different guid
+  (or a different token without same-guid proof — same guid with a
+  new token is rotation and is allowed), a destination tombstone guid
+  differs, or the source guids conflict, the rename is rejected
+  whole (logged) — no migration, no tombstone, both handles keep
+  their own enrolment. A guid the relay generated and persisted
+  travels with an explicit rename; it is never silently re-minted.
+  The whole identity sync is one DB transaction, so a failure leaves
+  registry, memberships, queued mail and enrolment unchanged.
+- Message frames (live and queued replay) carry `from_guid` +
+  `from_display_name` next to the scoped key. `from_guid` is the
+  sender's guid pinned at acceptance (`messages.sender_guid`, relay
+  metadata — not an envelope field), so a later rename or a different
+  identity re-holding the sender handle cannot rewrite who sent a
+  queued message; only pre-column rows resolve through the registry.
+  Existing stores gain the column on startup, backfilled from the
+  registry by sender handle (best-effort for historical rows).
 - Add/remove a participant: edit `participants.json` — no restart needed.
   The file is reloaded when its mtime changes (checked on auth, every
   frame, and before every outbound push/replay item). Rotating a token

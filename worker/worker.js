@@ -37,11 +37,18 @@
 //   IDENTITY_RENAMES  optional JSON {"old/handle": {"handle":
 //                     "new/handle", "display_name": "Name",
 //                     "guid": "<optional uuid>"}} applied idempotently
-//                     whenever config changes: the credential entry is
-//                     rekeyed to the new handle (token hash preserved),
-//                     membership/delivery rows migrate, and the old
-//                     handle is tombstoned in the identity registry
-//                     (see SPEC identity section).
+//                     whenever config changes: both identities are
+//                     resolved first (config guid, registry guid,
+//                     rename guid must agree); a destination occupied
+//                     by a different identity (different guid, or
+//                     different credentials without a matching guid)
+//                     rejects the rename with no state change. An
+//                     accepted rename rekeys the credential entry
+//                     (token hash preserved; a relay-generated source
+//                     guid travels with it), migrates
+//                     membership/delivery rows, and tombstones the
+//                     old handle — all in one transaction (see SPEC
+//                     identity section).
 //   RATE_PER_HOUR     send rate limit per participant (default 30)
 //   RATE_BURST        token-bucket capacity (default 5)
 //   RETENTION_DAYS    prune bodies this long after final ack (default 30)
@@ -197,40 +204,98 @@ function parseIdentityRenames(raw) {
   return ordered;
 }
 
-// Rekey credential entries for renames. Token hash and identity_type are
-// preserved; an entry already enrolled under the new handle wins, with
-// guid/display_name filled from the old entry / rename when absent.
-function applyRenamesToEntries(entries, renames) {
+// Plan renames against config entries + identity-registry rows,
+// resolving BOTH identities before anything mutates. A rename is
+// accepted only when every known guid agrees: source entry guid,
+// source registry guid (a relay-generated guid lives only there and
+// must travel with the rename), rename guid, destination entry guid
+// and destination registry guid. An occupied destination — an active
+// entry with different credentials and no matching guid, a retired
+// tombstone of another identity, a registry row of another identity —
+// rejects the rename outright: entries, membership and queued mail
+// stay exactly as they were, so room access can never transfer to a
+// different identity by renaming onto its handle. The one occupied-
+// destination case that proceeds is provably the same identity:
+// same guid (token rotation) or same credential hash.
+// Returns {entries, accepted: [{from, to, guid, display_name}],
+// rejected: [{from, to}]}; `entries` is a working copy — the caller
+// commits DB changes in one transaction and only then adopts it.
+function planRenames(rawEntries, renames, rows) {
+  const entries = new Map(
+    [...rawEntries].map(([h, e]) => [h, { ...e }]));
+  const plannedRows = new Map(
+    [...rows].map(([h, r]) => [h, { ...r }]));
+  const accepted = [];
+  const rejected = [];
+  const knownGuids = (...guids) =>
+    [...new Set(guids.filter(Boolean))];
   for (const rename of renames) {
-    const oldEntry = entries.get(rename.from);
-    const newEntry = entries.get(rename.to);
-    if (oldEntry && !oldEntry.retired) {
-      if (newEntry && !newEntry.retired) {
-        newEntry.guid ??= oldEntry.guid ?? rename.guid;
-        newEntry.display_name ??=
-          rename.display_name ?? oldEntry.display_name;
+    const srcEntry = entries.get(rename.from) ?? null;
+    const dstEntry = entries.get(rename.to) ?? null;
+    const srcRow = plannedRows.get(rename.from) ?? null;
+    const dstRow = plannedRows.get(rename.to) ?? null;
+    const srcGuids = knownGuids(
+      srcEntry?.guid, srcRow?.guid, rename.guid);
+    const dstGuids = knownGuids(dstEntry?.guid, dstRow?.guid);
+    const srcGuid = srcGuids.length === 1 ? srcGuids[0] : null;
+    const dstGuid = dstGuids.length === 1 ? dstGuids[0] : null;
+    let conflict =
+      srcGuids.length > 1 || dstGuids.length > 1 ||
+      (srcGuid !== null && dstGuid !== null && srcGuid !== dstGuid) ||
+      srcEntry?.retired === true;
+    if (!conflict && dstEntry && !dstEntry.retired) {
+      if (srcEntry && !srcEntry.retired) {
+        // Occupied destination: same identity only if the guid is
+        // known to match or the credential is the source's own.
+        conflict = !(srcGuid !== null && srcGuid === dstGuid) &&
+          dstEntry.token_sha256 !== srcEntry.token_sha256;
       } else {
-        entries.set(rename.to, {
-          ...oldEntry,
-          guid: oldEntry.guid ?? rename.guid,
-          display_name: rename.display_name ?? oldEntry.display_name,
-        });
+        // Config already rekeyed (source entry gone): leftover rows
+        // may migrate only to the provably same identity.
+        conflict = !(srcGuid !== null && srcGuid === dstGuid);
       }
-      entries.delete(rename.from);
-    } else if (newEntry && !newEntry.retired) {
-      newEntry.guid ??= rename.guid;
-      newEntry.display_name ??= rename.display_name;
     }
+    if (!conflict && (dstEntry?.retired || dstRow?.retired)) {
+      // Destination is a tombstone: resurrecting it needs the source
+      // to BE that identity, guid known and equal.
+      conflict = !(srcGuid !== null && srcGuid === dstGuid);
+    }
+    if (!conflict && !dstEntry && dstRow && srcGuid === null) {
+      // Destination handle has a registry identity but the source
+      // identity is unknown: adopting its guid would transfer the
+      // source's state to whoever that row was.
+      conflict = true;
+    }
+    if (conflict) {
+      rejected.push({ from: rename.from, to: rename.to });
+      continue;
+    }
+    // Accepted. The persisted source guid wins; a destination guid
+    // only fills in when the source has none anywhere; a fresh guid
+    // is minted once and shared by destination + tombstone.
+    const guid = srcGuid ?? dstGuid ?? crypto.randomUUID();
+    const display = dstEntry?.display_name ?? rename.display_name ??
+      srcEntry?.display_name ?? srcRow?.display_name ?? null;
+    if (srcEntry && !srcEntry.retired) entries.delete(rename.from);
+    if (dstEntry && !dstEntry.retired) {
+      entries.set(rename.to,
+        { ...dstEntry, guid, display_name: display });
+    } else if (srcEntry && !srcEntry.retired) {
+      entries.set(rename.to,
+        { ...srcEntry, guid, display_name: display });
+    } else if (dstEntry?.retired) {
+      entries.delete(rename.to);
+    }
+    if (entries.has(rename.to)) {
+      plannedRows.set(rename.to, {
+        handle: rename.to, guid, display_name: display,
+        retired: 0, updated_at: dstRow?.updated_at ?? 0,
+      });
+    }
+    accepted.push({ from: rename.from, to: rename.to, guid,
+                    display_name: display });
   }
-  // A guid injected by a rename may duplicate another entry's guid:
-  // first claim wins, the injected duplicate is dropped (the registry
-  // then supplies/generates that entry's guid).
-  const claimed = new Set();
-  for (const entry of entries.values()) {
-    if (!entry.guid) continue;
-    if (claimed.has(entry.guid)) entry.guid = null;
-    else claimed.add(entry.guid);
-  }
+  return { entries, accepted, rejected };
 }
 
 async function sha256Hex(text) {
@@ -480,6 +545,7 @@ export class M2MRelay extends DurableObjectBase {
         id TEXT NOT NULL,
         sender TEXT NOT NULL,
         sender_identity TEXT NOT NULL DEFAULT 'agent',
+        sender_guid TEXT,
         channel TEXT,
         thread TEXT,
         payload TEXT,
@@ -560,6 +626,7 @@ export class M2MRelay extends DurableObjectBase {
       }
       this.createCoreTables();
       this.ensureChannelBudgetColumn();
+      this.ensureSenderGuidColumn();
       this.migrateLegacyArchives();
       this.normalizeAckedAt();
       return;
@@ -576,6 +643,7 @@ export class M2MRelay extends DurableObjectBase {
     }
     this.createCoreTables();
     this.ensureChannelBudgetColumn();
+    this.ensureSenderGuidColumn();
     // Rebuild a TEXT acked_at column (daaff4f) as INTEGER, preserving the
     // original ack instant; then merge/drop any plaintext archives a
     // predecessor migration left behind. Both steps are idempotent:
@@ -792,6 +860,27 @@ export class M2MRelay extends DurableObjectBase {
 
   // -- config ---------------------------------------------------------------
 
+  // sender_guid: the sender identity GUID captured at acceptance, so
+  // historical messages keep pinning to who sent them even if the
+  // handle is later renamed/re-held. Added to predecessor DBs here;
+  // NULLs backfill best-effort from the identity registry (the best
+  // available record for pre-column messages).
+  ensureSenderGuidColumn() {
+    const cols = this.tableCols("messages");
+    if (!cols.includes("sender_guid")) {
+      this.sql.exec(
+        "ALTER TABLE messages ADD COLUMN sender_guid TEXT");
+    }
+    this.ensureIdentityTable();
+    this.sql.exec(
+      `UPDATE messages SET sender_guid =
+         (SELECT guid FROM identity_registry
+          WHERE handle = messages.sender)
+       WHERE sender_guid IS NULL
+         AND EXISTS (SELECT 1 FROM identity_registry
+                     WHERE handle = messages.sender)`);
+  }
+
   ensureChannelBudgetColumn() {
     const cols = this.sql.exec("PRAGMA table_info(channels)").toArray();
     if (!cols.some((c) => c.name === "agent_turn_budget")) {
@@ -919,21 +1008,44 @@ export class M2MRelay extends DurableObjectBase {
     if (membershipChanged) this.bumpMembership();
   }
 
+  // Run fn in one DO SQLite transaction. transactionSync is the
+  // Workers API; the Node harness supplies an equivalent. Without
+  // either (plain import), run directly — identity sync is then
+  // best-effort atomic, never worse than before.
+  inTransaction(fn) {
+    const tx = this.ctx?.storage?.transactionSync;
+    if (typeof tx === "function") return tx.call(this.ctx.storage, fn);
+    return fn();
+  }
+
   syncIdentity(raw, renamesRaw) {
-    const entries = parseParticipantEntries(raw);
+    const rawEntries = parseParticipantEntries(raw);
     const renames = parseIdentityRenames(renamesRaw);
-    applyRenamesToEntries(entries, renames);
     this.ensureIdentityTable();
     const rows = new Map(this.sql.exec(
       "SELECT handle, guid, display_name, retired, updated_at " +
       "FROM identity_registry").toArray().map((r) => [r.handle, r]));
 
+    // Resolve renames first, against config + registry, before any
+    // mutation: a conflicting destination rejects that rename with
+    // entries/membership/queued mail untouched (planRenames).
+    const plan = planRenames(rawEntries, renames, rows);
+    const entries = plan.entries;
+    for (const r of plan.rejected) {
+      console.error(
+        `m2m identity rename rejected (conflicting destination): ` +
+        `${r.from} -> ${r.to}`);
+    }
+
     // Tombstone block: re-enrolling a retired handle with a different
     // or absent guid does not resurrect it; the same guid resurrects
     // only if no other active handle currently holds that guid.
+    // Accepted rename destinations are exempt: planRenames already
+    // proved the destination identity is the source identity.
+    const renameDestinations = new Set(plan.accepted.map((r) => r.to));
     const blocked = new Set();
     for (const [handle, entry] of entries) {
-      if (entry.retired) continue;
+      if (entry.retired || renameDestinations.has(handle)) continue;
       const row = rows.get(handle);
       if (!row?.retired) continue;
       const heldElsewhere = [...rows.values()].some((r) =>
@@ -941,32 +1053,28 @@ export class M2MRelay extends DurableObjectBase {
       if (entry.guid !== row.guid || heldElsewhere) blocked.add(handle);
     }
 
-    // Migrations: explicit renames, plus guid-preserving handle changes
-    // in PARTICIPANTS alone (new handle enrolled with a guid the
-    // registry knows under an absent old handle).
-    const tombstonePairs = renames.map(
+    // Migrations: accepted explicit renames, plus guid-preserving
+    // handle changes in PARTICIPANTS alone (new handle enrolled with
+    // a guid the registry knows under an absent old handle — the
+    // destination entry IS that identity, so no transfer occurs).
+    const migrations = plan.accepted.map(
       (r) => ({ from: r.from, to: r.to, guid: r.guid,
                 display_name: r.display_name }));
-    for (const rename of renames) {
-      if (!blocked.has(rename.to)) {
-        this.migrateHandleRows(rename.from, rename.to);
-      }
-    }
     for (const [handle, entry] of entries) {
       if (entry.retired || !entry.guid || blocked.has(handle)) continue;
       for (const row of [...rows.values()]) {
         if (row.guid === entry.guid && row.handle !== handle &&
-            !entries.has(row.handle)) {
-          this.migrateHandleRows(row.handle, handle);
-          tombstonePairs.push({ from: row.handle, to: handle,
-                                guid: entry.guid, display_name: null });
+            !entries.has(row.handle) &&
+            !migrations.some((m) => m.from === row.handle)) {
+          migrations.push({ from: row.handle, to: handle,
+                            guid: entry.guid, display_name: null });
         }
       }
     }
 
-    // Seed active entries: enrolled guid wins, else the registry guid
-    // for this handle, else generate+persist one. Enrolled display
-    // name is authoritative (removing it clears the registry name).
+    // Resolve effective participants without writing: enrolled guid
+    // wins, else the registry guid for this handle, else generate
+    // one (persisted in the transaction below).
     const effective = new Map();
     const claimed = new Map();  // guid -> handle
     for (const [handle, entry] of entries) {
@@ -976,36 +1084,48 @@ export class M2MRelay extends DurableObjectBase {
       if (claimed.has(guid)) continue;  // later duplicate guid ignored
       claimed.set(guid, handle);
       effective.set(handle, { ...entry, guid, retired: false });
-      this.writeIdentity(rows, handle, guid, entry.display_name, false);
     }
 
-    // Seed retired tombstones from config (no token needed). An
-    // existing registry guid for the handle is kept on conflict.
-    for (const [handle, entry] of entries) {
-      if (!entry.retired || effective.has(handle)) continue;
-      const existing = rows.get(handle);
-      const guid = existing?.guid ?? entry.guid ?? crypto.randomUUID();
-      if (claimed.has(guid) && claimed.get(guid) !== handle) continue;
-      this.writeIdentity(rows, handle, guid,
-        entry.display_name ?? existing?.display_name ?? null, true);
-    }
-
-    // Tombstone rename sources (old handle stays reserved for this
-    // guid; auth as the old handle is rejected because it is no longer
-    // an effective participant).
-    for (const pair of tombstonePairs) {
-      if (effective.has(pair.from)) continue;
-      const guid = effective.get(pair.to)?.guid ??
-        rows.get(pair.from)?.guid ?? pair.guid ?? crypto.randomUUID();
-      const display = rows.get(pair.from)?.display_name ??
-        pair.display_name ??
-        effective.get(pair.to)?.display_name ?? null;
-      this.writeIdentity(rows, pair.from, guid, display, true);
-    }
+    // Commit everything — row migrations, registry seeding,
+    // tombstones — in ONE transaction. A failure anywhere rolls the
+    // whole sync back: both identities keep their prior state, and
+    // participants() keeps serving the last good config. In-memory
+    // state is adopted only after the commit succeeds.
+    const rowsWork = new Map(
+      [...rows].map(([h, r]) => [h, { ...r }]));
+    this.inTransaction(() => {
+      for (const m of migrations) {
+        if (!blocked.has(m.to)) this.migrateHandleRows(m.from, m.to);
+      }
+      for (const [handle, entry] of effective) {
+        this.writeIdentity(rowsWork, handle, entry.guid,
+          entry.display_name, false);
+      }
+      // Retired tombstones from config (no token needed). An
+      // existing registry guid for the handle is kept on conflict.
+      for (const [handle, entry] of entries) {
+        if (!entry.retired || effective.has(handle)) continue;
+        const existing = rowsWork.get(handle);
+        const guid = existing?.guid ?? entry.guid ?? crypto.randomUUID();
+        if (claimed.has(guid) && claimed.get(guid) !== handle) continue;
+        this.writeIdentity(rowsWork, handle, guid,
+          entry.display_name ?? existing?.display_name ?? null, true);
+      }
+      // Tombstone rename sources with the SAME guid that travelled
+      // to the destination (old handle stays reserved for this
+      // identity; auth as it is rejected as not enrolled).
+      for (const m of migrations) {
+        if (effective.has(m.from)) continue;
+        const display = rowsWork.get(m.from)?.display_name ??
+          m.display_name ??
+          effective.get(m.to)?.display_name ?? null;
+        this.writeIdentity(rowsWork, m.from, m.guid, display, true);
+      }
+    });
 
     this._participants = effective;
-    this._identityRows = rows;
-    this._configNonEmpty = entries.size > 0;
+    this._identityRows = rowsWork;
+    this._configNonEmpty = rawEntries.size > 0;
   }
 
   // Resolve guid + display name for a handle (enrolled, historical, or
@@ -1337,7 +1457,9 @@ export class M2MRelay extends DurableObjectBase {
     return this.send(ws, result.receipt);
   }
 
-  async routeCore(handle, identity, msg) {
+  async routeCore(handle, identity, msg, expect = null) {
+    const earlyPinError = this.adapterPinError(handle, expect, msg);
+    if (earlyPinError) return { error: earlyPinError };
     this.reconcileDeprovisioned();
     await this.prune();
     const { envelope, code, detail } = canonicalize(msg, handle);
@@ -1454,14 +1576,24 @@ export class M2MRelay extends DurableObjectBase {
         extra: { retry_after: retryAfter } } };
     }
 
+    // GUID pins re-checked at the write boundary (no awaits between
+    // here and the insert): an identity swapped since any earlier
+    // check cannot get a message accepted under the pinned grant.
+    const pinError = this.adapterPinError(handle, expect, envelope);
+    if (pinError) return { error: pinError };
+
     // No awaits from here to the receipt: insert + deliveries + live push
-    // are atomic with respect to other frames in this DO.
+    // are atomic with respect to other frames in this DO. sender_guid
+    // captures the sender identity at acceptance for historical pins.
     this.sql.exec(
       `INSERT INTO messages
-         (id, sender, sender_identity, channel, thread, payload, recipients,
-          received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      envelope.id, handle, identity, envelope.channel, envelope.thread,
+         (id, sender, sender_identity, sender_guid, channel, thread,
+          payload, recipients, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      envelope.id, handle, identity,
+      this.participants().get(handle)?.guid ??
+        this.identityFor(handle).guid,
+      envelope.channel, envelope.thread,
       canonicalJson, JSON.stringify(recipients), Date.now());
     const seq = this.sql.exec("SELECT last_insert_rowid() AS seq")
       .toArray()[0].seq;
@@ -1541,6 +1673,7 @@ export class M2MRelay extends DurableObjectBase {
   queuedFor(handle) {
     const rows = this.sql.exec(
       `SELECT m.seq AS seq, m.sender AS sender, m.id AS id,
+              m.sender_guid AS sender_guid,
               m.channel AS channel, m.payload AS payload
        FROM deliveries d JOIN messages m ON m.seq = d.message_seq
        WHERE d.recipient = ? AND d.acked_at IS NULL AND m.payload IS NOT NULL
@@ -1551,6 +1684,7 @@ export class M2MRelay extends DurableObjectBase {
         out.push({
           message: JSON.parse(r.payload), seq: r.seq, channel: r.channel,
           key: { from: r.sender, id: r.id },
+          from_guid: r.sender_guid ?? null,
         });
       } catch { /* skip unparseable legacy payload */ }
     }
@@ -1694,17 +1828,105 @@ export class M2MRelay extends DurableObjectBase {
   // on every call, so removing a handle from PARTICIPANTS revokes adapter
   // access immediately, exactly as it closes websockets. Results are
   // plain objects: {ok:true, ...} or {ok:false, error:{code, detail}}.
+  //
+  // GUID pins: callers may pass expect = {participant_guid,
+  // counterparty_handle, counterparty_guid}. Pins are enforced HERE,
+  // inside the operation (for send, again at the insert boundary in
+  // routeCore), never by a separate earlier ping/lookup — an identity
+  // swapped between check and operation fails closed with
+  // guid_mismatch. Historical messages pin to sender_guid captured
+  // at acceptance, not to whoever holds the sender handle today.
 
   adapterEnrolled(handle) {
     return isHandle(handle) ? this.participants().get(handle) ?? null : null;
   }
 
-  adapterDenied(handle) {
+  adapterDenied(handle, code = "not_enrolled", detail = null) {
     return { ok: false,
              participant: typeof handle === "string" ? handle : null,
              enrolled: false,
-             error: { code: "not_enrolled",
-               detail: "participant is not enrolled on this relay" } };
+             error: { code,
+               detail: detail ??
+                 "participant is not enrolled on this relay" } };
+  }
+
+  // Normalise an expect object; malformed pins fail closed (returned
+  // as {error}) rather than being silently dropped.
+  adapterExpect(expect) {
+    if (expect === null || expect === undefined) return {};
+    if (!isObject(expect)) return { error: true };
+    const out = {};
+    for (const field of ["participant_guid", "counterparty_guid"]) {
+      const v = expect[field];
+      if (v === null || v === undefined) continue;
+      const guid = normalizeGuid(v);
+      if (!guid) return { error: true };
+      out[field] = guid;
+    }
+    if (expect.counterparty_handle !== null &&
+        expect.counterparty_handle !== undefined) {
+      if (!isHandle(expect.counterparty_handle)) return { error: true };
+      out.counterparty_handle = expect.counterparty_handle;
+    }
+    return out;
+  }
+
+  // Pin check for an operation by `handle`. `envelope` (send only)
+  // scopes the counterparty pin to messages actually addressed to
+  // the pinned counterparty. Returns an error object or null.
+  adapterPinError(handle, expect, envelope = null) {
+    const exp = this.adapterExpect(expect);
+    if (exp.error) {
+      return { code: "guid_mismatch",
+               detail: "malformed GUID pin in adapter expectation" };
+    }
+    if (exp.participant_guid) {
+      const enrolled = this.adapterEnrolled(handle);
+      if (!enrolled || enrolled.guid !== exp.participant_guid) {
+        return { code: "guid_mismatch",
+                 detail: "participant GUID does not match the " +
+                   "pinned GUID; refusing (the handle may have " +
+                   "been re-enrolled to a different agent)" };
+      }
+    }
+    if (exp.counterparty_guid) {
+      const cp = exp.counterparty_handle;
+      const addressed = !envelope || !cp ||
+        (Array.isArray(envelope.to) && envelope.to.includes(cp));
+      if (addressed) {
+        const current = cp ? this.adapterEnrolled(cp) : null;
+        if (!current || current.guid !== exp.counterparty_guid) {
+          return { code: "guid_mismatch",
+                   detail: "counterparty GUID does not match the " +
+                     "pinned GUID; refusing (the handle may have " +
+                     "been re-enrolled to a different agent)" };
+        }
+      }
+    }
+    return null;
+  }
+
+  // Gate one adapter operation: enrolment + participant pin, checked
+  // together at operation time. Returns {enrolled} or {denial}.
+  adapterGate(handle, expect) {
+    if (this.adapterExpect(expect).error) {
+      return { denial: this.adapterDenied(handle, "guid_mismatch",
+        "malformed GUID pin in adapter expectation") };
+    }
+    const enrolled = this.adapterEnrolled(handle);
+    if (!enrolled) return { denial: this.adapterDenied(handle) };
+    // Participant pin only here; the counterparty pin is scoped to
+    // the operation (lookup: stored sender_guid; send: addressed
+    // recipient's current guid) by the caller / routeCore.
+    const pinError = this.adapterPinError(handle, {
+      participant_guid: isObject(expect)
+        ? expect.participant_guid : undefined,
+    });
+    if (pinError) {
+      return { denial: this.adapterDenied(
+        handle, pinError.code, pinError.detail) };
+    }
+    return { enrolled };
   }
 
   // Identity for adapter surfaces: enrolled/registry guid+display,
@@ -1713,9 +1935,9 @@ export class M2MRelay extends DurableObjectBase {
     return this.identityFor(handle, this.onlineInfo(handle).display_name);
   }
 
-  async adapterPing(handle) {
-    const enrolled = this.adapterEnrolled(handle);
-    if (!enrolled) return this.adapterDenied(handle);
+  async adapterPing(handle, expect = null) {
+    const { enrolled, denial } = this.adapterGate(handle, expect);
+    if (denial) return denial;
     return { ok: true, participant: handle, guid: enrolled.guid,
              display_name: this.senderIdentity(handle).display_name,
              identity_type: enrolled.identity_type, enrolled: true };
@@ -1725,8 +1947,9 @@ export class M2MRelay extends DurableObjectBase {
   // consume: rows stay pending until adapterAck, so a crashed poller
   // re-reads rather than loses messages. Room messages are released only
   // while the participant is still a member, as on websocket reconnect.
-  async adapterInbox(handle) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
+  async adapterInbox(handle, expect = null) {
+    const { denial } = this.adapterGate(handle, expect);
+    if (denial) return denial;
     this.reconcileDeprovisioned();
     await this.prune();
     const senders = new Map();
@@ -1739,14 +1962,17 @@ export class M2MRelay extends DurableObjectBase {
         }
         const sender = senders.get(item.key.from);
         return { key: item.key, seq: item.seq, message: item.message,
-                 from_guid: sender.guid,
+                 // Historical pin: GUID captured at acceptance;
+                 // registry resolution only for pre-column rows.
+                 from_guid: item.from_guid ?? sender.guid,
                  from_display_name: sender.display_name };
       });
     return { ok: true, participant: handle, messages };
   }
 
-  async adapterAck(handle, deliveries) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
+  async adapterAck(handle, deliveries, expect = null) {
+    const { denial } = this.adapterGate(handle, expect);
+    if (denial) return denial;
     if (!Array.isArray(deliveries) || deliveries.length > MAX_ACK_IDS ||
         !deliveries.every((d) => isObject(d) &&
           Object.keys(d).sort().join(",") === "from,id" &&
@@ -1764,8 +1990,9 @@ export class M2MRelay extends DurableObjectBase {
   // already acked), so an adapter can verify a reply target before
   // sending. Messages not addressed to the participant are reported as
   // not found, never leaked.
-  async adapterLookup(handle, key) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
+  async adapterLookup(handle, key, expect = null) {
+    const { denial } = this.adapterGate(handle, expect);
+    if (denial) return denial;
     if (!isObject(key) || !isHandle(key.from) ||
         typeof key.id !== "string" || !ULID_RE.test(key.id)) {
       return { ok: false, error: { code: "bad_message",
@@ -1773,6 +2000,7 @@ export class M2MRelay extends DurableObjectBase {
     }
     const row = this.sql.exec(
       `SELECT m.seq AS seq, m.channel AS channel, m.thread AS thread,
+              m.sender_guid AS sender_guid,
               m.payload AS payload, m.recipients AS recipients,
               m.received_at AS received_at
        FROM messages m
@@ -1796,13 +2024,26 @@ export class M2MRelay extends DurableObjectBase {
     if (row.payload != null) {
       try { envelope = JSON.parse(row.payload); } catch { /* pruned/legacy */ }
     }
+    // Counterparty pin against the sender GUID captured at
+    // acceptance — not whoever holds key.from today.
+    const exp = this.adapterExpect(expect);
+    const fromGuid = row.sender_guid ??
+      this.senderIdentity(key.from).guid;
+    if (exp.counterparty_guid &&
+        (!exp.counterparty_handle ||
+         exp.counterparty_handle === key.from) &&
+        fromGuid !== exp.counterparty_guid) {
+      return this.adapterDenied(handle, "guid_mismatch",
+        "sender GUID captured at acceptance does not match the " +
+        "pinned counterparty GUID; refusing");
+    }
     return { ok: true, participant: handle, found: true, message: {
       key: { from: key.from, id: key.id },
       seq: row.seq,
       channel: row.channel,
       thread: row.thread,
       from: key.from,
-      from_guid: this.senderIdentity(key.from).guid,
+      from_guid: fromGuid,
       from_display_name: this.senderIdentity(key.from).display_name,
       to: recipients,
       type: envelope?.type ?? null,
@@ -1821,10 +2062,15 @@ export class M2MRelay extends DurableObjectBase {
 
   // Send one envelope as the participant, through the same canonicalize /
   // membership / turn-budget / rate-limit path as a websocket send.
-  async adapterSend(handle, msg) {
-    const enrolled = this.adapterEnrolled(handle);
-    if (!enrolled) return this.adapterDenied(handle);
-    const result = await this.routeCore(handle, enrolled.identity_type, msg);
+  async adapterSend(handle, msg, expect = null) {
+    const { enrolled, denial } = this.adapterGate(handle, expect);
+    if (denial) return denial;
+    const pinError = this.adapterPinError(handle, expect, msg);
+    if (pinError) {
+      return this.adapterDenied(handle, pinError.code, pinError.detail);
+    }
+    const result = await this.routeCore(
+      handle, enrolled.identity_type, msg, expect);
     if (result.error) return { ok: false, error: result.error };
     return { ok: true, participant: handle, receipt: result.receipt };
   }
@@ -2179,15 +2425,19 @@ export class RelayAdapter extends WorkerEntrypointBase {
   stub() {
     return this.env.RELAY.get(this.env.RELAY.idFromName("relay"));
   }
-  async ping(participant) { return this.stub().adapterPing(participant); }
-  async inbox(participant) { return this.stub().adapterInbox(participant); }
-  async ack(participant, deliveries) {
-    return this.stub().adapterAck(participant, deliveries);
+  async ping(participant, expect) {
+    return this.stub().adapterPing(participant, expect);
   }
-  async lookup(participant, key) {
-    return this.stub().adapterLookup(participant, key);
+  async inbox(participant, expect) {
+    return this.stub().adapterInbox(participant, expect);
   }
-  async send(participant, message) {
-    return this.stub().adapterSend(participant, message);
+  async ack(participant, deliveries, expect) {
+    return this.stub().adapterAck(participant, deliveries, expect);
+  }
+  async lookup(participant, key, expect) {
+    return this.stub().adapterLookup(participant, key, expect);
+  }
+  async send(participant, message, expect) {
+    return this.stub().adapterSend(participant, message, expect);
   }
 }

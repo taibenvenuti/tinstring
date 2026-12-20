@@ -36,7 +36,16 @@ Config (env):
                       same edit: membership/deliveries migrate and the
                       old handle is tombstoned. IDENTITY_RENAMES /
                       M2M_IDENTITY_RENAMES (JSON, same shape as the
-                      Worker relay) is also honoured.
+                      Worker relay) is also honoured. A rename is
+                      resolved against the identity registry before
+                      anything moves: if the destination is occupied
+                      by a different guid (or a different token without
+                      same-guid proof), a tombstone guid differs, or
+                      the source guids conflict, the rename is rejected
+                      whole — no migration, no tombstone, both handles
+                      keep their own enrolment. A persisted (registry)
+                      source guid travels to the destination; a new
+                      guid is minted only when none is known.
   M2M_TOKENS          alternative inline config, comma-separated handle:token
                       pairs (hashed in memory, identity_type "agent"; prefer
                       the file)
@@ -268,50 +277,21 @@ def parse_identity_renames(raw):
     return ordered
 
 
-def apply_renames(active, retired, renames):
-    """Rekey credential entries for renames, preserving token hash and
-    identity_type; an entry already under the new handle wins, with
-    guid/display_name filled from the old entry / rename when absent."""
-    for rename in renames:
-        old_entry = active.get(rename["from"])
-        new_entry = active.get(rename["to"])
-        if old_entry is not None:
-            if new_entry is not None:
-                new_entry["guid"] = new_entry["guid"] or old_entry["guid"] \
-                    or rename["guid"]
-                new_entry["display_name"] = new_entry["display_name"] \
-                    or rename["display_name"] or old_entry["display_name"]
-            else:
-                moved = dict(old_entry)
-                moved["guid"] = old_entry["guid"] or rename["guid"]
-                moved["display_name"] = rename["display_name"] \
-                    or old_entry["display_name"]
-                active[rename["to"]] = moved
-                retired.pop(rename["to"], None)
-            del active[rename["from"]]
-        elif new_entry is not None:
-            new_entry["guid"] = new_entry["guid"] or rename["guid"]
-            new_entry["display_name"] = new_entry["display_name"] \
-                or rename["display_name"]
-    # A guid injected by a rename may duplicate another entry's guid:
-    # first claim wins, the injected duplicate is dropped.
-    claimed = set()
-    for entry in list(active.values()) + list(retired.values()):
-        if not entry["guid"]:
-            continue
-        if entry["guid"] in claimed:
-            entry["guid"] = None
-        else:
-            claimed.add(entry["guid"])
+def _copy_entries(entries):
+    return {handle: dict(entry) for handle, entry in entries.items()}
 
 
 class Participants:
     """Participants from M2M_TOKENS (fixed) or a JSON file (mtime-reloaded).
 
-    `current` holds active entries only; tombstones live in
-    `retired_entries`. IDENTITY_RENAMES (or M2M_IDENTITY_RENAMES) is
-    applied to the parsed config before removed/revoked are computed,
-    so a rename never looks like a deprovisioning.
+    `raw_current` / `raw_retired_entries` hold the parsed config exactly
+    as enrolled — IDENTITY_RENAMES is NOT applied here. Renames are
+    resolved by Relay.sync_identity() against the identity registry,
+    because only the registry can prove whether a rename destination
+    is the same identity or a different one occupying the handle.
+    `current` / `retired_entries` hold the effective entries after that
+    resolution (initially a copy of the raw config, replaced by the
+    first sync); auth and routing read the effective entries only.
     """
 
     def __init__(self):
@@ -322,21 +302,23 @@ class Participants:
             or os.environ.get("IDENTITY_RENAMES"))
         inline = os.environ.get("M2M_TOKENS", "").strip()
         if inline:
-            self.current, self.retired_entries = {}, {}
+            self.raw_current, self.raw_retired_entries = {}, {}
             for pair in inline.split(","):
                 handle, _, token = pair.partition(":")
                 handle = handle.strip()
                 if valid_handle(handle) and token.strip():
-                    self.current[handle] = {
+                    self.raw_current[handle] = {
                         "token_sha256": sha256_hex(token.strip()),
                         "identity_type": "agent", "guid": None,
                         "display_name": None, "retired": False}
-            apply_renames(self.current, self.retired_entries, self.renames)
         else:
             self.path = os.environ.get("M2M_PARTICIPANTS", "participants.json")
-            self.current, self.retired_entries = self._read()
+            self.raw_current, self.raw_retired_entries = self._read()
             self.stamp = self._stat()
-        self.config_nonempty = bool(self.current or self.retired_entries)
+        self.current = _copy_entries(self.raw_current)
+        self.retired_entries = _copy_entries(self.raw_retired_entries)
+        self.config_nonempty = bool(self.raw_current
+                                    or self.raw_retired_entries)
 
     def _stat(self):
         try:
@@ -346,16 +328,20 @@ class Participants:
             return None
 
     def _read(self):
+        """Parsed config as enrolled; renames deliberately unapplied."""
         with open(self.path) as f:
-            active, retired = parse_participants_detailed(json.load(f))
-        apply_renames(active, retired, self.renames)
-        return active, retired
+            return parse_participants_detailed(json.load(f))
 
     def reload_if_changed(self):
-        """Return (removed_handles, revoked_handles) or None if unchanged.
+        """Swap in a changed config file's raw entries; return True.
 
-        Revoked = removed or token hash changed. A broken new file keeps the
-        old config (logged), rather than locking everyone out.
+        Returns None when the file is unchanged, or when the new file
+        is broken (the last good config keeps serving, logged, rather
+        than locking everyone out). Effective entries are untouched
+        here: Relay._reload_sync() resolves renames via sync_identity()
+        and only then diffs effective entries for removed/revoked, so
+        a rejected rename never looks like a deprovisioning and an
+        accepted one never revokes the destination.
         """
         if self.path is None:
             return None
@@ -364,21 +350,14 @@ class Participants:
             return None
         self.stamp = stamp
         try:
-            new = self._read()
+            new, new_retired = self._read()
         except Exception as exc:  # keep serving with the last good config
             print(f"m2m relay: participants reload failed, keeping old: {exc}",
                   file=sys.stderr, flush=True)
             return None
-        new, new_retired = new
-        removed = [h for h in self.current if h not in new]
-        revoked = removed + [h for h in new
-                             if h in self.current
-                             and new[h]["token_sha256"]
-                             != self.current[h]["token_sha256"]]
-        self.current, self.retired_entries = new, new_retired
+        self.raw_current, self.raw_retired_entries = new, new_retired
         self.config_nonempty = bool(new or new_retired)
-        return removed, revoked
-
+        return True
 
 # --------------------------------------------------------------------------
 # Store
@@ -392,6 +371,7 @@ CREATE TABLE IF NOT EXISTS messages (
     channel TEXT,
     thread TEXT,
     sender_type TEXT NOT NULL DEFAULT 'agent',
+    sender_guid TEXT,
     envelope TEXT,
     envelope_hash TEXT NOT NULL,
     receipt TEXT NOT NULL,
@@ -478,7 +458,35 @@ class Store:
         # normalize timestamps on every start; both are idempotent.
         self._merge_archives()
         self._normalize_timestamps()
+        self._ensure_sender_guid()
         self.db.commit()
+
+    def _ensure_sender_guid(self):
+        """Add messages.sender_guid to a pre-existing store and backfill.
+
+        sender_guid pins the sender's GUID at acceptance time (relay
+        metadata, never an envelope field), so a later rename or a
+        different identity re-holding the sender handle cannot rewrite
+        who sent a queued message. The backfill from the identity
+        registry by sender handle runs only when the column is first
+        added: it is best-effort for historical rows (the registry
+        shows whoever holds the handle at upgrade time), and rows that
+        stay NULL resolve through the registry at read time instead of
+        being pinned late to a possibly different holder.
+        """
+        if not self._cols("messages") \
+                or "sender_guid" in self._cols("messages"):
+            return
+        self.db.execute(
+            "ALTER TABLE messages ADD COLUMN sender_guid TEXT")
+        if self._cols("identity_registry"):
+            self.db.execute(
+                "UPDATE messages SET sender_guid = ("
+                "  SELECT guid FROM identity_registry"
+                "  WHERE handle = messages.sender)"
+                " WHERE sender_guid IS NULL AND EXISTS ("
+                "  SELECT 1 FROM identity_registry"
+                "  WHERE handle = messages.sender)")
 
     def _migrate_legacy(self, _fail_after=None):
         """Migrate the v0 schema in ONE transaction.
@@ -734,8 +742,8 @@ class Store:
                             "CREATE TABLE messages"))
                 keep = [c for c in cols if c in (
                     "seq", "sender", "id", "channel", "thread", "sender_type",
-                    "envelope", "envelope_hash", "receipt", "created_at",
-                    "pruned")]
+                    "sender_guid", "envelope", "envelope_hash", "receipt",
+                    "created_at", "pruned")]
                 for row in self.db.execute(
                         "SELECT * FROM messages_rebuild_tmp").fetchall():
                     values = [parse_epoch(row[c]) or 0.0
@@ -806,8 +814,8 @@ class Store:
     def migrate_handle(self, old_handle, new_handle):
         """Move membership/delivery rows to the new handle (rename).
         Historical message sender/recipients are NOT rewritten: delivery
-        identity (from, id) stays as sent; sender guid/display resolve
-        through the registry. Idempotent; caller commits."""
+        identity (from, id) stays as sent and sender_guid stays pinned
+        to whoever sent it. Idempotent; caller commits."""
         if old_handle == new_handle:
             return
         membership_changed = False
@@ -851,14 +859,19 @@ class Store:
             (sender, msg_id)).fetchone()
 
     def insert(self, envelope, sender_type, recipients, queued_for,
-               unknown, not_members):
+               unknown, not_members, sender_guid=None):
+        """Record an accepted message. sender_guid is the sender's GUID
+        pinned at acceptance (relay metadata; the envelope and its
+        canonical hash are unchanged). None only for callers that do
+        not know it — reads then fall back to the registry."""
         env_json = canonical_json(envelope)
         cur = self.db.execute(
             "INSERT INTO messages (sender,id,channel,thread,sender_type,"
-            "envelope,envelope_hash,receipt,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            "sender_guid,envelope,envelope_hash,receipt,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (envelope["from"], envelope["id"], envelope["channel"],
-             envelope["thread"], sender_type, env_json, sha256_hex(env_json),
-             "{}", time.time()))
+             envelope["thread"], sender_type, sender_guid, env_json,
+             sha256_hex(env_json), "{}", time.time()))
         seq = cur.lastrowid
         receipt = {"kind": "sent",
                    "key": {"from": envelope["from"], "id": envelope["id"]},
@@ -877,13 +890,18 @@ class Store:
 
     def queued_for(self, handle):
         rows = self.db.execute(
-            """SELECT m.seq, m.sender, m.id, m.channel, m.envelope
+            """SELECT m.seq, m.sender, m.id, m.channel, m.envelope,
+                      COALESCE(m.sender_guid, ir.guid) AS from_guid
                FROM deliveries d JOIN messages m ON m.seq = d.seq
+               LEFT JOIN identity_registry ir ON ir.handle = m.sender
                WHERE d.recipient=? AND d.acked_at IS NULL
                  AND m.envelope IS NOT NULL
                ORDER BY m.seq""", (handle,)).fetchall()
+        # from_guid is the GUID pinned at acceptance; the registry is
+        # consulted only for rows that predate the column (NULL).
         return [{"seq": r["seq"], "channel": r["channel"],
                  "key": {"from": r["sender"], "id": r["id"]},
+                 "from_guid": r["from_guid"],
                  "message": json.loads(r["envelope"])} for r in rows]
 
     def ack(self, handle, keys):
@@ -1216,61 +1234,292 @@ class Relay:
         return entry["identity_type"] if entry else None
 
     def sync_identity(self):
-        """Seed the identity registry from enrolment and apply renames.
+        """Resolve enrolment + renames against the registry, atomically.
 
-        Mirrors the Worker relay: enrolled guid wins, else the registry
-        guid for the handle, else generate+persist one; enrolled
-        display_name is authoritative (removing it clears the registry
-        name); retired entries and rename sources are tombstoned;
-        re-enrolling a tombstoned handle with a different/absent guid
-        is blocked (removed from `current`), the same guid resurrects
-        only if no other active handle holds it. Explicit
-        IDENTITY_RENAMES and guid-preserving handle changes in the
-        participants file both migrate membership/delivery rows.
+        The GUID is the immutable identity; the handle is where it
+        currently lives and display_name is a mutable label. Both
+        identities in a rename are resolved BEFORE anything mutates:
+
+        * source identity: source config guid, source registry guid
+          and the rename's guid must all agree when present;
+        * destination identity: destination config guid and registry
+          guid (active row or retired tombstone) must agree with the
+          source when present.
+
+        A rename is rejected whole — no membership/delivery migration,
+        no tombstone, effective entries unchanged, so the source stays
+        enrolled under its old handle and an occupied destination
+        keeps its own credentials — when the destination is occupied
+        by an active entry with a different known GUID, or with a
+        different token hash without same-GUID proof (same known GUID
+        with a different token is token rotation and is allowed), when
+        a destination tombstone GUID differs, or when the source GUIDs
+        conflict. With the source entry absent (config already
+        rekeyed) leftover rows migrate only when the source registry
+        GUID equals the destination's resolved GUID; an unknown source
+        GUID never migrates into an occupied destination. A persisted
+        registry source GUID travels to the destination (and its
+        tombstone); a GUID is minted only when none is known anywhere.
+
+        Guid-preserving participants-file renames (new handle enrolled
+        with a GUID known under an absent old handle) migrate the same
+        way; if the old handle still has an active entry, nothing
+        migrates — that is explicit-rename territory. Re-enrolling a
+        tombstoned handle with a different/absent guid is blocked
+        (removed from the effective entries); the same guid resurrects
+        it only if no other active handle holds that guid.
+
+        The whole DB mutation runs in one transaction; effective
+        in-memory entries, the registry cache and per-handle state are
+        replaced only after a successful commit, so a failure leaves
+        registry, membership, deliveries and entries unchanged.
         Returns (blocked_handles, migrated_source_handles).
         """
-        entries = self.participants.current
-        retired_entries = getattr(self.participants, "retired_entries", {})
+        raw_active = getattr(self.participants, "raw_current", None)
+        if raw_active is None:  # participants-like object without raw
+            raw_active = self.participants.current
+        raw_retired = getattr(self.participants, "raw_retired_entries",
+                              None)
+        if raw_retired is None:
+            raw_retired = getattr(self.participants, "retired_entries", {})
         renames = getattr(self.participants, "renames", [])
-        rows = self.store.identity_rows()
 
+        db = self.store.db
+        begun = False
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            begun = True
+            plan = self._plan_identity(raw_active, raw_retired, renames)
+            for source, target in plan["migrations"]:
+                self.store.migrate_handle(source, target)
+            # write_identity compares against the pre-sync DB rows, so
+            # a planned row that already carries the new values in the
+            # resolution view still gets written when the DB differs.
+            db_rows = {handle: dict(row)
+                       for handle, row in plan["db_rows"].items()}
+            for handle, guid, display, retired in plan["writes"]:
+                self.store.write_identity(db_rows, handle, guid, display,
+                                          retired)
+            db.execute("COMMIT")
+        except Exception:
+            if begun:  # never roll back a caller's transaction
+                try:
+                    db.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise
+
+        # Committed: only now do in-memory entries/state change.
+        self.participants.current = plan["effective"]
+        self.participants.retired_entries = plan["effective_retired"]
+        if not hasattr(self.participants, "raw_current"):
+            self.participants.raw_current = _copy_entries(raw_active)
+            self.participants.raw_retired_entries = _copy_entries(
+                raw_retired)
+        self._identity_rows = db_rows
+        for source, target in plan["migrations"]:
+            if source in self.buckets and target not in self.buckets:
+                self.buckets[target] = self.buckets.pop(source)
+            else:
+                self.buckets.pop(source, None)
+            if source in self.meta and target not in self.meta:
+                self.meta[target] = self.meta.pop(source)
+        for source, target, reason in plan["rejected"]:
+            print(f"m2m relay: identity rename {source} -> {target} "
+                  f"rejected ({reason}); both handles keep their own "
+                  f"enrolment, nothing migrated",
+                  file=sys.stderr, flush=True)
+        return plan["blocked"], plan["migrated"]
+
+    def _plan_identity(self, raw_active, raw_retired, renames):
+        """Pure resolution plan for sync_identity (no DB/in-memory
+        mutation): effective entries, migrations and registry writes,
+        decided from the raw config + registry snapshot alone."""
+        entries = _copy_entries(raw_active)       # effective, planned
+        retired_entries = _copy_entries(raw_retired)
+        db_rows = self.store.identity_rows()
+        rows = {handle: dict(row) for handle, row in db_rows.items()}
+        migrations = []        # [(source, target)] in apply order
+        migrated = set()       # source handles whose rows move
+        tombstones = []        # [(source, guid, display)]
+        dest_writes = []       # registry rows for unenrolled destinations
+        rejected = []          # [(source, target, reason)]
+        preserve = set()       # handles whose registry row must not be
+        # overwritten by a conflicting enrolled guid (rejected rename)
+
+        def guid_set(*values):
+            return {v for v in values if v}
+
+        def held_by_other_entry(guid, *exclude):
+            """Another active entry already is this identity."""
+            for handle, entry in entries.items():
+                if handle in exclude:
+                    continue
+                known = entry.get("guid") \
+                    or (rows.get(handle) or {}).get("guid")
+                if known == guid:
+                    return True
+            return False
+
+        # -- explicit IDENTITY_RENAMES, resolved one by one ----------
+        for rename in renames:
+            source, target = rename["from"], rename["to"]
+            src_entry = entries.get(source)
+            dst_entry = entries.get(target)
+            src_row = rows.get(source)
+            dst_row = rows.get(target)
+            dst_retired_entry = retired_entries.get(target)
+            src_guids = guid_set(
+                src_entry.get("guid") if src_entry else None,
+                src_row["guid"] if src_row else None,
+                rename["guid"])
+            dst_guids = guid_set(
+                dst_entry.get("guid") if dst_entry else None,
+                dst_row["guid"] if dst_row else None,
+                dst_retired_entry.get("guid")
+                if dst_retired_entry else None)
+            occupied = dst_entry is not None or dst_row is not None \
+                or dst_retired_entry is not None
+
+            reason = None
+            if len(src_guids) > 1:
+                reason = "source guid conflict"
+                preserve.add(source)
+            elif len(dst_guids) > 1:
+                reason = "destination guid conflict"
+                preserve.add(target)
+            elif src_guids and dst_guids and src_guids != dst_guids:
+                reason = "destination held by a different guid"
+            elif src_entry is not None and dst_entry is not None \
+                    and src_entry["token_sha256"] \
+                    != dst_entry["token_sha256"] \
+                    and not (src_guids and src_guids == dst_guids):
+                # Occupied destination, different credential, and no
+                # same-GUID proof that this is token rotation.
+                reason = "destination occupied with a different token"
+            elif src_entry is None and not src_guids and occupied:
+                # Config already rekeyed (or source gone): leftover
+                # rows move only on GUID proof, never into an
+                # occupied destination on the rename's say-so alone.
+                reason = "unknown source guid, destination occupied"
+            resolved = next(iter(src_guids or dst_guids), None)
+            if reason is None and resolved is not None \
+                    and held_by_other_entry(resolved, source, target):
+                reason = "guid held by another active entry"
+            if reason is not None:
+                rejected.append((source, target, reason))
+                continue
+
+            # Accepted. The persisted source GUID (registry included)
+            # is the identity; mint only when none is known anywhere.
+            if resolved is None:
+                resolved = str(uuid.uuid4())
+            if src_entry is not None and dst_entry is not None:
+                display = dst_entry.get("display_name") \
+                    or rename["display_name"] \
+                    or src_entry.get("display_name")
+                dst_entry["guid"] = resolved
+                dst_entry["display_name"] = display
+                del entries[source]
+            elif src_entry is not None:
+                display = rename["display_name"] \
+                    or src_entry.get("display_name")
+                moved = dict(src_entry)
+                moved["guid"] = resolved
+                moved["display_name"] = display
+                entries[target] = moved
+                del entries[source]
+            elif dst_entry is not None:
+                display = dst_entry.get("display_name") \
+                    or rename["display_name"] \
+                    or (src_row or {}).get("display_name")
+                dst_entry["guid"] = resolved
+                dst_entry["display_name"] = display
+            else:
+                display = rename["display_name"] \
+                    or (src_row or {}).get("display_name")
+                dest_writes.append((target, resolved, display, False))
+            retired_entries.pop(target, None)
+            tombstone_display = \
+                (src_entry or {}).get("display_name") \
+                or (src_row or {}).get("display_name") \
+                or rename["display_name"] or display
+            migrations.append((source, target))
+            migrated.add(source)
+            tombstones.append((source, resolved, tombstone_display))
+            rows[target] = {"handle": target, "guid": resolved,
+                            "display_name": display, "retired": 0,
+                            "updated_at": (dst_row or {}).get(
+                                "updated_at", 0)}
+            rows[source] = {"handle": source, "guid": resolved,
+                            "display_name": tombstone_display,
+                            "retired": 1,
+                            "updated_at": (src_row or {}).get(
+                                "updated_at", 0)}
+
+        # -- guid-preserving participants-file renames ----------------
+        # New handle enrolled with a GUID known under an absent old
+        # handle: the destination entry is the identity itself. If the
+        # old handle still has an active entry, nothing migrates.
+        for handle, entry in list(entries.items()):
+            guid = entry.get("guid")
+            if not guid:
+                continue
+            dst_row = rows.get(handle)
+            sources = [row for row in list(rows.values())
+                       if row["guid"] == guid
+                       and row["handle"] != handle
+                       and row["handle"] not in entries
+                       and row["handle"] not in retired_entries
+                       and row["handle"] not in migrated]
+            if not sources:
+                continue
+            if dst_row is not None and dst_row["guid"] != guid:
+                # Destination registry identity disagrees: no transfer
+                # to a different GUID, and the row is preserved.
+                preserve.add(handle)
+                continue
+            if held_by_other_entry(guid, handle):
+                continue
+            for row in sources:
+                source = row["handle"]
+                tombstone_display = row.get("display_name") \
+                    or entry.get("display_name")
+                migrations.append((source, handle))
+                migrated.add(source)
+                tombstones.append((source, guid, tombstone_display))
+                rows[source] = {"handle": source, "guid": guid,
+                                "display_name": tombstone_display,
+                                "retired": 1,
+                                "updated_at": row.get("updated_at", 0)}
+            rows[handle] = {"handle": handle, "guid": guid,
+                            "display_name": entry.get("display_name"),
+                            "retired": 0,
+                            "updated_at": (dst_row or {}).get(
+                                "updated_at", 0)}
+
+        # -- tombstone re-enrolment block -----------------------------
+        enrolled_guids = {handle: entry.get("guid")
+                          for handle, entry in entries.items()}
         blocked = []
-        for handle, entry in entries.items():
+        for handle in entries:
             row = rows.get(handle)
             if not row or not row["retired"]:
                 continue
-            held_elsewhere = any(
-                r["handle"] != handle and r["guid"] == entry.get("guid")
-                and not r["retired"] for r in rows.values())
-            if entry.get("guid") != row["guid"] or held_elsewhere:
+            enrolled = enrolled_guids[handle]
+            held_elsewhere = bool(enrolled) and any(
+                other != handle and other_row["guid"] == enrolled
+                and not other_row["retired"]
+                for other, other_row in rows.items())
+            if enrolled != row["guid"] or held_elsewhere:
                 blocked.append(handle)
         blocked_set = set(blocked)
 
-        tombstone_pairs = [{"from": r["from"], "to": r["to"],
-                            "guid": r["guid"],
-                            "display_name": r["display_name"]}
-                           for r in renames]
-        migrated = set()
-        for rename in renames:
-            if rename["to"] not in blocked_set:
-                self.store.migrate_handle(rename["from"], rename["to"])
-                migrated.add(rename["from"])
-        for handle, entry in list(entries.items()):
-            if not entry.get("guid") or handle in blocked_set:
-                continue
-            for row in list(rows.values()):
-                if row["guid"] == entry["guid"] \
-                        and row["handle"] != handle \
-                        and row["handle"] not in entries \
-                        and row["handle"] not in retired_entries:
-                    self.store.migrate_handle(row["handle"], handle)
-                    migrated.add(row["handle"])
-                    tombstone_pairs.append(
-                        {"from": row["handle"], "to": handle,
-                         "guid": entry["guid"], "display_name": None})
-
+        # -- GUID assignment / duplicate claim ------------------------
+        # Enrolled guid wins, else the registry guid for the handle
+        # (a generated guid persisted earlier), else mint + persist.
         claimed = {}
-        for handle, entry in list(entries.items()):
+        for handle, entry in entries.items():
             if handle in blocked_set:
                 continue
             guid = entry.get("guid") \
@@ -1282,8 +1531,17 @@ class Relay:
                 continue
             claimed[guid] = handle
             entry["guid"] = guid
-            self.store.write_identity(rows, handle, guid,
-                                      entry.get("display_name"), False)
+
+        # -- registry writes ------------------------------------------
+        writes = list(dest_writes)
+        for handle, entry in entries.items():
+            if handle in blocked_set:
+                continue
+            if handle in preserve and handle in db_rows \
+                    and entry["guid"] != db_rows[handle]["guid"]:
+                continue  # conflicting identity record stays intact
+            writes.append((handle, entry["guid"],
+                           entry.get("display_name"), False))
         for handle, entry in retired_entries.items():
             if handle in entries and handle not in blocked_set:
                 continue
@@ -1292,35 +1550,27 @@ class Relay:
                 or str(uuid.uuid4())
             if guid in claimed and claimed[guid] != handle:
                 continue
-            self.store.write_identity(
-                rows, handle, guid,
-                entry.get("display_name")
-                or (existing or {}).get("display_name"), True)
-        for pair in tombstone_pairs:
-            if pair["from"] in entries and pair["from"] not in blocked_set:
+            writes.append((handle, guid,
+                           entry.get("display_name")
+                           or (existing or {}).get("display_name"),
+                           True))
+        for source, guid, display in tombstones:
+            if source in entries and source not in blocked_set:
                 continue
-            guid = (entries.get(pair["to"]) or {}).get("guid") \
-                or (rows.get(pair["from"]) or {}).get("guid") \
-                or pair["guid"] or str(uuid.uuid4())
-            display = (rows.get(pair["from"]) or {}).get("display_name") \
-                or pair["display_name"] \
-                or (entries.get(pair["to"]) or {}).get("display_name")
-            self.store.write_identity(rows, pair["from"], guid, display,
-                                      True)
-        self.store.db.commit()
-        for handle in blocked:
-            entries.pop(handle, None)
-        # In-memory per-handle state follows a rename.
-        for pair in tombstone_pairs:
-            source, target = pair["from"], pair["to"]
-            if source in self.buckets and target not in self.buckets:
-                self.buckets[target] = self.buckets.pop(source)
-            else:
-                self.buckets.pop(source, None)
-            if source in self.meta and target not in self.meta:
-                self.meta[target] = self.meta.pop(source)
-        self._identity_rows = rows
-        return blocked, migrated
+            writes.append((source, guid, display, True))
+
+        return {
+            "effective": {handle: entry for handle, entry
+                          in entries.items()
+                          if handle not in blocked_set},
+            "effective_retired": retired_entries,
+            "migrations": migrations,
+            "migrated": migrated,
+            "writes": writes,
+            "blocked": blocked,
+            "rejected": rejected,
+            "db_rows": db_rows,
+        }
 
     def identity_for(self, handle, fallback_display=None):
         """{guid, display_name} for an enrolled/historical/tombstoned
@@ -1348,6 +1598,35 @@ class Relay:
                            or {}).get("display_name") \
                     or active["display_name"] or display
         return {"guid": guid, "display_name": display}
+
+    def sender_identity(self, handle, pinned_guid=None):
+        """{from_guid, from_display_name} for a message frame.
+
+        from_guid is the GUID pinned at acceptance (stored
+        sender_guid; the registry is only a fallback for pre-column
+        rows), never whoever holds the sender handle today. The
+        display name is mutable, so it resolves to that GUID's
+        current label — not a different identity that later re-held
+        the handle."""
+        if pinned_guid is None:
+            identity = self.identity_for(
+                handle, self.meta.get(handle, {}).get("display_name")
+                if self.online.get(handle) else None)
+            return {"from_guid": identity["guid"],
+                    "from_display_name": identity["display_name"]}
+        rows = getattr(self, "_identity_rows", {}) or {}
+        holders = [r for r in rows.values() if r["guid"] == pinned_guid]
+        holder = next((r for r in holders if not r["retired"]),
+                      holders[0] if holders else None)
+        display = None
+        if holder is not None:
+            display = (self.participants.current.get(holder["handle"])
+                       or {}).get("display_name") \
+                or holder["display_name"]
+            if display is None and holder["handle"] == handle \
+                    and self.online.get(handle):
+                display = self.meta.get(handle, {}).get("display_name")
+        return {"from_guid": pinned_guid, "from_display_name": display}
 
     async def send_json(self, ws, obj, guard=None):
         """Write one frame. If guard is given it is evaluated AFTER the
@@ -1498,12 +1777,41 @@ class Relay:
         from a send guard inside the send lock): deprovisioning strips
         memberships/queue in the store, revoked sockets leave `online`
         immediately so no guard passes for them. Notifications/closes are
-        queued for reload_participants() to drain asynchronously."""
-        change = self.participants.reload_if_changed()
-        if not change:
+        queued for reload_participants() to drain asynchronously.
+
+        Removed/revoked are diffed on EFFECTIVE entries after rename
+        resolution, never on the raw file: an accepted rename revokes
+        only the source handle's sockets (membership/queue already
+        migrated), a rejected rename changes nothing at all. If the
+        identity sync itself fails, its transaction has rolled back;
+        the previous config keeps serving and the file is re-read on
+        the next frame so the sync is retried, not silently dropped.
+        """
+        previous_tokens = {handle: entry["token_sha256"]
+                           for handle, entry
+                           in self.participants.current.items()}
+        previous_raw = (getattr(self.participants, "raw_current", None),
+                        getattr(self.participants,
+                                "raw_retired_entries", None))
+        if not self.participants.reload_if_changed():
             return
-        removed, revoked = change
-        blocked, migrated = self.sync_identity()
+        try:
+            blocked, migrated = self.sync_identity()
+        except Exception as exc:
+            print(f"m2m relay: identity sync failed, keeping previous "
+                  f"config and retrying on next frame: {exc}",
+                  file=sys.stderr, flush=True)
+            if previous_raw[0] is not None:
+                self.participants.raw_current = previous_raw[0]
+                self.participants.raw_retired_entries = previous_raw[1]
+            self.participants.stamp = None  # force re-read + retry
+            return
+        current = self.participants.current
+        removed = [h for h in previous_tokens if h not in current]
+        revoked = removed + [h for h in current
+                             if h in previous_tokens
+                             and current[h]["token_sha256"]
+                             != previous_tokens[h]]
         # Rename sources keep their (migrated) memberships/queue under
         # the new handle; their live sockets are still revoked below.
         # Tombstone-blocked re-enrolments are deprovisioned like
@@ -1614,6 +1922,8 @@ class Relay:
                     continue  # removed from room: queued room mail withheld
                 sent = await self.send_json(ws, {
                     "kind": "message", "key": item["key"],
+                    **self.sender_identity(item["key"]["from"],
+                                           item.get("from_guid")),
                     "message": item["message"], "seq": item["seq"]},
                     guard=self._send_guard(handle, ws, item["channel"]))
                 if not sent:  # revoked/removed while queued behind lock
@@ -1745,9 +2055,13 @@ class Relay:
                 raise Reject("rate_limited", "send rate limit exceeded",
                              retry_after=retry_after)
             queued_for = [r for r in recipients if not self.online.get(r)]
+            # Pin the sender GUID at acceptance: relay metadata in
+            # sender_guid, never an envelope field, so canonicalisation
+            # and idempotency hashes are unaffected.
+            sender_guid = self.identity_for(handle)["guid"]
             seq, receipt = self.store.insert(
                 envelope, self.identity_type(handle), recipients, queued_for,
-                unknown, not_members)
+                unknown, not_members, sender_guid=sender_guid)
         # Live delivery outside the lock; delivery rows already persisted, so
         # a failed live send simply replays on next connect. push() rechecks
         # enrolment/credential/membership at release.
@@ -1758,6 +2072,7 @@ class Relay:
         await self.push(recipients, {
             "kind": "message",
             "key": {"from": envelope["from"], "id": envelope["id"]},
+            **self.sender_identity(handle, sender_guid),
             "message": envelope, "seq": seq},
             channel=envelope["channel"])
         await self.send_json(ws, receipt,

@@ -144,8 +144,12 @@ npx wrangler secret put PARTICIPANTS
 
 Set the `IDENTITY_RENAMES` var/secret to
 `{"tai/lodra": {"handle": "tai/muse/lodra", "display_name": "Lödra"}}`
-(`guid` optional). It is applied idempotently whenever config changes:
-the credential entry is rekeyed to the new handle (token hash
+(`guid` optional). It is applied idempotently whenever config changes.
+Both identities are resolved first (config/registry/rename guids must
+agree): a destination occupied by a different identity rejects the
+rename with no state change, and a relay-generated source guid
+travels with it. An accepted rename commits atomically: the
+credential entry is rekeyed to the new handle (token hash
 preserved — clients keep their token, only their configured handle
 changes), membership and queued-delivery rows migrate, and the old
 handle is tombstoned (auth as the old handle is rejected;
@@ -210,8 +214,13 @@ enrolled participant. Identity fields: `ping` returns
 `{ok, participant, guid, display_name, identity_type, enrolled}`
 (`enrolled: false` with `ok: false` for unknown/retired handles), and
 inbox/lookup message objects add `from_guid` + `from_display_name`
-for the sender (resolving through the registry, so pre-rename mail
-reports the identity's current display name).
+for the sender (`from_guid` is captured at acceptance, so historical
+mail pins to its actual sender; the display name resolves through
+the registry, so pre-rename mail reports the current name). Callers
+may pass GUID expectations (`{participant_guid, counterparty_handle,
+counterparty_guid}`) as the last argument; the relay enforces them
+inside the operation (send: at the insert boundary), denying
+`guid_mismatch`.
 
 Note `channel` is now either direct (`null`/absent) or an existing room
 the sender belongs to — create the room first (`channel_create`) before

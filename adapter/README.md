@@ -84,11 +84,14 @@ Three different things, do not conflate them:
   the relay ping (`participant_guid` in `m2m_oauth_check`) and on
   inbox/lookup messages (`from_guid`). The owner may pin GUIDs in
   the grant (`GRANT_PARTICIPANT_GUID`, `GRANT_COUNTERPARTY_GUID`):
-  if set, the relay-reported GUID must match or the call denies
+  if set, pins are passed into each relay RPC and enforced by the
+  relay inside the operation (send: again at the insert boundary;
+  lookup: against the sender GUID captured at acceptance), denying
   with `guid_mismatch` — so a handle re-enrolled to a different
-  agent cannot silently inherit the grant or the inbox. A relay
-  that does not report GUIDs cannot satisfy a pin (fail closed).
-  Pins are optional; unset means no GUID check.
+  agent cannot silently inherit the grant or the inbox, and an
+  identity swapped between an earlier check and the operation is
+  still caught. A relay that does not report GUIDs cannot satisfy
+  a pin (fail closed). Pins are optional; unset means no GUID check.
 
 `m2m_oauth_check` returns `participant`, `participant_display_name`,
 `participant_label`, `participant_guid` and
@@ -112,8 +115,8 @@ in `m2d2a/grant.mjs` before anything reaches the relay:
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
 | `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (default 10) |
 | `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
-| `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (checked against the relay ping on check/inbox/ack/reply) |
-| `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (checked against lookup `from_guid` on reply) |
+| `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (passed into every relay RPC, enforced inside the operation) |
+| `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (lookup: acceptance-time sender GUID; send: current counterparty GUID at insert) |
 
 A reply must reference (`reply_to`) a real message from the
 counterparty in that room, of a granted type — verified against the

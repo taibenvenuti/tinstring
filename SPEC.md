@@ -126,12 +126,31 @@ members carry `guid` and `display_name` next to the handle. The Worker
 relay's adapter RPC (§11) returns `ping -> {participant, guid,
 display_name, identity_type, enrolled}`, and its inbox/lookup message
 objects add `from_guid` and `from_display_name` for the sender.
-Historical messages keep their original `from` handle; the sender's
-guid/display name resolve through the registry, so mail sent before a
-rename reports the identity's current display name.
+Historical messages keep their original `from` handle. The relay
+captures the sender's guid at acceptance (`sender_guid`) and reports
+that as `from_guid`, so a historical message pins to who actually
+sent it even if the handle is later renamed or re-held by a different
+identity; the display name resolves through the registry, so mail
+sent before a rename reports the identity's current display name.
+Adapter RPC callers may pass GUID expectations
+(`{participant_guid, counterparty_handle, counterparty_guid}`) which
+the relay enforces inside the operation itself — for `send`, again at
+the insert boundary; for `lookup`, against the acceptance-time
+`sender_guid` — never via a separate earlier check, so an identity
+swapped between check and operation fails closed (`guid_mismatch`).
 
 **Rename and tombstone.** Renaming a handle must not lose memberships,
-queued mail or identity:
+queued mail or identity — and must never transfer them to a different
+identity. Both relays resolve source and destination identities
+(config guid, registry guid, rename guid) before mutating anything:
+every known guid must agree, and a destination occupied by a
+different identity (different guid, or different credentials without
+a matching guid, or another identity's tombstone) **rejects the
+rename with no state change**. A relay-generated source guid (known
+only to the registry) travels with the rename; a new guid is minted
+only when no guid is known anywhere. The accepted rename commits
+atomically (one transaction: credential rekey, membership/delivery
+migration, tombstone); a failure leaves both identities untouched.
 
 - *Worker relay:* set `IDENTITY_RENAMES` to
   `{"tai/lodra": {"handle": "tai/muse/lodra", "display_name": "Lödra",

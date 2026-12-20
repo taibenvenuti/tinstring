@@ -9,6 +9,13 @@ persisted), legacy 2-segment handles with generated guids stable across
 restart, guid-preserving rename via the participants file (membership +
 queued deliveries migrate, old handle tombstoned, re-enrolment with a
 different/absent guid rejected), and IDENTITY_RENAMES env parity.
+Rename resolution against the registry: occupied destination with a
+different guid (or unknown source guid) rejected whole with both
+identities, membership and queued mail intact; same-guid token
+rotation allowed; a registry-generated guid travels on explicit
+rename; sync atomicity under failure injection; sender_guid pinned
+at acceptance (from_guid survives rename/re-holding, registry
+fallback only for pre-column rows, column migration backfill).
 Worker parity: tests/worker_harness.mjs.
 
 Run:  PYTHONPATH=<websockets> python tests/test_identity.py
@@ -18,6 +25,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,8 +40,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "relay"))
 from m2m_client import make_message  # noqa: E402
-from relay import (KNOWN_HANDLE_TYPES, parse_participants_detailed,  # noqa: E402
-                   valid_handle)
+from relay import (KNOWN_HANDLE_TYPES, Participants, Relay, Store,  # noqa: E402
+                   parse_participants_detailed, valid_handle)
 
 PORT = 18768
 URL = f"ws://127.0.0.1:{PORT}"
@@ -175,8 +183,311 @@ def unit_tests():
     print("PASS identity unit: validation, duplicate guid, tombstone parse")
 
 
+def make_participants(tmp, entries, renames=None):
+    path = Path(tmp) / "participants.json"
+    write_participants(path, entries)
+    keys = ("M2M_PARTICIPANTS", "M2M_TOKENS", "IDENTITY_RENAMES",
+            "M2M_IDENTITY_RENAMES")
+    saved = {k: os.environ.get(k) for k in keys}
+    os.environ["M2M_PARTICIPANTS"] = str(path)
+    os.environ.pop("M2M_TOKENS", None)
+    os.environ.pop("M2M_IDENTITY_RENAMES", None)
+    if renames:
+        os.environ["IDENTITY_RENAMES"] = json.dumps(renames)
+    else:
+        os.environ.pop("IDENTITY_RENAMES", None)
+    try:
+        return Participants()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def make_relay(tmp, entries, renames=None, store=None):
+    participants = make_participants(tmp, entries, renames)
+    store = store or Store(str(Path(tmp) / "relay.db"))
+    return Relay(participants, store), store
+
+
+def queue_mail(store, sender, recipient, sender_guid, subject="hi"):
+    msg = make_message({"handle": sender}, recipient, None, "message",
+                       subject, "")
+    store.insert(msg, "agent", [recipient], [recipient], [], [],
+                 sender_guid=sender_guid)
+    return msg
+
+
+def members_of(store, channel="room"):
+    return {m["handle"]: m["role"] for m in store.members(channel)}
+
+
+def rename_resolution_tests():
+    src, dst, other = "tai/muse/lodra", "tai/dot/lodra", "alex/dot/pepper"
+
+    # Occupied destination, different GUID: rename rejected whole.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-occupied-")
+    entries = {src: entry("tok-a", guid=G1, display_name="Source"),
+               dst: entry("tok-b", guid=G2, display_name="Dest"),
+               other: entry("tok-x", guid=G3)}
+    relay, store = make_relay(tmp, entries)
+    store.create_channel("room", src, [dst, other], 6)
+    queue_mail(store, other, src, G3, "for-source")
+    queue_mail(store, other, dst, G3, "for-dest")
+    relay, _ = make_relay(tmp, entries,
+                          renames={src: {"handle": dst}}, store=store)
+    current = relay.participants.current
+    assert current[src]["guid"] == G1, current
+    assert current[src]["token_sha256"] == entry("tok-a")["token_sha256"]
+    assert current[dst]["guid"] == G2, current
+    assert current[dst]["token_sha256"] == entry("tok-b")["token_sha256"]
+    rows = store.identity_rows()
+    assert rows[src]["guid"] == G1 and not rows[src]["retired"], rows
+    assert rows[dst]["guid"] == G2 and not rows[dst]["retired"], rows
+    assert members_of(store) == {src: "admin", dst: "member",
+                                 other: "member"}, members_of(store)
+    assert [i["message"]["subject"] for i in store.queued_for(src)] \
+        == ["for-source"]
+    assert [i["message"]["subject"] for i in store.queued_for(dst)] \
+        == ["for-dest"]
+    print("PASS identity: occupied-destination different-guid rename "
+          "rejected, membership+queue+both identities intact")
+
+    # Source entry absent, source GUID unknown, destination occupied:
+    # leftover rows must not migrate on the rename's say-so alone.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-unknown-src-")
+    store = Store(str(Path(tmp) / "relay.db"))
+    store.create_channel("room", src, [other], 6)
+    queue_mail(store, other, src, G3, "leftover")
+    relay, _ = make_relay(
+        tmp, {dst: entry("tok-b", guid=G2), other: entry("tok-x", guid=G3)},
+        renames={src: {"handle": dst}}, store=store)
+    assert relay.participants.current[dst]["guid"] == G2
+    assert src not in store.identity_rows()  # no tombstone written
+    assert members_of(store) == {src: "admin", other: "member"}
+    assert len(store.queued_for(src)) == 1
+    assert store.queued_for(dst) == []
+    print("PASS identity: unknown source guid does not migrate into "
+          "occupied destination")
+
+    # Same GUID, different token at the destination: token rotation.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-rotation-")
+    store = Store(str(Path(tmp) / "relay.db"))
+    rows = {}
+    store.write_identity(rows, src, G1, "Source", False)
+    store.write_identity(rows, dst, G1, "Dest", False)
+    store.db.commit()
+    store.create_channel("room", src, [other], 6)
+    queue_mail(store, other, src, G3, "for-source")
+    relay, _ = make_relay(
+        tmp, {src: entry("tok-a", guid=G1, display_name="Source"),
+              dst: entry("tok-b"), other: entry("tok-x", guid=G3)},
+        renames={src: {"handle": dst}}, store=store)
+    current = relay.participants.current
+    assert src not in current, current
+    assert current[dst]["guid"] == G1, current
+    assert current[dst]["token_sha256"] == entry("tok-b")["token_sha256"]
+    assert members_of(store) == {dst: "admin", other: "member"}
+    assert len(store.queued_for(dst)) == 1
+    assert store.identity_rows()[src]["retired"]
+    print("PASS identity: same-guid destination token rotation allowed")
+
+    # Registry-generated GUID (no config GUID anywhere) travels on an
+    # explicit rename instead of being lost / re-minted.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-generated-")
+    entries = {src: entry("tok-a", display_name="Gen"),
+               other: entry("tok-x", guid=G3)}
+    relay, store = make_relay(tmp, entries)
+    generated = relay.participants.current[src]["guid"]
+    assert generated and generated != G3
+    assert store.identity_rows()[src]["guid"] == generated
+    store.create_channel("room", src, [other], 6)
+    queue_mail(store, other, src, G3, "for-source")
+    relay, _ = make_relay(tmp, entries,
+                          renames={src: {"handle": dst}}, store=store)
+    current = relay.participants.current
+    assert src not in current, current
+    assert current[dst]["guid"] == generated, current
+    assert current[dst]["token_sha256"] == entry("tok-a")["token_sha256"]
+    rows = store.identity_rows()
+    assert rows[dst]["guid"] == generated and not rows[dst]["retired"]
+    assert rows[src]["guid"] == generated and rows[src]["retired"]
+    assert members_of(store) == {dst: "admin", other: "member"}
+    queued = store.queued_for(dst)
+    assert len(queued) == 1 and queued[0]["from_guid"] == G3, queued
+    assert store.queued_for(src) == []
+    print("PASS identity: generated guid preserved across explicit rename")
+
+    # Atomicity: failure mid-sync rolls back registry, membership and
+    # deliveries, and leaves in-memory entries unchanged; retry works.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-atomic-")
+    entries = {src: entry("tok-a", guid=G1, display_name="Source"),
+               other: entry("tok-x", guid=G3)}
+    relay, store = make_relay(tmp, entries)
+    store.create_channel("room", src, [other], 6)
+    queue_mail(store, other, src, G3, "for-source")
+    participants = make_participants(tmp, entries,
+                                     renames={src: {"handle": dst}})
+    relay = Relay.__new__(Relay)
+    relay.participants, relay.store = participants, store
+    relay.online, relay.meta, relay.buckets = {}, {}, {}
+    relay._revocation_outbox = []
+    relay._identity_rows = store.identity_rows()
+    before_rows = store.identity_rows()
+    before_members = members_of(store)
+    before_queued = [i["key"]["id"] for i in store.queued_for(src)]
+    before_current = {h: dict(e) for h, e in participants.current.items()}
+    original_write = store.write_identity
+    calls = []
+
+    def flaky_write(*args):
+        calls.append(args)
+        if len(calls) == 2:  # after migration + first registry write
+            raise RuntimeError("injected sync failure")
+        return original_write(*args)
+
+    store.write_identity = flaky_write
+    try:
+        relay.sync_identity()
+        raise AssertionError("sync_identity did not raise")
+    except RuntimeError:
+        pass
+    finally:
+        del store.write_identity
+    assert store.identity_rows() == before_rows
+    assert members_of(store) == before_members
+    assert [i["key"]["id"] for i in store.queued_for(src)] == before_queued
+    assert store.queued_for(dst) == []
+    assert participants.current == before_current
+    assert dst not in participants.current
+    relay.sync_identity()  # retry after the failure succeeds whole
+    assert participants.current[dst]["guid"] == G1
+    assert src not in participants.current
+    assert members_of(store) == {dst: "admin", other: "member"}
+    assert len(store.queued_for(dst)) == 1
+    assert store.identity_rows()[src]["retired"]
+    print("PASS identity: sync failure rolls back registry+membership+"
+          "deliveries+entries, retry succeeds")
+
+    # Reload diffs effective entries after resolution: a rejected
+    # rename reload changes nothing; an accepted rename re-resolves
+    # from the raw file without revoking/deprovisioning the
+    # destination; a failed sync keeps the previous config and the
+    # next frame retries it.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-reload-rejected-")
+    entries = {src: entry("tok-a", guid=G1), dst: entry("tok-b", guid=G2),
+               other: entry("tok-x", guid=G3, display_name="X1")}
+    relay, store = make_relay(tmp, entries,
+                              renames={src: {"handle": dst}})
+    store.create_channel("room", src, [dst, other], 6)
+    changed = dict(entries)
+    changed[other] = entry("tok-x", guid=G3, display_name="X2")
+    write_participants(Path(tmp) / "participants.json", changed)
+    relay._reload_sync()
+    assert relay.participants.current[src]["guid"] == G1
+    assert relay.participants.current[dst]["guid"] == G2
+    assert members_of(store) == {src: "admin", dst: "member",
+                                 other: "member"}
+    assert relay._revocation_outbox == [], relay._revocation_outbox
+
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-reload-accepted-")
+    entries = {src: entry("tok-a", guid=G1),
+               other: entry("tok-x", guid=G3, display_name="X1")}
+    relay, store = make_relay(tmp, entries,
+                              renames={src: {"handle": dst}})
+    assert dst in relay.participants.current
+    store.create_channel("room", dst, [other], 6)
+    changed = dict(entries)
+    changed[other] = entry("tok-x", guid=G3, display_name="X2")
+    write_participants(Path(tmp) / "participants.json", changed)
+    relay._reload_sync()
+    assert relay.participants.current[dst]["guid"] == G1
+    assert relay.participants.current[other]["display_name"] == "X2"
+    assert members_of(store) == {dst: "admin", other: "member"}
+    assert relay._revocation_outbox == [], relay._revocation_outbox
+    changed[other] = entry("tok-x", guid=G3, display_name="X3")
+    write_participants(Path(tmp) / "participants.json", changed)
+    original_write = store.write_identity
+    store.write_identity = lambda *args: (_ for _ in ()).throw(
+        RuntimeError("injected reload failure"))
+    relay._reload_sync()
+    assert relay.participants.current[other]["display_name"] == "X2"
+    del store.write_identity
+    relay._reload_sync()  # retry on the next frame
+    assert relay.participants.current[other]["display_name"] == "X3"
+    assert members_of(store) == {dst: "admin", other: "member"}
+    print("PASS identity: reload diffs effective entries (rejected "
+          "rename inert, accepted rename no revoke, failure retries)")
+
+    # sender_guid pinned at acceptance: re-holding the sender handle
+    # under a different GUID does not rewrite from_guid; a NULL
+    # (pre-column) row falls back to the registry at read time.
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-sender-guid-")
+    entries = {src: entry("tok-a", guid=G1, display_name="Source"),
+               other: entry("tok-x", guid=G3)}
+    relay, store = make_relay(tmp, entries)
+    queue_mail(store, src, other, G1, "pinned")
+    queue_mail(store, src, other, None, "pre-column")
+    assert [i["from_guid"] for i in store.queued_for(other)] == [G1, G1]
+    relay, _ = make_relay(
+        tmp, {src: entry("tok-a2", guid=G9, display_name="New Holder"),
+              other: entry("tok-x", guid=G3)}, store=store)
+    assert store.identity_rows()[src]["guid"] == G9
+    assert [i["from_guid"] for i in store.queued_for(other)] == [G1, G9]
+    identity = relay.sender_identity(src, G1)
+    assert identity["from_guid"] == G1, identity
+    assert identity["from_display_name"] != "New Holder", identity
+    print("PASS identity: sender_guid pinned at acceptance, registry "
+          "fallback only for NULL rows")
+
+    # Column migration: a store without sender_guid gains it on open,
+    # backfilled from the registry by sender handle (best-effort).
+    tmp = tempfile.mkdtemp(prefix="m2m-identity-sender-migration-")
+    db_path = str(Path(tmp) / "old.db")
+    msg = make_message({"handle": src}, other, None, "message", "old", "")
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
+            id TEXT NOT NULL, channel TEXT, thread TEXT,
+            sender_type TEXT NOT NULL DEFAULT 'agent', envelope TEXT,
+            envelope_hash TEXT NOT NULL, receipt TEXT NOT NULL,
+            created_at REAL NOT NULL, pruned INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (sender, id));
+        CREATE TABLE deliveries (
+            seq INTEGER NOT NULL, recipient TEXT NOT NULL, acked_at REAL,
+            PRIMARY KEY (seq, recipient));
+        CREATE TABLE identity_registry (
+            handle TEXT PRIMARY KEY, guid TEXT NOT NULL,
+            display_name TEXT, retired INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0);
+    """)
+    conn.execute("INSERT INTO identity_registry VALUES (?,?,?,?,?)",
+                 (src, G1, "Source", 0, 0))
+    conn.execute(
+        "INSERT INTO messages (sender,id,channel,thread,sender_type,"
+        "envelope,envelope_hash,receipt,created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (src, msg["id"], None, msg["thread"], "agent", json.dumps(msg),
+         "hash", "{}", time.time()))
+    conn.execute("INSERT INTO deliveries VALUES (1, ?, NULL)", (other,))
+    conn.commit()
+    conn.close()
+    store = Store(db_path)
+    cols = [r[1] for r in store.db.execute("PRAGMA table_info(messages)")]
+    assert "sender_guid" in cols, cols
+    stored = store.db.execute(
+        "SELECT sender_guid FROM messages").fetchone()[0]
+    assert stored == G1, stored
+    queued = store.queued_for(other)
+    assert len(queued) == 1 and queued[0]["from_guid"] == G1, queued
+    print("PASS identity: sender_guid column migration + backfill")
+
 async def main():
     unit_tests()
+    rename_resolution_tests()
     tmp = tempfile.mkdtemp(prefix="m2m-identity-")
     participants = Path(tmp) / "participants.json"
     entries = {
@@ -204,6 +515,13 @@ async def main():
         assert presence["handle"] == "alex/dot/pepper", presence
         assert presence["guid"] == G2, presence
         assert presence["display_name"] == "Pepper", presence
+        live = make_message({"handle": "tai/muse/lodra"},
+                            "alex/dot/pepper", None, "message", "live", "")
+        receipt = await tai.send_msg(live)
+        assert receipt["kind"] == "sent", receipt
+        frame = await alex.recv_kind("message")
+        assert frame["from_guid"] == G1, frame
+        assert frame["from_display_name"] == "Lödra ✨", frame
         kim = await Raw("kim/wibble/wobble", "tok-k").open(
             display_name="Kimmy")
         assert kim.auth_ok["guid"] == G4
@@ -293,6 +611,11 @@ async def main():
         assert tai2.auth_ok["guid"] == G1, tai2.auth_ok
         assert tai2.auth_ok["display_name"] == "Lödra II"
         assert tai2.auth_ok["queued"] == 2, tai2.auth_ok
+        for _ in range(2):  # queued replay carries the pinned sender guid
+            frame = await tai2.recv_kind("message")
+            assert frame["key"]["from"] == "alex/dot/pepper", frame
+            assert frame["from_guid"] == G2, frame
+            assert frame["from_display_name"] == "Pepper", frame
         rooms = {c["channel"] for c in tai2.auth_ok["snapshot"]["channels"]}
         assert "id-room" in rooms
         print("PASS identity: rename migrates membership+queue, guid "

@@ -42,12 +42,12 @@ const proxyScript = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 let dropNextReceipt = false;
 export class RelayProxy extends WorkerEntrypoint {
-  ping(p) { return this.env.REAL_RELAY.ping(p); }
-  inbox(p) { return this.env.REAL_RELAY.inbox(p); }
-  ack(p, d) { return this.env.REAL_RELAY.ack(p, d); }
-  lookup(p, k) { return this.env.REAL_RELAY.lookup(p, k); }
-  async send(p, message) {
-    const result = await this.env.REAL_RELAY.send(p, message);
+  ping(p, e) { return this.env.REAL_RELAY.ping(p, e); }
+  inbox(p, e) { return this.env.REAL_RELAY.inbox(p, e); }
+  ack(p, d, e) { return this.env.REAL_RELAY.ack(p, d, e); }
+  lookup(p, k, e) { return this.env.REAL_RELAY.lookup(p, k, e); }
+  async send(p, message, e) {
+    const result = await this.env.REAL_RELAY.send(p, message, e);
     if (dropNextReceipt && result.ok) {
       dropNextReceipt = false;
       // Relay accepted; receipt never reaches the adapter.

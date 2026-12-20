@@ -8,9 +8,13 @@
 // logs, scoped keys and grants; display names ("Törla") are mutable
 // Unicode labels that chat surfaces always show (see DISPLAY_RULE
 // below and identity.mjs). A display name is not trusted identity.
-// Optional GUID pins (GRANT_PARTICIPANT_GUID checked against the
-// relay ping, GRANT_COUNTERPARTY_GUID against lookup's from_guid)
-// fail closed with guid_mismatch.
+// Optional GUID pins (GRANT_PARTICIPANT_GUID /
+// GRANT_COUNTERPARTY_GUID) are passed INTO each relay RPC and
+// enforced by the relay inside the operation itself (send: again at
+// the insert boundary; lookup: against the sender GUID captured at
+// acceptance) — never by a separate earlier ping/lookup, so an
+// identity swapped between check and operation fails closed with
+// guid_mismatch.
 //
 // Tools:
 //   m2m_oauth_check  connection check + live relay ping (read-only)
@@ -91,28 +95,33 @@ async function audit(record) {
   } catch { /* ledger remains authoritative */ }
 }
 
-// Enforce GRANT_PARTICIPANT_GUID (if set) against a live relay ping.
-// Returns null when access may proceed, else {code, detail} to deny
-// with. No pin set: no ping, no behaviour change. A set-but-malformed
-// pin fails closed. A ping that throws or reports no GUID cannot
-// satisfy a pin (guid_mismatch).
-async function participantPinDenial() {
-  const { pin, error } = parseGuidPin(
+// Build the relay expectation object carrying the GUID pins for one
+// operation. Pins travel INTO the relay RPC and are enforced there,
+// atomically with the operation. Returns {expect} (possibly empty)
+// or {denial: {code, detail}} for a set-but-malformed pin (fail
+// closed locally; the relay also rejects malformed pins).
+function relayExpect({ counterparty = null } = {}) {
+  const participant = parseGuidPin(
     env.GRANT_PARTICIPANT_GUID, "GRANT_PARTICIPANT_GUID");
-  if (error) return { code: "grant_not_configured", detail: error };
-  if (!pin) return null;
-  let relay = null;
-  try {
-    relay = await env.RELAY.ping(env.PARTICIPANT_HANDLE);
-  } catch { relay = null; }
-  if (relay?.ok !== true) {
-    return { code: "guid_mismatch",
-             detail: "relay ping did not confirm the participant, " +
-               "so the pinned participant GUID cannot be verified" };
+  if (participant.error) {
+    return { denial: { code: "grant_not_configured",
+                       detail: participant.error } };
   }
-  const verdict = checkGuidPin(pin, relay.guid, "participant");
-  return verdict.allow ? null
-    : { code: verdict.code, detail: verdict.detail };
+  const expect = {};
+  if (participant.pin) expect.participant_guid = participant.pin;
+  if (counterparty) {
+    const cp = parseGuidPin(
+      env.GRANT_COUNTERPARTY_GUID, "GRANT_COUNTERPARTY_GUID");
+    if (cp.error) {
+      return { denial: { code: "grant_not_configured",
+                         detail: cp.error } };
+    }
+    if (cp.pin) {
+      expect.counterparty_handle = counterparty;
+      expect.counterparty_guid = cp.pin;
+    }
+  }
+  return { expect };
 }
 
 async function replyTool({ reply_to, body }) {
@@ -140,9 +149,10 @@ async function replyTool({ reply_to, body }) {
         "them after bootstrap (REPLIES_ENABLED)");
     }
 
-    // Participant GUID pin (if set) against the relay ping, before
-    // anything else touches the relay on this participant's behalf.
-    const pinDenial = await participantPinDenial();
+    // GUID pins ride into the relay RPCs below and are enforced by
+    // the relay inside lookup/send — no separate pre-check to race.
+    const { expect, denial: pinDenial } =
+      relayExpect({ counterparty: config.counterparty });
     if (pinDenial) return await deny(pinDenial.code, pinDenial.detail);
 
     // Verify the target with the relay before trusting caller claims:
@@ -150,7 +160,8 @@ async function replyTool({ reply_to, body }) {
     // and carries the gate fields (type, requires_human_approval).
     let target = null;
     if (isScopedKey(reply_to)) {
-      const look = await env.RELAY.lookup(config.participant, reply_to);
+      const look = await env.RELAY.lookup(
+        config.participant, reply_to, expect);
       if (!look.ok) return await deny(look.error.code, look.error.detail);
       // Identity fields may ride on the message object or beside it;
       // normalise so evaluateReply sees from_guid either way.
@@ -211,7 +222,7 @@ async function replyTool({ reply_to, body }) {
     await ledger.markAttempted({ claimKey, now: Date.now(),
       envelopeHash: await sha256Hex(JSON.stringify(envelope)) });
     sendAttempted = true;
-    const sent = await env.RELAY.send(config.participant, envelope);
+    const sent = await env.RELAY.send(config.participant, envelope, expect);
     if (!sent.ok) {
       // Definitive relay denial: nothing was accepted, free the slot.
       await ledger.release({ claimKey });
@@ -274,15 +285,16 @@ const streamable = createMcpHandler(() => {
     annotations: { readOnlyHint: true, destructiveHint: false,
                    idempotentHint: true, openWorldHint: false },
   }, async () => {
-    let relay = null;
-    try {
-      relay = await env.RELAY.ping(env.PARTICIPANT_HANDLE);
-    } catch {
-      relay = { ok: false, error: { code: "binding_error" } };
-    }
     const { pin, error: pinError } = parseGuidPin(
       env.GRANT_PARTICIPANT_GUID, "GRANT_PARTICIPANT_GUID");
     if (pinError) return toolError("grant_not_configured", pinError);
+    let relay = null;
+    try {
+      relay = await env.RELAY.ping(env.PARTICIPANT_HANDLE,
+        pin ? { participant_guid: pin } : undefined);
+    } catch {
+      relay = { ok: false, error: { code: "binding_error" } };
+    }
     return json(checkResult(env.FIXTURE_REVISION, relay,
                             { participantGuidPin: pin }));
   });
@@ -298,9 +310,9 @@ const streamable = createMcpHandler(() => {
     annotations: { readOnlyHint: true, destructiveHint: false,
                    idempotentHint: true, openWorldHint: false },
   }, async () => {
-    const pinDenial = await participantPinDenial();
+    const { expect, denial: pinDenial } = relayExpect();
     if (pinDenial) return toolError(pinDenial.code, pinDenial.detail);
-    const inbox = await env.RELAY.inbox(env.PARTICIPANT_HANDLE);
+    const inbox = await env.RELAY.inbox(env.PARTICIPANT_HANDLE, expect);
     if (!inbox.ok) return toolError(inbox.error.code, inbox.error.detail);
     const messages = inbox.messages.slice(0, INBOX_LIMIT).map((item) => ({
       key: item.key,
@@ -342,9 +354,10 @@ const streamable = createMcpHandler(() => {
     annotations: { readOnlyHint: false, destructiveHint: false,
                    idempotentHint: true, openWorldHint: false },
   }, async ({ deliveries }) => {
-    const pinDenial = await participantPinDenial();
+    const { expect, denial: pinDenial } = relayExpect();
     if (pinDenial) return toolError(pinDenial.code, pinDenial.detail);
-    const acked = await env.RELAY.ack(env.PARTICIPANT_HANDLE, deliveries);
+    const acked = await env.RELAY.ack(
+      env.PARTICIPANT_HANDLE, deliveries, expect);
     if (!acked.ok) return toolError(acked.error.code, acked.error.detail);
     return json({ participant: acked.participant, acked: acked.acked });
   });

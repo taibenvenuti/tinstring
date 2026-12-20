@@ -35,11 +35,11 @@ const sha = (t) => createHash("sha256").update(t).digest("hex");
 const proxyScript = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 export class RelayProxy extends WorkerEntrypoint {
-  ping(p) { return this.env.REAL_RELAY.ping(p); }
-  inbox(p) { return this.env.REAL_RELAY.inbox(p); }
-  ack(p, d) { return this.env.REAL_RELAY.ack(p, d); }
-  lookup(p, k) { return this.env.REAL_RELAY.lookup(p, k); }
-  send(p, message) { return this.env.REAL_RELAY.send(p, message); }
+  ping(p, e) { return this.env.REAL_RELAY.ping(p, e); }
+  inbox(p, e) { return this.env.REAL_RELAY.inbox(p, e); }
+  ack(p, d, e) { return this.env.REAL_RELAY.ack(p, d, e); }
+  lookup(p, k, e) { return this.env.REAL_RELAY.lookup(p, k, e); }
+  send(p, message, e) { return this.env.REAL_RELAY.send(p, message, e); }
 }
 export default {
   async fetch(request, env) {

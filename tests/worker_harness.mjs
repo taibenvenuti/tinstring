@@ -46,6 +46,18 @@ function mockCtx(db) {
       setAlarm: async () => {},
       getAlarm: async () => null,
       deleteAlarm: async () => {},
+      // DO transactionSync equivalent: BEGIN/COMMIT, rollback on throw.
+      transactionSync(fn) {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const out = fn();
+          db.exec("COMMIT");
+          return out;
+        } catch (e) {
+          try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }
+          throw e;
+        }
+      },
     },
     acceptWebSocket(ws) { sockets.add(ws); },
     getWebSockets() { return [...sockets]; },
@@ -814,6 +826,241 @@ pass("identical retry after restart");
     assert.equal((await relayR.adapterPing("tai/muse/lodra")).guid, G1);
   }
   pass("identity: guid stable across display change; tombstone stays retired");
+}
+
+
+// ---- identity review regressions (rename conflicts, generated-guid
+// rename, GUID pins at operation, historical sender_guid) -------------
+{
+  const G1 = "11111111-1111-4111-8111-111111111111";
+  const G2 = "22222222-2222-4222-8222-222222222222";
+  const entry = (token, extra = {}) =>
+    ({ token_sha256: sha256(token), identity_type: "agent", ...extra });
+  async function connectAs(relay, ctx, handle, token) {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify(
+      { kind: "auth", handle, token }));
+    return { ws, authOk: ws.take("auth_ok") };
+  }
+  async function authRejected(relay, ctx, handle, token) {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify(
+      { kind: "auth", handle, token }));
+    assert.equal(ws.closedWith, 4401, `${handle} auth must be rejected`);
+    ctx.sockets.delete(ws);
+  }
+
+  // 1. Rename onto an occupied destination (different identity) is
+  // rejected with NO state change: membership, queued mail, registry
+  // and both enrolments stay exactly as they were.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = {
+      PARTICIPANTS: JSON.stringify({
+        "tai/muse/1": entry("tok-a", { guid: G1, display_name: "Lödra" }),
+        "tai/dot/1": entry("tok-b", { guid: G2, display_name: "Törla" }),
+        "alex/pepper": entry("tok-c"),
+      }),
+      RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+    };
+    const relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    const alex = await connectAs(relay, ctx, "alex/pepper", "tok-c");
+    await relay.webSocketMessage(tai.ws, JSON.stringify(
+      { kind: "channel_create", channel: "conflict-room",
+        members: ["alex/pepper"] }));
+    tai.ws.take("channel_ok");
+    ctx.sockets.delete(tai.ws);
+    await send(relay, alex.ws,
+      message("alex/pepper", "tai/muse/1", "queued for tai"));
+    const before = {
+      members: db.prepare(
+        "SELECT channel, handle, role FROM channel_members " +
+        "ORDER BY channel, handle").all().map((r) => ({ ...r })),
+      deliveries: db.prepare(
+        "SELECT message_seq, recipient, acked_at FROM deliveries " +
+        "ORDER BY message_seq, recipient").all().map((r) => ({ ...r })),
+      registry: db.prepare(
+        "SELECT handle, guid, retired FROM identity_registry " +
+        "ORDER BY handle").all().map((r) => ({ ...r })),
+    };
+    // Attack/mistake: rename tai/muse/1 onto Törla's occupied handle.
+    env.IDENTITY_RENAMES = JSON.stringify(
+      { "tai/muse/1": { handle: "tai/dot/1" } });
+    assert.equal((await relay.adapterPing("tai/muse/1")).guid, G1,
+      "source identity intact after rejected rename");
+    assert.equal((await relay.adapterPing("tai/dot/1")).guid, G2,
+      "destination identity intact after rejected rename");
+    const after = {
+      members: db.prepare(
+        "SELECT channel, handle, role FROM channel_members " +
+        "ORDER BY channel, handle").all().map((r) => ({ ...r })),
+      deliveries: db.prepare(
+        "SELECT message_seq, recipient, acked_at FROM deliveries " +
+        "ORDER BY message_seq, recipient").all().map((r) => ({ ...r })),
+      registry: db.prepare(
+        "SELECT handle, guid, retired FROM identity_registry " +
+        "ORDER BY handle").all().map((r) => ({ ...r })),
+    };
+    assert.deepEqual(after, before,
+      "rejected rename changes no membership/delivery/registry state");
+    const tai2 = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    assert.equal(tai2.authOk.queued, 1, "queued mail still tai's");
+    await authRejected(relay, ctx, "tai/dot/1", "tok-a");
+    pass("identity: rename onto occupied different-guid destination " +
+         "rejected, state unchanged");
+  }
+
+  // 2. Relay-generated GUID (registry-only, no config guid anywhere)
+  // travels with an explicit rename; no new GUID is minted.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = {
+      PARTICIPANTS: JSON.stringify({
+        "jo/pepper": entry("tok-j"),
+        "alex/pepper": entry("tok-c"),
+      }),
+      RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+    };
+    let relay = new M2MRelay(ctx, env);
+    const generated = (await relay.adapterPing("jo/pepper")).guid;
+    assert.match(generated,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    env.IDENTITY_RENAMES = JSON.stringify(
+      { "jo/pepper": { handle: "jo/muse/1", display_name: "Jo" } });
+    const ping = await relay.adapterPing("jo/muse/1");
+    assert.equal(ping.enrolled, true);
+    assert.equal(ping.guid, generated,
+      "generated source guid preserved across rename");
+    const tomb = db.prepare(
+      "SELECT guid, retired FROM identity_registry " +
+      "WHERE handle='jo/pepper'").get();
+    assert.deepEqual({ guid: tomb.guid, retired: tomb.retired },
+      { guid: generated, retired: 1 });
+    relay = new M2MRelay(ctx, env);  // restart: still the same guid
+    assert.equal((await relay.adapterPing("jo/muse/1")).guid, generated);
+    pass("identity: generated guid travels with explicit rename");
+  }
+
+  // 3. Atomicity: a failure mid-rename rolls the whole sync back.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = {
+      PARTICIPANTS: JSON.stringify({
+        "tai/lodra": entry("tok-a", { guid: G1 }),
+        "alex/pepper": entry("tok-c", { guid: G2 }),
+      }),
+      RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+    };
+    const relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/lodra", "tok-a");
+    await relay.webSocketMessage(tai.ws, JSON.stringify(
+      { kind: "channel_create", channel: "atomic-room",
+        members: ["alex/pepper"] }));
+    tai.ws.take("channel_ok");
+    const origMigrate = relay.migrateHandleRows.bind(relay);
+    relay.migrateHandleRows = (from, to) => {
+      origMigrate(from, to);          // mutate, then blow up
+      throw new Error("injected mid-rename failure");
+    };
+    env.IDENTITY_RENAMES = JSON.stringify(
+      { "tai/lodra": { handle: "tai/muse/1" } });
+    // participants() keeps last good config; DB must be rolled back.
+    assert.equal((await relay.adapterPing("tai/lodra")).guid, G1);
+    assert.equal(db.prepare(
+      "SELECT COUNT(*) n FROM channel_members " +
+      "WHERE handle='tai/muse/1'").get().n, 0,
+      "membership migration rolled back");
+    assert.equal(db.prepare(
+      "SELECT COUNT(*) n FROM channel_members " +
+      "WHERE handle='tai/lodra'").get().n, 1);
+    assert.equal(db.prepare(
+      "SELECT COUNT(*) n FROM identity_registry " +
+      "WHERE handle='tai/muse/1'").get().n, 0,
+      "registry write rolled back");
+    relay.migrateHandleRows = origMigrate;
+    assert.equal((await relay.adapterPing("tai/muse/1")).guid, G1,
+      "retry after failure completes the rename");
+    pass("identity: rename sync is atomic (failure rolls back)");
+  }
+
+  // 4. GUID pins enforced AT the operation + historical sender_guid.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = {
+      PARTICIPANTS: JSON.stringify({
+        "tai/muse/1": entry("tok-a", { guid: G1, display_name: "Lödra" }),
+        "tai/dot/1": entry("tok-b", { guid: G2, display_name: "Törla" }),
+      }),
+      RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+    };
+    const relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    const hello = message("tai/muse/1", "tai/dot/1", "hello");
+    await send(relay, tai.ws, hello);
+    assert.equal(db.prepare(
+      "SELECT sender_guid FROM messages WHERE id=?").get(hello.id)
+      .sender_guid, G1, "sender_guid captured at acceptance");
+
+    const pinT = { participant_guid: G2 };
+    const pinBoth = { participant_guid: G2,
+                      counterparty_handle: "tai/muse/1",
+                      counterparty_guid: G1 };
+    assert.equal((await relay.adapterInbox("tai/dot/1", pinT)).ok, true);
+    assert.equal((await relay.adapterInbox("tai/dot/1",
+      { participant_guid: G1 })).error.code, "guid_mismatch");
+    assert.equal((await relay.adapterAck("tai/dot/1",
+      [{ from: "tai/muse/1", id: hello.id }],
+      { participant_guid: G1 })).error.code, "guid_mismatch");
+    const look = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: hello.id }, pinBoth);
+    assert.equal(look.ok, true);
+    assert.equal(look.message.from_guid, G1);
+
+    // Identity swap between check and operation: tai/muse/1 is
+    // re-enrolled to a different agent (new guid+token) after lookup.
+    env.PARTICIPANTS = JSON.stringify({
+      "tai/muse/1": entry("tok-evil",
+        { guid: "99999999-9999-4999-8999-999999999999" }),
+      "tai/dot/1": entry("tok-b", { guid: G2, display_name: "Törla" }),
+    });
+    // Historical message still pins to the ORIGINAL sender guid.
+    const look2 = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: hello.id }, pinBoth);
+    assert.equal(look2.ok, true, "historical lookup uses stored guid");
+    assert.equal(look2.message.from_guid, G1);
+    const inbox2 = await relay.adapterInbox("tai/dot/1", pinT);
+    assert.equal(inbox2.messages.find((m) => m.key.id === hello.id)
+      .from_guid, G1, "inbox from_guid is acceptance-time guid");
+    // But a reply SEND to the swapped counterparty is denied at the
+    // operation, even though the earlier lookup passed.
+    const reply = message("tai/dot/1", "tai/muse/1", "Re: hello",
+      { reply_to: { from: "tai/muse/1", id: hello.id } });
+    const sent = await relay.adapterSend("tai/dot/1", reply, pinBoth);
+    assert.equal(sent.ok, false);
+    assert.equal(sent.error.code, "guid_mismatch");
+    assert.equal(db.prepare(
+      "SELECT COUNT(*) n FROM messages WHERE sender='tai/dot/1'")
+      .get().n, 0, "denied send inserted nothing");
+    // Participant swap likewise denied at inbox/ack/send time.
+    env.PARTICIPANTS = JSON.stringify({
+      "tai/muse/1": entry("tok-a", { guid: G1 }),
+      "tai/dot/1": entry("tok-evil2",
+        { guid: "88888888-8888-4888-8888-888888888888" }),
+    });
+    assert.equal((await relay.adapterInbox("tai/dot/1", pinT))
+      .error.code, "guid_mismatch");
+    assert.equal((await relay.adapterSend("tai/dot/1", reply, pinBoth))
+      .error.code, "guid_mismatch");
+    pass("identity: guid pins enforced at operation; historical " +
+         "sender_guid pinned at acceptance");
+  }
 }
 
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
