@@ -12,14 +12,36 @@
 //
 // Config (env / secrets):
 //   PARTICIPANTS      secret JSON, either
-//                     {"tai/lodra": {"token_sha256": "<hex>",
-//                                    "identity_type": "agent"|"human"}}
-//                     or legacy {"tai/lodra": "<hex>"} (identity_type
-//                     defaults to "agent"); the relay.py shape
-//                     {"participants": {...}} is also accepted. The
-//                     enrolled identity_type is authoritative — auth-frame
-//                     identity claims are ignored, capabilities/display_name
-//                     are descriptive only.
+//                     {"tai/muse/lodra": {"token_sha256": "<hex>",
+//                                    "identity_type": "agent"|"human",
+//                                    "guid": "<uuid>",
+//                                    "display_name": "Lödra"}}
+//                     or legacy {"tai/lodra": "<hex>"} (2-segment handle,
+//                     identity_type defaults to "agent"); the relay.py
+//                     shape {"participants": {...}} is also accepted.
+//                     Handles are <user>/<type>/<instance> (legacy
+//                     <user>/<instance> also valid); segments match
+//                     [a-z0-9][a-z0-9-_]*. Known types: dot, muse,
+//                     grokbot, hermes, openclaw, duet — the registry is
+//                     extensible, unknown types are allowed. An entry
+//                     may instead be a tombstone {"retired": true,
+//                     "guid": "<uuid>", "display_name": "..."} (no token
+//                     needed; auth as that handle is rejected). Entries
+//                     with an invalid handle or guid, and later entries
+//                     reusing another entry's guid, are ignored. The
+//                     enrolled identity_type/guid/display_name are
+//                     authoritative — auth-frame identity claims are
+//                     ignored and an auth-frame display_name is only a
+//                     descriptive fallback when no enrolled name exists;
+//                     it never updates the registry.
+//   IDENTITY_RENAMES  optional JSON {"old/handle": {"handle":
+//                     "new/handle", "display_name": "Name",
+//                     "guid": "<optional uuid>"}} applied idempotently
+//                     whenever config changes: the credential entry is
+//                     rekeyed to the new handle (token hash preserved),
+//                     membership/delivery rows migrate, and the old
+//                     handle is tombstoned in the identity registry
+//                     (see SPEC identity section).
 //   RATE_PER_HOUR     send rate limit per participant (default 30)
 //   RATE_BURST        token-bucket capacity (default 5)
 //   RETENTION_DAYS    prune bodies this long after final ack (default 30)
@@ -52,22 +74,163 @@ function isObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function parseParticipants(raw) {
+const HANDLE_SEGMENT_RE = /^[a-z0-9][a-z0-9-_]*$/;
+const GUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+// Known handle <type> segments. Documentation/registry only: unknown
+// types are allowed so new agent kinds need no relay upgrade.
+export const KNOWN_HANDLE_TYPES =
+  ["dot", "muse", "grokbot", "hermes", "openclaw", "duet"];
+
+// <user>/<type>/<instance>, or legacy <user>/<instance>. Each segment
+// [a-z0-9][a-z0-9-_]*; total length bounded. "all" is not a handle.
+export function isValidHandle(v) {
+  if (typeof v !== "string" || v.length > 128) return false;
+  const parts = v.split("/");
+  return (parts.length === 2 || parts.length === 3) &&
+    parts.every((seg) => HANDLE_SEGMENT_RE.test(seg));
+}
+
+function normalizeGuid(v) {
+  if (typeof v !== "string" || !GUID_RE.test(v)) return null;
+  const guid = v.toLowerCase();
+  return guid === "00000000-0000-0000-0000-000000000000" ? null : guid;
+}
+
+// Enrolled display name: Unicode, at most 64 code points, no controls.
+// An invalid enrolled name is dropped (field ignored, entry kept).
+function enrolledDisplayName(v) {
+  if (typeof v !== "string") return null;
+  const name = v.trim();
+  if (!name || [...name].length > 64 ||
+      /[\u0000-\u001f\u007f]/.test(name)) return null;
+  return name;
+}
+
+// Parse PARTICIPANTS into entries (active + retired tombstones), in
+// config order. Invalid handles/guids and later duplicate-guid entries
+// are ignored; a non-retired entry needs a valid token hash.
+function parseParticipantEntries(raw) {
   const out = new Map();
   if (!raw) return out;
   let data;
   try { data = JSON.parse(raw); } catch { return out; }
   const map = isObject(data) ? (data.participants ?? data) : null;
   if (!isObject(map)) return out;
+  const seenGuids = new Set();
   for (const [handle, value] of Object.entries(map)) {
-    if (!handle) continue;
-    const hash = typeof value === "string" ? value : value?.token_sha256;
-    if (typeof hash !== "string" || !/^[0-9a-fA-F]{64}$/.test(hash)) continue;
+    if (!isValidHandle(handle)) continue;
+    const retired = isObject(value) && value.retired === true;
+    let guid = null;
+    if (isObject(value) && value.guid !== undefined && value.guid !== null) {
+      guid = normalizeGuid(value.guid);
+      if (!guid) continue;  // malformed guid: entry ignored
+    }
+    if (guid && seenGuids.has(guid)) continue;  // later duplicate ignored
+    let hash = null;
+    if (!retired) {
+      hash = typeof value === "string" ? value : value?.token_sha256;
+      if (typeof hash !== "string" || !/^[0-9a-fA-F]{64}$/.test(hash)) {
+        continue;
+      }
+      hash = hash.toLowerCase();
+    }
+    if (guid) seenGuids.add(guid);
     const identity = isObject(value) && value.identity_type === "human"
       ? "human" : "agent";
-    out.set(handle, { token_sha256: hash.toLowerCase(), identity_type: identity });
+    out.set(handle, {
+      token_sha256: hash,
+      identity_type: identity,
+      guid,
+      display_name: isObject(value)
+        ? enrolledDisplayName(value.display_name) : null,
+      retired,
+    });
   }
   return out;
+}
+
+// Parse IDENTITY_RENAMES into [{from, to, guid, display_name}] in an
+// order where chains apply left-to-right (a->b before b->c). Invalid
+// entries and rename cycles are ignored.
+function parseIdentityRenames(raw) {
+  if (!raw) return [];
+  let data;
+  try { data = JSON.parse(raw); } catch { return []; }
+  if (!isObject(data)) return [];
+  const renames = [];
+  for (const [from, value] of Object.entries(data)) {
+    if (!isValidHandle(from) || !isObject(value) ||
+        !isValidHandle(value.handle) || value.handle === from) continue;
+    let guid = null;
+    if (value.guid !== undefined && value.guid !== null) {
+      guid = normalizeGuid(value.guid);
+      if (!guid) continue;
+    }
+    renames.push({
+      from, to: value.handle, guid,
+      display_name: enrolledDisplayName(value.display_name),
+    });
+  }
+  // Drop cycles (a->b, b->a): following the chain revisits a handle.
+  const byFrom = new Map(renames.map((r) => [r.from, r]));
+  const cyclic = new Set();
+  for (const r of renames) {
+    const seen = new Set([r.from]);
+    let cur = r;
+    while (byFrom.has(cur.to)) {
+      cur = byFrom.get(cur.to);
+      if (seen.has(cur.from)) { cyclic.add(r.from); break; }
+      seen.add(cur.from);
+    }
+  }
+  const acyclic = renames.filter((r) => !cyclic.has(r.from));
+  // Topological order: a rename whose source is another rename's target
+  // applies after that rename.
+  const ordered = [];
+  const remaining = [...acyclic];
+  while (remaining.length) {
+    const i = remaining.findIndex(
+      (r) => !remaining.some((o) => o !== r && o.to === r.from));
+    ordered.push(remaining.splice(i < 0 ? 0 : i, 1)[0]);
+  }
+  return ordered;
+}
+
+// Rekey credential entries for renames. Token hash and identity_type are
+// preserved; an entry already enrolled under the new handle wins, with
+// guid/display_name filled from the old entry / rename when absent.
+function applyRenamesToEntries(entries, renames) {
+  for (const rename of renames) {
+    const oldEntry = entries.get(rename.from);
+    const newEntry = entries.get(rename.to);
+    if (oldEntry && !oldEntry.retired) {
+      if (newEntry && !newEntry.retired) {
+        newEntry.guid ??= oldEntry.guid ?? rename.guid;
+        newEntry.display_name ??=
+          rename.display_name ?? oldEntry.display_name;
+      } else {
+        entries.set(rename.to, {
+          ...oldEntry,
+          guid: oldEntry.guid ?? rename.guid,
+          display_name: rename.display_name ?? oldEntry.display_name,
+        });
+      }
+      entries.delete(rename.from);
+    } else if (newEntry && !newEntry.retired) {
+      newEntry.guid ??= rename.guid;
+      newEntry.display_name ??= rename.display_name;
+    }
+  }
+  // A guid injected by a rename may duplicate another entry's guid:
+  // first claim wins, the injected duplicate is dropped (the registry
+  // then supplies/generates that entry's guid).
+  const claimed = new Set();
+  for (const entry of entries.values()) {
+    if (!entry.guid) continue;
+    if (claimed.has(entry.guid)) entry.guid = null;
+    else claimed.add(entry.guid);
+  }
 }
 
 async function sha256Hex(text) {
@@ -107,8 +270,13 @@ function sanitizeCapabilities(v) {
   return out;
 }
 
+// Auth-frame display name: descriptive fallback only (enrolled name
+// wins; this never updates the registry). Trimmed, controls stripped,
+// truncated to 64 code points.
 function sanitizeDisplayName(v) {
-  return typeof v === "string" && v ? v.slice(0, 100) : null;
+  if (typeof v !== "string") return null;
+  const name = v.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return name ? [...name].slice(0, 64).join("") : null;
 }
 
 function validIsoDate(s) {
@@ -124,12 +292,13 @@ function validIsoDate(s) {
 }
 
 function isHandle(v) {
-  return typeof v === "string" && v.length >= 1 && v.length <= 128;
+  return isValidHandle(v);
 }
 
-function validHandleList(v, { nonEmpty = false } = {}) {
+function validHandleList(v, { nonEmpty = false, allowAll = false } = {}) {
   return Array.isArray(v) && v.length <= MAX_TO &&
-    (!nonEmpty || v.length > 0) && v.every(isHandle) &&
+    (!nonEmpty || v.length > 0) &&
+    v.every((h) => isHandle(h) || (allowAll && h === "all")) &&
     new Set(v).size === v.length;
 }
 
@@ -159,7 +328,7 @@ function canonicalize(msg, handle) {
       detail: "message 'from' must equal authenticated handle",
     };
   }
-  if (!validHandleList(msg.to, { nonEmpty: true })) {
+  if (!validHandleList(msg.to, { nonEmpty: true, allowAll: true })) {
     return bad(`to must be a non-empty array of at most ${MAX_TO} unique handles`);
   }
   if (msg.to.includes("all") && msg.to.length !== 1) {
@@ -257,7 +426,10 @@ export class M2MRelay extends DurableObjectBase {
     this.env = env;
     this.sql = ctx.storage.sql;
     this._participantsRaw = undefined;
-    this._participants = new Map();
+    this._renamesRaw = undefined;
+    this._participants = new Map();  // effective (active, non-blocked)
+    this._identityRows = new Map();  // registry cache: handle -> row
+    this._configNonEmpty = false;
     try {
       this.initSchema();
     } catch (e) {
@@ -265,6 +437,11 @@ export class M2MRelay extends DurableObjectBase {
       // idempotently and legacy tables (if any) are retried next start.
       console.error("m2m schema init failed", e);
       try { this.createCoreTables(); } catch { /* surfaced on first use */ }
+    }
+    // Seed the identity registry / apply renames on init (idempotent;
+    // also re-applied whenever PARTICIPANTS/IDENTITY_RENAMES change).
+    try { this.participants(); } catch (e) {
+      console.error("m2m identity sync failed", e);
     }
   }
 
@@ -347,6 +524,15 @@ export class M2MRelay extends DurableObjectBase {
         tokens REAL NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS identity_registry (
+        handle TEXT PRIMARY KEY,
+        guid TEXT NOT NULL,
+        display_name TEXT,
+        retired INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_identity_guid
+        ON identity_registry (guid);
       CREATE INDEX IF NOT EXISTS idx_messages_received
         ON messages (received_at);
       CREATE INDEX IF NOT EXISTS idx_messages_channel_thread
@@ -613,13 +799,235 @@ export class M2MRelay extends DurableObjectBase {
     }
   }
 
+  // Effective participants: active entries only (retired tombstones and
+  // tombstone-blocked re-enrolments excluded), each with a resolved
+  // guid. Recomputed — with identity-registry seeding and rename
+  // migration — whenever PARTICIPANTS or IDENTITY_RENAMES changes.
   participants() {
     const raw = this.env?.PARTICIPANTS;
-    if (raw !== this._participantsRaw) {
-      this._participantsRaw = raw;
-      this._participants = parseParticipants(raw);
+    const renamesRaw = this.env?.IDENTITY_RENAMES;
+    if (raw !== this._participantsRaw || renamesRaw !== this._renamesRaw) {
+      try {
+        this.syncIdentity(raw, renamesRaw);
+        this._participantsRaw = raw;
+        this._renamesRaw = renamesRaw;
+      } catch (e) {
+        // Keep serving the last good config; retry on the next call
+        // (raw values are only cached after a successful sync).
+        console.error("m2m identity sync failed", e);
+      }
     }
     return this._participants;
+  }
+
+  ensureIdentityTable() {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS identity_registry (
+        handle TEXT PRIMARY KEY,
+        guid TEXT NOT NULL,
+        display_name TEXT,
+        retired INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_identity_guid
+        ON identity_registry (guid);`);
+  }
+
+  // Upsert one registry row, writing only on change so updated_at
+  // reflects the last real identity change. `rows` is the sync cache.
+  writeIdentity(rows, handle, guid, displayName, retired) {
+    const existing = rows.get(handle);
+    const row = {
+      handle, guid, display_name: displayName ?? null,
+      retired: retired ? 1 : 0,
+      updated_at: existing?.updated_at ?? 0,
+    };
+    if (!existing || existing.guid !== row.guid ||
+        (existing.display_name ?? null) !== row.display_name ||
+        !!existing.retired !== !!row.retired) {
+      row.updated_at = Date.now();
+      this.sql.exec(
+        `INSERT INTO identity_registry
+           (handle, guid, display_name, retired, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET guid=excluded.guid,
+           display_name=excluded.display_name,
+           retired=excluded.retired, updated_at=excluded.updated_at`,
+        row.handle, row.guid, row.display_name, row.retired,
+        row.updated_at);
+    }
+    rows.set(handle, row);
+    return row;
+  }
+
+  // Move membership/delivery/rate rows from an old handle to its new
+  // handle (rename). Historical message sender/recipients are NOT
+  // rewritten: delivery identity (from, id) and receipts stay as sent;
+  // the sender's guid/display resolve through the registry instead.
+  // Idempotent: with no old rows left it is a no-op.
+  migrateHandleRows(oldHandle, newHandle) {
+    if (oldHandle === newHandle) return;
+    let membershipChanged = false;
+    for (const m of this.sql.exec(
+        "SELECT channel, role, joined_at FROM channel_members " +
+        "WHERE handle=?", oldHandle).toArray()) {
+      const existing = this.sql.exec(
+        "SELECT role, joined_at FROM channel_members " +
+        "WHERE channel=? AND handle=?", m.channel, newHandle)
+        .toArray()[0];
+      if (!existing) {
+        this.sql.exec(
+          "UPDATE channel_members SET handle=? " +
+          "WHERE channel=? AND handle=?",
+          newHandle, m.channel, oldHandle);
+      } else {
+        this.sql.exec(
+          "UPDATE channel_members SET role=?, joined_at=? " +
+          "WHERE channel=? AND handle=?",
+          (m.role === "admin" || existing.role === "admin")
+            ? "admin" : "member",
+          Math.min(m.joined_at, existing.joined_at),
+          m.channel, newHandle);
+        this.sql.exec(
+          "DELETE FROM channel_members WHERE channel=? AND handle=?",
+          m.channel, oldHandle);
+      }
+      membershipChanged = true;
+    }
+    for (const d of this.sql.exec(
+        "SELECT message_seq, acked_at FROM deliveries WHERE recipient=?",
+        oldHandle).toArray()) {
+      this.mergeDelivery(d.message_seq, newHandle, d.acked_at);
+    }
+    this.sql.exec("DELETE FROM deliveries WHERE recipient=?", oldHandle);
+    const bucket = this.sql.exec(
+      "SELECT handle FROM rate_buckets WHERE handle=?", newHandle)
+      .toArray()[0];
+    if (bucket) {
+      this.sql.exec("DELETE FROM rate_buckets WHERE handle=?", oldHandle);
+    } else {
+      this.sql.exec(
+        "UPDATE rate_buckets SET handle=? WHERE handle=?",
+        newHandle, oldHandle);
+    }
+    this.sql.exec(
+      "UPDATE channels SET created_by=? WHERE created_by=?",
+      newHandle, oldHandle);
+    this.sql.exec(
+      "UPDATE closed_threads SET closed_by=? WHERE closed_by=?",
+      newHandle, oldHandle);
+    if (membershipChanged) this.bumpMembership();
+  }
+
+  syncIdentity(raw, renamesRaw) {
+    const entries = parseParticipantEntries(raw);
+    const renames = parseIdentityRenames(renamesRaw);
+    applyRenamesToEntries(entries, renames);
+    this.ensureIdentityTable();
+    const rows = new Map(this.sql.exec(
+      "SELECT handle, guid, display_name, retired, updated_at " +
+      "FROM identity_registry").toArray().map((r) => [r.handle, r]));
+
+    // Tombstone block: re-enrolling a retired handle with a different
+    // or absent guid does not resurrect it; the same guid resurrects
+    // only if no other active handle currently holds that guid.
+    const blocked = new Set();
+    for (const [handle, entry] of entries) {
+      if (entry.retired) continue;
+      const row = rows.get(handle);
+      if (!row?.retired) continue;
+      const heldElsewhere = [...rows.values()].some((r) =>
+        r.handle !== handle && r.guid === entry.guid && !r.retired);
+      if (entry.guid !== row.guid || heldElsewhere) blocked.add(handle);
+    }
+
+    // Migrations: explicit renames, plus guid-preserving handle changes
+    // in PARTICIPANTS alone (new handle enrolled with a guid the
+    // registry knows under an absent old handle).
+    const tombstonePairs = renames.map(
+      (r) => ({ from: r.from, to: r.to, guid: r.guid,
+                display_name: r.display_name }));
+    for (const rename of renames) {
+      if (!blocked.has(rename.to)) {
+        this.migrateHandleRows(rename.from, rename.to);
+      }
+    }
+    for (const [handle, entry] of entries) {
+      if (entry.retired || !entry.guid || blocked.has(handle)) continue;
+      for (const row of [...rows.values()]) {
+        if (row.guid === entry.guid && row.handle !== handle &&
+            !entries.has(row.handle)) {
+          this.migrateHandleRows(row.handle, handle);
+          tombstonePairs.push({ from: row.handle, to: handle,
+                                guid: entry.guid, display_name: null });
+        }
+      }
+    }
+
+    // Seed active entries: enrolled guid wins, else the registry guid
+    // for this handle, else generate+persist one. Enrolled display
+    // name is authoritative (removing it clears the registry name).
+    const effective = new Map();
+    const claimed = new Map();  // guid -> handle
+    for (const [handle, entry] of entries) {
+      if (entry.retired || blocked.has(handle)) continue;
+      const guid = entry.guid ?? rows.get(handle)?.guid ??
+        crypto.randomUUID();
+      if (claimed.has(guid)) continue;  // later duplicate guid ignored
+      claimed.set(guid, handle);
+      effective.set(handle, { ...entry, guid, retired: false });
+      this.writeIdentity(rows, handle, guid, entry.display_name, false);
+    }
+
+    // Seed retired tombstones from config (no token needed). An
+    // existing registry guid for the handle is kept on conflict.
+    for (const [handle, entry] of entries) {
+      if (!entry.retired || effective.has(handle)) continue;
+      const existing = rows.get(handle);
+      const guid = existing?.guid ?? entry.guid ?? crypto.randomUUID();
+      if (claimed.has(guid) && claimed.get(guid) !== handle) continue;
+      this.writeIdentity(rows, handle, guid,
+        entry.display_name ?? existing?.display_name ?? null, true);
+    }
+
+    // Tombstone rename sources (old handle stays reserved for this
+    // guid; auth as the old handle is rejected because it is no longer
+    // an effective participant).
+    for (const pair of tombstonePairs) {
+      if (effective.has(pair.from)) continue;
+      const guid = effective.get(pair.to)?.guid ??
+        rows.get(pair.from)?.guid ?? pair.guid ?? crypto.randomUUID();
+      const display = rows.get(pair.from)?.display_name ??
+        pair.display_name ??
+        effective.get(pair.to)?.display_name ?? null;
+      this.writeIdentity(rows, pair.from, guid, display, true);
+    }
+
+    this._participants = effective;
+    this._identityRows = rows;
+    this._configNonEmpty = entries.size > 0;
+  }
+
+  // Resolve guid + display name for a handle (enrolled, historical, or
+  // tombstoned). Enrolled display name wins; then a descriptive
+  // fallback (auth-frame name); then the registry. For a tombstoned
+  // sender whose guid now lives under a new handle, the current
+  // display name of that identity is preferred.
+  identityFor(handle, fallbackDisplay = null) {
+    const entry = this.participants().get(handle);
+    const row = this._identityRows.get(handle);
+    const guid = entry?.guid ?? row?.guid ?? null;
+    let display = entry?.display_name ?? fallbackDisplay ??
+      row?.display_name ?? null;
+    if (row?.retired && guid) {
+      const active = [...this._identityRows.values()].find(
+        (r) => r.guid === guid && !r.retired);
+      if (active) {
+        display = this._participants.get(active.handle)?.display_name ??
+          active.display_name ?? display;
+      }
+    }
+    return { guid, display_name: display };
   }
 
   identityOf(handle) {
@@ -677,13 +1085,18 @@ export class M2MRelay extends DurableObjectBase {
   // empty rooms deleted. No-op if enrolment is empty/unparseable.
   reconcileDeprovisioned() {
     const participants = this.participants();
-    if (participants.size === 0) return;
+    // Empty/unparseable config never wipes memberships; a config whose
+    // entries are all retired tombstones does deprovision.
+    if (!this._configNonEmpty) return;
     const enrolled = [...participants.keys()];
-    const marks = enrolled.map(() => "?").join(",");
-    const stale = this.sql.exec(
-      `SELECT DISTINCT handle FROM channel_members
-       WHERE handle NOT IN (${marks})`, ...enrolled)
-      .toArray().map((r) => r.handle);
+    const stale = enrolled.length
+      ? this.sql.exec(
+          `SELECT DISTINCT handle FROM channel_members
+           WHERE handle NOT IN (${enrolled.map(() => "?").join(",")})`,
+          ...enrolled).toArray().map((r) => r.handle)
+      : this.sql.exec(
+          "SELECT DISTINCT handle FROM channel_members")
+          .toArray().map((r) => r.handle);
     for (const handle of stale) {
       const rooms = this.sql.exec(
         "SELECT channel FROM channel_members WHERE handle=?", handle)
@@ -865,14 +1278,18 @@ export class M2MRelay extends DurableObjectBase {
     if (current.handle) {
       return this.error(ws, "bad_message", "already authenticated");
     }
-    // Server-enrolled identity is authoritative; capabilities/display_name
-    // are descriptive only.
+    // Server-enrolled identity is authoritative; capabilities are
+    // descriptive only, and an auth-frame display_name is only a
+    // fallback when no enrolled name exists (it never updates the
+    // registry — rename the display via PARTICIPANTS/IDENTITY_RENAMES).
     const capabilities = sanitizeCapabilities(frame.capabilities);
-    const displayName = sanitizeDisplayName(frame.display_name);
+    const displayName = enrolled.display_name ??
+      sanitizeDisplayName(frame.display_name);
     ws.serializeAttachment({
       handle,
       tokenHash: enrolled.token_sha256,
       identityType: enrolled.identity_type,
+      guid: enrolled.guid,
       capabilities,
       displayName,
       connectedAt: Date.now(),
@@ -884,6 +1301,7 @@ export class M2MRelay extends DurableObjectBase {
       kind: "auth_ok",
       protocol: 2,
       handle,
+      guid: enrolled.guid,
       identity_type: enrolled.identity_type,
       capabilities,
       display_name: displayName,
@@ -1191,12 +1609,17 @@ export class M2MRelay extends DurableObjectBase {
   async prune() {
     try {
       const participants = this.participants();
-      if (participants.size > 0) {
+      if (this._configNonEmpty) {
         const enrolled = [...participants.keys()];
-        const marks = enrolled.map(() => "?").join(",");
-        this.sql.exec(
-          `DELETE FROM deliveries WHERE acked_at IS NULL
-             AND recipient NOT IN (${marks})`, ...enrolled);
+        if (enrolled.length) {
+          this.sql.exec(
+            `DELETE FROM deliveries WHERE acked_at IS NULL
+               AND recipient NOT IN (${enrolled.map(() => "?").join(",")})`,
+            ...enrolled);
+        } else {
+          this.sql.exec(
+            "DELETE FROM deliveries WHERE acked_at IS NULL");
+        }
       }
       const now = Date.now();
       const pendingDays = envNumber(this.env, "PENDING_TTL_DAYS", 30,
@@ -1276,16 +1699,26 @@ export class M2MRelay extends DurableObjectBase {
     return isHandle(handle) ? this.participants().get(handle) ?? null : null;
   }
 
-  adapterDenied() {
-    return { ok: false, error: { code: "not_enrolled",
-      detail: "participant is not enrolled on this relay" } };
+  adapterDenied(handle) {
+    return { ok: false,
+             participant: typeof handle === "string" ? handle : null,
+             enrolled: false,
+             error: { code: "not_enrolled",
+               detail: "participant is not enrolled on this relay" } };
+  }
+
+  // Identity for adapter surfaces: enrolled/registry guid+display,
+  // with a live auth-frame display name as descriptive fallback only.
+  senderIdentity(handle) {
+    return this.identityFor(handle, this.onlineInfo(handle).display_name);
   }
 
   async adapterPing(handle) {
     const enrolled = this.adapterEnrolled(handle);
-    if (!enrolled) return this.adapterDenied();
-    return { ok: true, participant: handle,
-             identity_type: enrolled.identity_type };
+    if (!enrolled) return this.adapterDenied(handle);
+    return { ok: true, participant: handle, guid: enrolled.guid,
+             display_name: this.senderIdentity(handle).display_name,
+             identity_type: enrolled.identity_type, enrolled: true };
   }
 
   // Pending (unacked) deliveries for the participant. Fetching does not
@@ -1293,19 +1726,27 @@ export class M2MRelay extends DurableObjectBase {
   // re-reads rather than loses messages. Room messages are released only
   // while the participant is still a member, as on websocket reconnect.
   async adapterInbox(handle) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
     this.reconcileDeprovisioned();
     await this.prune();
+    const senders = new Map();
     const messages = this.queuedFor(handle)
       .filter((item) => item.channel === null ||
         this.memberRole(item.channel, handle))
-      .map((item) => ({ key: item.key, seq: item.seq,
-                        message: item.message }));
+      .map((item) => {
+        if (!senders.has(item.key.from)) {
+          senders.set(item.key.from, this.senderIdentity(item.key.from));
+        }
+        const sender = senders.get(item.key.from);
+        return { key: item.key, seq: item.seq, message: item.message,
+                 from_guid: sender.guid,
+                 from_display_name: sender.display_name };
+      });
     return { ok: true, participant: handle, messages };
   }
 
   async adapterAck(handle, deliveries) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
     if (!Array.isArray(deliveries) || deliveries.length > MAX_ACK_IDS ||
         !deliveries.every((d) => isObject(d) &&
           Object.keys(d).sort().join(",") === "from,id" &&
@@ -1324,7 +1765,7 @@ export class M2MRelay extends DurableObjectBase {
   // sending. Messages not addressed to the participant are reported as
   // not found, never leaked.
   async adapterLookup(handle, key) {
-    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied(handle);
     if (!isObject(key) || !isHandle(key.from) ||
         typeof key.id !== "string" || !ULID_RE.test(key.id)) {
       return { ok: false, error: { code: "bad_message",
@@ -1361,6 +1802,8 @@ export class M2MRelay extends DurableObjectBase {
       channel: row.channel,
       thread: row.thread,
       from: key.from,
+      from_guid: this.senderIdentity(key.from).guid,
+      from_display_name: this.senderIdentity(key.from).display_name,
       to: recipients,
       type: envelope?.type ?? null,
       // Gate-relevant: adapters must not reply unattended when true
@@ -1380,7 +1823,7 @@ export class M2MRelay extends DurableObjectBase {
   // membership / turn-budget / rate-limit path as a websocket send.
   async adapterSend(handle, msg) {
     const enrolled = this.adapterEnrolled(handle);
-    if (!enrolled) return this.adapterDenied();
+    if (!enrolled) return this.adapterDenied(handle);
     const result = await this.routeCore(handle, enrolled.identity_type, msg);
     if (result.error) return { ok: false, error: result.error };
     return { ok: true, participant: handle, receipt: result.receipt };
@@ -1639,11 +2082,16 @@ export class M2MRelay extends DurableObjectBase {
         best = state;
       }
     }
-    if (!best) return { online: false, capabilities: [], display_name: null };
+    const identity = this.identityFor(handle, best?.displayName ?? null);
+    if (!best) {
+      return { online: false, capabilities: [],
+               display_name: identity.display_name, guid: identity.guid };
+    }
     return {
       online: true,
       capabilities: best.capabilities ?? [],
-      display_name: best.displayName ?? null,
+      display_name: identity.display_name,
+      guid: identity.guid,
     };
   }
 
@@ -1666,10 +2114,12 @@ export class M2MRelay extends DurableObjectBase {
   notifyPresence(handle, online, lastState = null, excludeWs = null) {
     const info = online
       ? this.onlineInfo(handle)
-      : { capabilities: [], display_name: lastState?.displayName ?? null };
+      : { capabilities: [],
+          ...this.identityFor(handle, lastState?.displayName ?? null) };
     const frame = {
       kind: "presence",
       handle,
+      guid: info.guid ?? lastState?.guid ?? null,
       online,
       identity_type: this.identityOf(handle) ??
         lastState?.identityType ?? "agent",

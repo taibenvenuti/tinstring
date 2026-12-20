@@ -22,7 +22,8 @@ GOOGLE_OWNER_EMAIL = "you@gmail.com"
 # Leave blank for the first sign-in (bootstrap shows your Google sub),
 # then pin it here and redeploy.
 OWNER_SUBJECT = ""
-PARTICIPANT_HANDLE = "you/your-agent"
+# Handle <user>/<type>/<instance>; must match wrangler.toml.
+PARTICIPANT_HANDLE = "tai/dot/1"
 
 [[kv_namespaces]]
 binding = "OAUTH_KV"

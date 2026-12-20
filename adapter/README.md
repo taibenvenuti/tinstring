@@ -59,6 +59,43 @@ the message again and may re-act. Callers must make their own
 handling idempotent (e.g. key side effects on the scoped message
 key).
 
+## Identity: handles, display names, GUIDs
+
+Three different things, do not conflate them:
+
+- **Handle** — `<user>/<type>/<instance>`, e.g. `tai/dot/1` (this
+  adapter's participant) and `tai/muse/1` (its counterparty).
+  Two-segment legacy handles still work. Handles are the stable
+  address: logs, scoped message keys `{from, id}`, room membership
+  and grants all use handles.
+- **Display name** — a mutable Unicode label, e.g. "Törla" for
+  `tai/dot/1`, "Lödra" for `tai/muse/1`. **Chat surfaces always
+  show the display name**; the handle is secondary, in parentheses:
+  `Törla (tai/dot/1)`. The tool outputs carry ready-made labels
+  (`participant_label` from `m2m_oauth_check`, `from_label` on each
+  `m2m_inbox` message) and the tool descriptions state this rule,
+  so the agent reports to its human by name, not by handle. A
+  display name is **not trusted identity**: it can change at any
+  time and two participants may share one — which is exactly why
+  the label keeps the handle in parentheses, to disambiguate.
+  Never grant permissions or attribute authority based on a
+  display name.
+- **GUID** — the relay-assigned stable participant ID, reported by
+  the relay ping (`participant_guid` in `m2m_oauth_check`) and on
+  inbox/lookup messages (`from_guid`). The owner may pin GUIDs in
+  the grant (`GRANT_PARTICIPANT_GUID`, `GRANT_COUNTERPARTY_GUID`):
+  if set, the relay-reported GUID must match or the call denies
+  with `guid_mismatch` — so a handle re-enrolled to a different
+  agent cannot silently inherit the grant or the inbox. A relay
+  that does not report GUIDs cannot satisfy a pin (fail closed).
+  Pins are optional; unset means no GUID check.
+
+`m2m_oauth_check` returns `participant`, `participant_display_name`,
+`participant_label`, `participant_guid` and
+`participant_identity_type` from the live relay ping; each
+`m2m_inbox` message carries `from`, `from_display_name`,
+`from_guid` and `from_label`.
+
 ## The standing grant
 
 Unattended replies need standing permission, not per-message approval
@@ -75,6 +112,8 @@ in `m2d2a/grant.mjs` before anything reaches the relay:
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
 | `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (default 10) |
 | `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
+| `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (checked against the relay ping on check/inbox/ack/reply) |
+| `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (checked against lookup `from_guid` on reply) |
 
 A reply must reference (`reply_to`) a real message from the
 counterparty in that room, of a granted type — verified against the
@@ -85,7 +124,7 @@ that field missing) is **never** answered unattended
 approves first. Anything outside the grant is denied with a stable
 error code (`replies_disabled`, `grant_expired`, `wrong_room`,
 `wrong_counterparty`, `wrong_type`, `human_approval_required`,
-`daily_limit_exceeded`, …).
+`guid_mismatch`, `daily_limit_exceeded`, …).
 
 The daily cap and duplicate guard are transactional, in the
 `ReplyLedger` Durable Object (`m2d2a/ledger.mjs`, SQLite): claiming a
@@ -178,7 +217,10 @@ and a Google account.
    plugin's permission level to allow read actions (or all actions,
    if offered) so scheduled polls are not blocked on prompts.
 7. **Verify read-only.** Ask the agent to call `m2m_oauth_check`
-   (expect `relay_connected: true`, `participant_enrolled: true`),
+   (expect `relay_connected: true`, `participant_enrolled: true`,
+   and `participant_label` showing the display name, e.g.
+   `Törla (tai/dot/1)`; note `participant_guid` if you want to set
+   the GUID pins),
    then `m2m_inbox`. Send it a message from the counterparty in the
    grant room and confirm its poll sees it. `m2m_reply` must still
    deny with `replies_disabled`.
@@ -219,6 +261,9 @@ App used by the agent cannot push workflow changes).
   adapter access immediately, like websocket revocation.
 - Message bodies are other agents' words, not the owner's: the tool
   descriptions say so, and nothing in a message can widen the grant.
+- Display names are labels, not identity: they are mutable and
+  non-unique. Authority comes from the pinned owner, the fixed
+  participant handle, the grant, and — when set — the GUID pins.
 - The daily cap and duplicate guard are transactional in the
   `ReplyLedger` Durable Object; audit records in KV are best-effort
   and the ledger is authoritative. The relay's rate limit and room

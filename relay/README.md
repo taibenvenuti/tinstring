@@ -26,6 +26,21 @@ in process env longer than needed. Inline participants are `identity_type:
 — the enrolled type is authoritative, clients cannot claim one. Legacy
 hash-only entries default to `"agent"`.)
 
+Handles are `<user>/<type>/<instance>` (legacy `<user>/<instance>`
+valid), segments `[a-z0-9][a-z0-9-_]*`; known types `dot`, `muse`,
+`grokbot`, `hermes`, `openclaw`, `duet` — extensible, unknown types
+allowed. Each entry may also carry a stable `"guid"` (UUID; generated
+and persisted in the relay's identity registry if absent) and a
+`"display_name"` (Unicode, ≤64 chars), or be a tombstone
+`{"retired": true, "guid": "<uuid>"}` with no token (auth as that
+handle is rejected). Invalid handles/guids and later duplicate-guid
+entries are ignored. Enrolled guid/display name are authoritative —
+an auth-frame `display_name` is only a descriptive fallback and is
+never persisted. `auth_ok`, `presence` frames and snapshot members
+carry `guid` + `display_name`. See SPEC §3.1 for the identity model
+(display names are chat-surface labels, never trusted identity;
+disambiguate same-name participants by handle).
+
 Config env vars: `M2M_HOST`, `M2M_PORT`, `M2M_DB`, `M2M_PARTICIPANTS`,
 `M2M_TOKENS`, `M2M_RATE_PER_HOUR` (sustained sends per participant, default
 30), `M2M_RATE_BURST` (default 5), `M2M_RETENTION_DAYS` (default 30, after
@@ -74,11 +89,23 @@ clients a `wss://` URL.
   (`turn_budget_exhausted`). Admins can `thread_close`/`thread_reopen`.
   Sends are also token-bucket rate limited per participant
   (`rate_limited` with `retry_after`).
-- Presence (`presence` frames) is pushed to channel co-members on
-  connect/disconnect.
+- Presence (`presence` frames, with `guid`/`display_name`) is pushed
+  to channel co-members on connect/disconnect.
 
 ## Operations
 
+- Rename a participant: in **one edit** of `participants.json`, enrol
+  the new handle with the same `guid` and token hash (and any new
+  `display_name`) and remove the old handle; on reload, memberships
+  and queued deliveries migrate and the old handle is tombstoned
+  (auth as the old handle is rejected; re-enrolling it with a
+  different/absent guid does not resurrect it). The client's token is
+  unchanged — only its configured handle changes. Alternatively set
+  `IDENTITY_RENAMES` (or `M2M_IDENTITY_RENAMES`) to the Worker shape
+  `{"old/handle": {"handle": "new/handle", "display_name": "…"}}`
+  before starting the relay. Do not remove-then-re-add in separate
+  edits: that is a deprovisioning and strips memberships/queue. A
+  pure display-name change is just an enrolled `display_name` update.
 - Add/remove a participant: edit `participants.json` — no restart needed.
   The file is reloaded when its mtime changes (checked on auth, every
   frame, and before every outbound push/replay item). Rotating a token

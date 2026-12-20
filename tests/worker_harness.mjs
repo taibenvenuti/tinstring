@@ -11,7 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
-import { M2MRelay } from "../worker/worker.js";
+import { M2MRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
 const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -555,4 +555,266 @@ pass("identical retry after restart");
   pass("adapter revocation on deprovision");
 }
 
+// ---- identity model -------------------------------------------------------
+// Handle/GUID/display-name layers, tombstones, rename migration, and the
+// adapter-facing identity fields (see SPEC identity section).
+{
+  const G1 = "11111111-1111-4111-8111-111111111111";
+  const G2 = "22222222-2222-4222-8222-222222222222";
+  const G3 = "33333333-3333-4333-8333-333333333333";
+  const G4 = "44444444-4444-4444-8444-444444444444";
+  const G9 = "99999999-9999-4999-8999-999999999999";
+  const entry = (token, extra = {}) =>
+    ({ token_sha256: sha256(token), identity_type: "agent", ...extra });
+  async function connectAs(relay, ctx, handle, token, extra = {}) {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify(
+      { kind: "auth", handle, token, ...extra }));
+    return { ws, authOk: ws.take("auth_ok") };
+  }
+  async function authRejected(relay, ctx, handle, token) {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify(
+      { kind: "auth", handle, token }));
+    assert.equal(ws.closedWith, 4401, `${handle} auth must be rejected`);
+    assert(!ws.has("auth_ok"));
+    ctx.sockets.delete(ws);
+  }
+
+  // handle validation + type registry (unknown types allowed)
+  assert.deepEqual(KNOWN_HANDLE_TYPES,
+    ["dot", "muse", "grokbot", "hermes", "openclaw", "duet"]);
+  for (const ok of ["tai/lodra", "tai/muse/lodra", "tai/dot/lodra-2",
+                    "a1/grokbot/x_y", "kim/wibble/wobble"]) {
+    assert(isValidHandle(ok), ok);
+  }
+  for (const bad of ["tai", "a/b/c/d", "Tai/lodra", "tai//lodra",
+                     "-tai/lodra", "tai/_lodra", "tai/lodra/", "/tai/lodra",
+                     "all", "", "tai/lo dra", 42, null]) {
+    assert(!isValidHandle(bad), JSON.stringify(bad));
+  }
+  pass("identity: handle validation + extensible type registry");
+
+  // enrolled guid/display, duplicate guid, invalid entries, tombstone,
+  // legacy handle with generated guid, auth-frame name as fallback only
+  const dbI = new DatabaseSync(":memory:");
+  const ctxI = mockCtx(dbI);
+  const envI = {
+    PARTICIPANTS: JSON.stringify({ participants: {
+      "tai/muse/lodra": entry("tok-a", { guid: G1, display_name: "Lödra ✨" }),
+      "alex/dot/pepper": entry("tok-b", { guid: G2, display_name: "Pepper" }),
+      "eve/muse/mallory": entry("tok-c", { guid: G1 }),  // duplicate guid
+      "Bad Handle": entry("tok-x"),
+      "tai": entry("tok-x"),
+      "sam/muse/old": { retired: true, guid: G3, display_name: "Old Sam" },
+      "kim/wibble/wobble": entry("tok-k", { guid: G4 }),
+      "jo/pepper": entry("tok-j"),  // legacy 2-segment, no guid enrolled
+    } }),
+    RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+  };
+  let relayI = new M2MRelay(ctxI, envI);
+  const taiI = await connectAs(relayI, ctxI, "tai/muse/lodra", "tok-a",
+    { display_name: "Impostor" });
+  assert.equal(taiI.authOk.guid, G1);
+  assert.equal(taiI.authOk.display_name, "Lödra ✨",
+    "enrolled display name wins over auth-frame name");
+  await relayI.webSocketMessage(taiI.ws, JSON.stringify(
+    { kind: "channel_create", channel: "id-room",
+      members: ["alex/dot/pepper", "kim/wibble/wobble"] }));
+  taiI.ws.take("channel_ok");
+  const alexI = await connectAs(relayI, ctxI, "alex/dot/pepper", "tok-b");
+  assert.equal(alexI.authOk.guid, G2);
+  const presence = taiI.ws.take("presence");
+  assert.equal(presence.handle, "alex/dot/pepper");
+  assert.equal(presence.guid, G2);
+  assert.equal(presence.display_name, "Pepper");
+  const kimI = await connectAs(relayI, ctxI, "kim/wibble/wobble", "tok-k",
+    { display_name: "Kimmy" });
+  assert.equal(kimI.authOk.guid, G4);
+  assert.equal(kimI.authOk.display_name, "Kimmy",
+    "auth-frame name is the fallback when none is enrolled");
+  await relayI.webSocketMessage(taiI.ws,
+    JSON.stringify({ kind: "channel_list" }));
+  let members = taiI.ws.take("channel_list").channels
+    .find((c) => c.channel === "id-room").members;
+  const byHandle = Object.fromEntries(members.map((m) => [m.handle, m]));
+  assert.equal(byHandle["tai/muse/lodra"].guid, G1);
+  assert.equal(byHandle["tai/muse/lodra"].display_name, "Lödra ✨");
+  assert.equal(byHandle["alex/dot/pepper"].guid, G2);
+  assert.equal(byHandle["kim/wibble/wobble"].display_name, "Kimmy");
+  ctxI.sockets.delete(kimI.ws);  // kim offline: fallback name not persisted
+  await relayI.webSocketMessage(taiI.ws,
+    JSON.stringify({ kind: "channel_list" }));
+  members = taiI.ws.take("channel_list").channels
+    .find((c) => c.channel === "id-room").members;
+  assert.equal(members.find((m) => m.handle === "kim/wibble/wobble")
+    .display_name, null, "auth-frame display name must not persist");
+  assert.equal(dbI.prepare(
+    "SELECT display_name FROM identity_registry WHERE handle=?")
+    .get("kim/wibble/wobble").display_name, null);
+  pass("identity: auth_ok/presence/snapshot guid+display, enrolled wins");
+
+  await authRejected(relayI, ctxI, "eve/muse/mallory", "tok-c");
+  await authRejected(relayI, ctxI, "sam/muse/old", "tok-anything");
+  assert.equal((await relayI.adapterPing("eve/muse/mallory")).enrolled,
+    false, "later duplicate-guid entry ignored");
+  assert.equal((await relayI.adapterPing("sam/muse/old")).enrolled, false,
+    "retired tombstone is not enrolled");
+  const badRecipient = await send(relayI, taiI.ws,
+    message("tai/muse/lodra", "Not A Handle", "bad"));
+  assert.equal(badRecipient.code, "bad_message");
+  const unknown = await send(relayI, taiI.ws,
+    message("tai/muse/lodra", "ghost/muse/nobody", "ghost"));
+  assert.deepEqual(unknown.unknown, ["ghost/muse/nobody"]);
+  pass("identity: duplicate guid + invalid entries ignored, tombstone auth rejected");
+
+  // adapter ping/inbox/lookup identity fields (exact contract shapes)
+  const ping = await relayI.adapterPing("tai/muse/lodra");
+  assert.deepEqual(
+    { participant: ping.participant, guid: ping.guid,
+      display_name: ping.display_name,
+      identity_type: ping.identity_type, enrolled: ping.enrolled },
+    { participant: "tai/muse/lodra", guid: G1,
+      display_name: "Lödra ✨", identity_type: "agent", enrolled: true });
+  const hello = message("alex/dot/pepper", "tai/muse/lodra", "hello");
+  await send(relayI, alexI.ws, hello);
+  const inboxI = await relayI.adapterInbox("tai/muse/lodra");
+  assert.equal(inboxI.messages.length, 1);
+  assert.equal(inboxI.messages[0].from_guid, G2);
+  assert.equal(inboxI.messages[0].from_display_name, "Pepper");
+  const lookI = await relayI.adapterLookup("tai/muse/lodra",
+    { from: "alex/dot/pepper", id: hello.id });
+  assert.equal(lookI.message.from_guid, G2);
+  assert.equal(lookI.message.from_display_name, "Pepper");
+  pass("identity: adapter ping/inbox/lookup from_guid+from_display_name");
+
+  // no enrolled name: live auth-frame name is the adapter fallback too
+  const kimI2 = await connectAs(relayI, ctxI, "kim/wibble/wobble", "tok-k",
+    { display_name: "Kimmy" });
+  assert.equal((await relayI.adapterPing("kim/wibble/wobble"))
+    .display_name, "Kimmy");
+  const kimMsg = message("kim/wibble/wobble", "tai/muse/lodra", "hi");
+  await send(relayI, kimI2.ws, kimMsg);
+  const kimInbox = (await relayI.adapterInbox("tai/muse/lodra")).messages
+    .find((m) => m.key.id === kimMsg.id);
+  assert.equal(kimInbox.from_guid, G4);
+  assert.equal(kimInbox.from_display_name, "Kimmy");
+  ctxI.sockets.delete(kimI2.ws);
+
+  // legacy handle: guid generated, persisted, stable across restart
+  const joPing = await relayI.adapterPing("jo/pepper");
+  assert.match(joPing.guid,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(joPing.display_name, null);
+  relayI = new M2MRelay(ctxI, envI);
+  assert.equal((await relayI.adapterPing("jo/pepper")).guid, joPing.guid);
+  assert.equal((await relayI.adapterPing("tai/muse/lodra")).guid, G1);
+  pass("identity: legacy handle compat, generated guid stable across restart");
+
+  // tombstone re-enrolment with a different guid does not resurrect
+  const withSam = JSON.parse(envI.PARTICIPANTS).participants;
+  withSam["sam/muse/old"] = entry("tok-s", { guid: G9 });
+  envI.PARTICIPANTS = JSON.stringify({ participants: withSam });
+  assert.equal((await relayI.adapterPing("sam/muse/old")).enrolled, false);
+  await authRejected(relayI, ctxI, "sam/muse/old", "tok-s");
+  pass("identity: tombstone re-enrolment with different guid rejected");
+
+  // ---- rename: credential rekey, membership + queued delivery migrate,
+  // guid stable across rename and display-name change, old tombstoned
+  const dbR = new DatabaseSync(":memory:");
+  const ctxR = mockCtx(dbR);
+  const baseR = {
+    "tai/lodra": entry("tok-a", { guid: G1, display_name: "Lödra" }),
+    "alex/pepper": entry("tok-b", { guid: G2, display_name: "Pepper" }),
+  };
+  const envR = { PARTICIPANTS: JSON.stringify(baseR),
+                 RATE_PER_HOUR: "10000", RATE_BURST: "1000" };
+  let relayR = new M2MRelay(ctxR, envR);
+  const taiR = await connectAs(relayR, ctxR, "tai/lodra", "tok-a");
+  const alexR = await connectAs(relayR, ctxR, "alex/pepper", "tok-b");
+  await relayR.webSocketMessage(taiR.ws, JSON.stringify(
+    { kind: "channel_create", channel: "rename-room",
+      members: ["alex/pepper"] }));
+  taiR.ws.take("channel_ok");
+  // queued (unacked) deliveries both ways + one room message
+  await send(relayR, alexR.ws, message("alex/pepper", "tai/lodra", "direct"));
+  await send(relayR, alexR.ws, message("alex/pepper", ["all"], "room",
+    { channel: "rename-room" }));
+  const fromTai = message("tai/lodra", "alex/pepper", "before rename");
+  await send(relayR, taiR.ws, fromTai);
+  ctxR.sockets.delete(taiR.ws);
+
+  envR.IDENTITY_RENAMES = JSON.stringify(
+    { "tai/lodra": { handle: "tai/muse/lodra",
+                     display_name: "Lödra the Great" } });
+  const pingR = await relayR.adapterPing("tai/muse/lodra");
+  assert.equal(pingR.enrolled, true);
+  assert.equal(pingR.guid, G1, "guid stable across rename");
+  assert.equal(pingR.display_name, "Lödra the Great");
+  assert.equal((await relayR.adapterPing("tai/lodra")).enrolled, false);
+  await authRejected(relayR, ctxR, "tai/lodra", "tok-a");
+  const taiR2 = await connectAs(relayR, ctxR, "tai/muse/lodra", "tok-a");
+  assert.equal(taiR2.authOk.guid, G1);
+  assert.equal(taiR2.authOk.display_name, "Lödra the Great");
+  assert.equal(taiR2.authOk.queued, 2,
+    "queued deliveries migrated to the new handle");
+  const roomR = taiR2.authOk.snapshot.channels
+    .find((c) => c.channel === "rename-room");
+  assert.deepEqual(roomR.members.map((m) => [m.handle, m.role]),
+    [["alex/pepper", "member"], ["tai/muse/lodra", "admin"]],
+    "membership + admin role migrated");
+  assert.equal(dbR.prepare(
+    "SELECT COUNT(*) n FROM deliveries WHERE recipient='tai/lodra'")
+    .get().n, 0);
+  assert.equal(dbR.prepare(
+    "SELECT COUNT(*) n FROM channel_members WHERE handle='tai/lodra'")
+    .get().n, 0);
+  const tomb = dbR.prepare(
+    "SELECT guid, retired FROM identity_registry WHERE handle='tai/lodra'")
+    .get();
+  assert.deepEqual({ guid: tomb.guid, retired: tomb.retired },
+    { guid: G1, retired: 1 }, "old handle tombstoned with the same guid");
+  // historical sender resolves to the identity's current display name
+  const alexInbox = await relayR.adapterInbox("alex/pepper");
+  const hist = alexInbox.messages.find((m) => m.key.id === fromTai.id);
+  assert.equal(hist.from_guid, G1);
+  assert.equal(hist.from_display_name, "Lödra the Great");
+  pass("identity: rename migrates membership+queue, tombstones old handle");
+
+  // rename is idempotent across restart with the same env
+  relayR = new M2MRelay(ctxR, envR);
+  assert.equal((await relayR.adapterPing("tai/muse/lodra")).guid, G1);
+  assert.equal((await relayR.adapterPing("tai/lodra")).enrolled, false);
+
+  // display-name change via PARTICIPANTS (rename env retired): guid stable
+  delete envR.IDENTITY_RENAMES;
+  envR.PARTICIPANTS = JSON.stringify({
+    "tai/muse/lodra": entry("tok-a",
+      { guid: G1, display_name: "Lödra II" }),
+    "alex/pepper": baseR["alex/pepper"],
+  });
+  const pingR2 = await relayR.adapterPing("tai/muse/lodra");
+  assert.equal(pingR2.guid, G1);
+  assert.equal(pingR2.display_name, "Lödra II");
+
+  // re-enrolling the tombstoned old handle (different or absent guid)
+  // does not resurrect it, and does not disturb the new handle
+  for (const extra of [{ guid: G9 }, {}]) {
+    envR.PARTICIPANTS = JSON.stringify({
+      "tai/muse/lodra": entry("tok-a",
+        { guid: G1, display_name: "Lödra II" }),
+      "alex/pepper": baseR["alex/pepper"],
+      "tai/lodra": entry("tok-z", extra),
+    });
+    assert.equal((await relayR.adapterPing("tai/lodra")).enrolled, false,
+      `tombstone re-enrol ${JSON.stringify(extra)} must be blocked`);
+    await authRejected(relayR, ctxR, "tai/lodra", "tok-z");
+    assert.equal((await relayR.adapterPing("tai/muse/lodra")).guid, G1);
+  }
+  pass("identity: guid stable across display change; tombstone stays retired");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
+

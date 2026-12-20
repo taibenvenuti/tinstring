@@ -25,10 +25,16 @@ binding = {"type": "durable_object_namespace", "name": "RELAY",
            "class_name": "M2MRelay"}
 if DO_NAMESPACE:
     binding["namespace_id"] = DO_NAMESPACE
+bindings = [binding]
+renames = os.environ.get("IDENTITY_RENAMES", "").strip()
+if renames:
+    json.loads(renames)  # validate before deploying
+    bindings.append({"type": "plain_text", "name": "IDENTITY_RENAMES",
+                     "text": renames})
 metadata = {
     "main_module": "worker.js",
     "compatibility_date": COMPAT,
-    "bindings": [binding],
+    "bindings": bindings,
     "keep_bindings": ["secret_text"],
     "observability": {"enabled": False},
 }

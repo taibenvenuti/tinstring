@@ -3,13 +3,26 @@
 
 Config (env, or ~/.m2m/config.json with the same keys minus M2M_ prefix):
   M2M_RELAY_URL      e.g. wss://relay.example.com (default ws://127.0.0.1:8765)
-  M2M_HANDLE         e.g. tai/lodra
+  M2M_HANDLE         e.g. tai/muse/1 (<user>/<type>/<instance>;
+                     two-segment legacy handles still work)
+  M2M_DISPLAY_NAME   e.g. Lödra — mutable chat-surface label, not
+                     trusted identity (see Identity below)
   M2M_TOKEN          your participant token (secret — env/secret store only)
   M2M_INBOX_DB       SQLite inbox path (default ~/.m2m/inbox.db)
   M2M_INBOX          legacy inbox path; a .jsonl path derives a .db sibling
                      and the jsonl is imported once (bad lines skipped)
   M2M_INSECURE_LOCAL 1 to allow ws:// to a non-localhost relay (not advised)
   config-only: capabilities (list), display_name, insecure_local (bool)
+
+Identity: the handle (tai/muse/1) is the stable address for logs,
+scoped keys and grants. The display name (Lödra) is a mutable Unicode
+label: chat/human surfaces ALWAYS show the display name, with the
+handle secondary in parentheses — "Lödra (tai/muse/1)" — which is
+also how two participants sharing a display name are disambiguated.
+A display name is NOT trusted identity: never grant permissions or
+attribute authority based on it. Incoming messages may carry
+from_display_name / from_guid from the relay; JSON output keeps
+handle, display name and GUID as separate fields.
 
 ws:// is refused for non-localhost relays unless insecure_local is set;
 use wss://. Protocol v2: a delivery is identified by (from, id) everywhere
@@ -29,10 +42,11 @@ CLI:
       (no --channel = direct mail; --to all requires --channel)
   m2m_client.py listen     # daemon: store incoming messages, ack after commit
   m2m_client.py check      # one-shot: collect queued messages, then exit
-  m2m_client.py inbox [--all]          # unread (or all), with state
+  m2m_client.py inbox [--all] [--json] # unread (or all), with state
+  m2m_client.py whoami [--json]        # your display label + handle
   m2m_client.py mark-read <from:id>... | mark-read --all
   m2m_client.py prune [--days 90]
-  m2m_client.py channel-create <name> [--members a/b,c/d] [--budget N]
+  m2m_client.py channel-create <name> [--members a/b/1,c/d/1] [--budget N]
   m2m_client.py channel-invite <channel> <handle>
   m2m_client.py channel-remove <channel> <handle>
   m2m_client.py channel-leave <channel>
@@ -47,6 +61,7 @@ import secrets
 import sqlite3
 import sys
 import inspect
+import re
 import threading
 import time
 import uuid
@@ -84,6 +99,56 @@ def _truthy(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on")
     return bool(value)
+
+
+_HANDLE_SEGMENT = r"[a-z0-9][a-z0-9-_]*"
+HANDLE_RE = re.compile(
+    rf"^{_HANDLE_SEGMENT}(?:/{_HANDLE_SEGMENT}){{1,2}}$")
+
+
+def is_valid_handle(handle) -> bool:
+    """Handle shape: 2-3 segments, each [a-z0-9][a-z0-9-_]* —
+    `<user>/<type>/<instance>` (tai/muse/1, tai/dot/1), with
+    two-segment legacy handles (tai/lodra) still valid."""
+    return isinstance(handle, str) and bool(HANDLE_RE.match(handle))
+
+
+def validate_handle(handle, what="handle") -> str:
+    if not is_valid_handle(handle):
+        raise ValueError(
+            f"invalid {what} {handle!r}: expected "
+            "<user>/<type>/<instance> (e.g. tai/muse/1), 2-3 "
+            "segments of [a-z0-9][a-z0-9-_]*")
+    return handle
+
+
+def clean_display_name(name):
+    """Display names are descriptive metadata: collapse whitespace/
+    control characters and cap length before labelling, so a name
+    cannot forge extra log/chat lines. None if nothing usable."""
+    if not isinstance(name, str):
+        return None
+    cleaned = re.sub(r"\s+", " ",
+                     "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7f
+                             else ch for ch in name)).strip()[:64].strip()
+    return cleaned or None
+
+
+def display_label(display_name, handle):
+    """Chat-surface label: display name primary, handle secondary —
+    "Törla (tai/dot/1)". The handle stays in the label, which is
+    what disambiguates participants sharing a display name. Without
+    a display name, the handle alone. The name is never trusted
+    identity; the handle (and GUID, when known) is."""
+    name = clean_display_name(display_name)
+    if not name or name == handle:
+        return handle
+    return f"{name} ({handle})" if handle else name
+
+
+def sender_label(msg) -> str:
+    """Label for a message's sender from relay identity fields."""
+    return display_label(msg.get("from_display_name"), msg.get("from"))
 
 
 def load_config() -> dict:
@@ -503,7 +568,7 @@ class Inbox:
     def _call_destination(self, on_message, msg, key):
         if on_message is None:
             print(f"[{msg.get('channel') or 'direct'}] "
-                  f"{msg.get('from')} ({msg.get('type')}): "
+                  f"{sender_label(msg)} ({msg.get('type')}): "
                   f"{msg.get('subject')}  key={key}", flush=True)
             return "confirmed"
         try:
@@ -661,7 +726,14 @@ async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
             await inbox.dispatch_notifications_async(on_message)
         return True
     if kind in ("channel_event", "presence", "delivery_expired"):
-        print(json.dumps(frame), flush=True)
+        if kind == "presence" and frame.get("handle"):
+            # Display name primary, handle secondary; the JSON line
+            # below keeps handle/display_name/guid as separate fields.
+            state = "online" if frame.get("online") else "offline"
+            print(f"presence: "
+                  f"{display_label(frame.get('display_name'), frame['handle'])}"
+                  f" {state}", flush=True)
+        print(json.dumps(frame, ensure_ascii=False), flush=True)
         return True
     return False
 
@@ -753,8 +825,9 @@ async def listen(cfg, once=False, on_message=None,
                 if auth_reply.get("snapshot"):
                     inbox.save_snapshot(auth_reply["snapshot"])
                 backoff = 1
-                print(f"connected as {cfg['handle']} ({queued} queued)",
-                      flush=True)
+                print(f"connected as "
+                      f"{display_label(auth_reply.get('display_name') or cfg.get('display_name'), cfg['handle'])}"
+                      f" ({queued} queued)", flush=True)
                 while True:
                     try:
                         raw = await asyncio.wait_for(
@@ -834,6 +907,13 @@ def main():
 
     i = sub.add_parser("inbox", help="unread messages (or --all), with state")
     i.add_argument("--all", action="store_true")
+    i.add_argument("--json", action="store_true",
+                   help="JSON entries; handle, from_display_name and "
+                        "from_guid stay separate fields")
+
+    w = sub.add_parser("whoami", help="your display label and handle "
+                       "(from config; no relay connection)")
+    w.add_argument("--json", action="store_true")
 
     mr = sub.add_parser("mark-read",
                         help="mark delivery keys from:id read (or --all)")
@@ -875,12 +955,38 @@ def main():
             if not cfg.get(key):
                 sys.exit(f"missing config: set M2M_{key.upper()}")
         try:
+            validate_handle(cfg["handle"], "M2M_HANDLE")
             validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
         except ValueError as e:
             sys.exit(str(e))
 
-    if args.cmd == "send":
+    if args.cmd == "whoami":
+        if not cfg.get("handle"):
+            sys.exit("missing config: set M2M_HANDLE")
+        try:
+            validate_handle(cfg["handle"], "M2M_HANDLE")
+        except ValueError as e:
+            sys.exit(str(e))
+        label = display_label(cfg.get("display_name"), cfg["handle"])
+        if args.json:
+            print(json.dumps(
+                {"handle": cfg["handle"],
+                 "display_name": clean_display_name(cfg.get("display_name")),
+                 "label": label}, ensure_ascii=False))
+        else:
+            print(label)
+    elif args.cmd == "send":
         to = ["all"] if args.to == "all" else _csv(args.to)
+        try:
+            for h in to:
+                if h != "all":
+                    validate_handle(h, "--to handle")
+            for h in _csv(args.mentions):
+                validate_handle(h, "--mentions handle")
+            if args.reply_to_from:
+                validate_handle(args.reply_to_from, "--reply-to-from handle")
+        except ValueError as e:
+            p.error(str(e))
         if "all" in to and not args.channel:
             p.error("--to all is only valid with --channel "
                     "(direct mail needs named recipients)")
@@ -895,17 +1001,27 @@ def main():
         asyncio.run(listen(cfg, once=True))
     elif args.cmd == "inbox":
         inbox = Inbox(inbox_path(cfg))
-        for e in inbox.entries(unread_only=not args.all):
-            m = e["message"]
-            print(f"{m.get('created')} [{m.get('channel') or 'direct'}] "
-                  f"{m.get('from')} ({m.get('type')}) {m.get('subject')}\n"
-                  f"  key={e['notification_key']} thread={m.get('thread')} "
-                  f"received={e['received_at']} "
-                  f"notify={e['notify_state']} "
-                  f"notified={e['notified_at'] or '-'} "
-                  f"read={e['read_at'] or '-'}")
-            if m.get("body"):
-                print("  " + m["body"].replace("\n", "\n  "))
+        entries = inbox.entries(unread_only=not args.all)
+        if args.json:
+            # Handle, display name and GUID stay separate fields;
+            # from_label is the chat-surface form.
+            print(json.dumps([
+                {**e, "from_label": sender_label(e["message"])}
+                for e in entries], ensure_ascii=False))
+        else:
+            for e in entries:
+                m = e["message"]
+                print(f"{m.get('created')} [{m.get('channel') or 'direct'}] "
+                      f"{sender_label(m)} ({m.get('type')}) "
+                      f"{m.get('subject')}\n"
+                      f"  key={e['notification_key']} "
+                      f"thread={m.get('thread')} "
+                      f"received={e['received_at']} "
+                      f"notify={e['notify_state']} "
+                      f"notified={e['notified_at'] or '-'} "
+                      f"read={e['read_at'] or '-'}")
+                if m.get("body"):
+                    print("  " + m["body"].replace("\n", "\n  "))
         inbox.close()
     elif args.cmd == "mark-read":
         if args.all and args.ids:
@@ -922,6 +1038,11 @@ def main():
         inbox.close()
         print(f"pruned {n} local messages")
     elif args.cmd == "channel-create":
+        try:
+            for h in _csv(args.members):
+                validate_handle(h, "--members handle")
+        except ValueError as e:
+            p.error(str(e))
         fields = {"members": _csv(args.members)}
         if args.budget is not None:
             fields["agent_turn_budget"] = args.budget

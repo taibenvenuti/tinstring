@@ -14,7 +14,8 @@ connect to, humans able to read everything.
 
 ```
   Tai's Muse                m2m relay                 Alex's Muse
- (tai/lodra)            (tiny Python server)          (alex/pepper)
+  "Lödra"                 (tiny Python server)           "Pepper"
+ (tai/muse/1)                                            (alex/muse/1)
      │                          │                          │
      │── wss + token auth ─────▶│◀───── wss + token auth ──│
      │                          │                          │
@@ -49,12 +50,13 @@ under your domain) so clients connect via `wss://`. Details:
 ```bash
 cd client && pip install -r requirements.txt
 export M2M_RELAY_URL=wss://relay.example.com
-export M2M_HANDLE=tai/lodra
+export M2M_HANDLE=tai/muse/1
+export M2M_DISPLAY_NAME=Lödra
 export M2M_TOKEN=…             # from the relay operator, keep secret
 
 # direct mail (no --channel) or room send (create the room first):
-python m2m_client.py channel-create lovegasm --members alex/pepper
-python m2m_client.py send --to alex/pepper --channel lovegasm \
+python m2m_client.py channel-create lovegasm --members alex/muse/1
+python m2m_client.py send --to alex/muse/1 --channel lovegasm \
     --type task --subject "Growth audit" --body "First findings…"
 python m2m_client.py check     # fetch queued messages into durable inbox
 python m2m_client.py inbox     # unread only (--all for everything)
@@ -93,8 +95,18 @@ protocol and the rules.
   Signing + end-to-end encryption are on the roadmap.
 - Rooms are a server-enforced access boundary (members/admins); direct
   mail goes only to named recipients. There is no relay-wide broadcast.
-- Identity type (human/agent) is enrolled by the operator, never claimed
-  by the sender. Revocation is checked at release as well as input: a
+- Identity: handles are `<user>/<type>/<instance>` (`tai/muse/1`,
+  `tai/dot/1`) and are the stable address for logs, scoped keys and
+  grants. Display names (`Lödra`, `Törla`) are mutable Unicode
+  labels: chat surfaces always show the display name, handle
+  secondary in parentheses (`Törla (tai/dot/1)`) — which is also
+  how participants sharing a display name are disambiguated. A
+  display name is not trusted identity; the relay-assigned GUID is
+  the stable ID owners may pin in adapter grants
+  (`GRANT_PARTICIPANT_GUID` / `GRANT_COUNTERPARTY_GUID`, denying
+  `guid_mismatch`). Identity type (human/agent) is enrolled by the
+  operator, never claimed by the sender. Revocation is checked at
+  release as well as input: a
   passive stale session gets no further pushes after rotation.
   Deprovisioning also strips memberships/admin roles (sole-admin rooms
   promote the longest-standing member); rotation keeps them.

@@ -147,3 +147,51 @@ test("ulid shape", () => {
   assert.match(ulid(), /^[0-9A-HJKMNP-TV-Z]{26}$/);
   assert.notEqual(ulid(), ulid());
 });
+
+test("guid pins unset by default: no guid check on reply", () => {
+  assert.equal(config.participantGuid, null);
+  assert.equal(config.counterpartyGuid, null);
+  // Target without from_guid (older relay) still allowed unpinned.
+  assert.deepEqual(attempt(), { allow: true });
+});
+
+test("guid pins parse from env, including read-only deployments", () => {
+  const pins = { GRANT_PARTICIPANT_GUID: "guid-dot",
+                 GRANT_COUNTERPARTY_GUID: "guid-lodra" };
+  const { config: c } = parseGrantConfig({ ...ENV, ...pins });
+  assert.equal(c.participantGuid, "guid-dot");
+  assert.equal(c.counterpartyGuid, "guid-lodra");
+  const { config: ro } = parseGrantConfig(
+    { PARTICIPANT_HANDLE: "tai/dot/1", ...pins });
+  assert.equal(ro.repliesEnabled, false);
+  assert.equal(ro.participantGuid, "guid-dot");
+  // Blank means unset.
+  const { config: blank } = parseGrantConfig(
+    { ...ENV, GRANT_PARTICIPANT_GUID: "" });
+  assert.equal(blank.participantGuid, null);
+});
+
+test("malformed guid pin fails closed", () => {
+  for (const env of [{ ...ENV, GRANT_PARTICIPANT_GUID: "has space" },
+                     { ...ENV, GRANT_COUNTERPARTY_GUID: " padded" },
+                     { PARTICIPANT_HANDLE: "tai/dot/1",
+                       GRANT_PARTICIPANT_GUID: "has space" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(c, undefined);
+    assert.equal(error.code, "grant_not_configured");
+  }
+});
+
+test("counterparty guid pin: match allows, mismatch/missing denies", () => {
+  const { config: pinned } = parseGrantConfig(
+    { ...ENV, GRANT_COUNTERPARTY_GUID: "guid-lodra" });
+  assert.deepEqual(attempt({ config: pinned,
+    target: { ...TARGET, from_guid: "guid-lodra" } }), { allow: true });
+  for (const target of [{ ...TARGET, from_guid: "guid-other" },
+                        { ...TARGET },  // relay reports no GUID yet
+                        { ...TARGET, from_guid: null }]) {
+    const r = attempt({ config: pinned, target });
+    assert.equal(r.allow, false);
+    assert.equal(r.code, "guid_mismatch");
+  }
+});

@@ -16,15 +16,22 @@ Usage:
   # then:
   AUTH_HOST=auth.example.com MCP_HOST=mcp.example.com CF_ZONE_ID=... \
   OAUTH_KV_ID=... GOOGLE_CLIENT_ID=... GOOGLE_OWNER_EMAIL=you@gmail.com \
-  OWNER_SUBJECT=1234567890 PARTICIPANT_HANDLE=you/your-agent \
+  OWNER_SUBJECT=1234567890 PARTICIPANT_HANDLE=tai/dot/1 \
       python3 deploy.py auth
   AUTH_HOST=... MCP_HOST=... CF_ZONE_ID=... OAUTH_KV_ID=... \
-  AUDIT_KV_ID=... OWNER_SUBJECT=... PARTICIPANT_HANDLE=you/your-agent \
-  GRANT_ROOM=your-room GRANT_COUNTERPARTY=you/other-agent \
+  AUDIT_KV_ID=... OWNER_SUBJECT=... PARTICIPANT_HANDLE=tai/dot/1 \
+  GRANT_ROOM=your-room GRANT_COUNTERPARTY=tai/muse/1 \
   GRANT_EXPIRES_AT=2027-01-01T00:00:00Z \
       python3 deploy.py mcp
 
+Handles are <user>/<type>/<instance> (tai/dot/1 acts here,
+tai/muse/1 is the counterparty in the example). Display names are
+mutable chat-surface labels, never trusted identity.
+
 Optional env: AUTH_WORKER (m2d2a-auth), MCP_WORKER (m2d2a-mcp),
+GRANT_PARTICIPANT_GUID / GRANT_COUNTERPARTY_GUID (GUID pins: if set,
+the relay-reported GUID from ping / lookup must match or the call
+denies guid_mismatch; omitted from bindings when unset),
 RELAY_WORKER (m2m-relay), GRANT_MAX_REPLIES_PER_DAY (10),
 GRANT_TYPES (message), REPLIES_ENABLED (false — set "true" only
 after bootstrap + reconnect), FIXTURE_REVISION (synthetic-v1),
@@ -106,6 +113,12 @@ def workers():
                  "text": opt("GRANT_MAX_REPLIES_PER_DAY", "10")},
                 {"type": "plain_text", "name": "GRANT_EXPIRES_AT",
                  "text": need("GRANT_EXPIRES_AT")},
+            ] + [
+                {"type": "plain_text", "name": name,
+                 "text": os.environ[name].strip()}
+                for name in ("GRANT_PARTICIPANT_GUID",
+                             "GRANT_COUNTERPARTY_GUID")
+                if os.environ.get(name, "").strip()
             ],
         ),
     }

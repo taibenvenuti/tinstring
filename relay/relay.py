@@ -8,15 +8,35 @@ Config (env):
   M2M_PORT            bind port            (default 8765)
   M2M_DB              sqlite path          (default ./m2m-relay.db)
   M2M_PARTICIPANTS    path to participants.json (default ./participants.json)
-                      format: {"participants": {"tai/lodra": {
+                      format: {"participants": {"tai/muse/lodra": {
                                   "token_sha256": "<hex>",
-                                  "identity_type": "agent" | "human"}}}
-                      Legacy hash-only entries (a bare string, or an object
-                      without identity_type) default to identity_type "agent".
-                      The file is reloaded when its mtime changes (checked on
-                      auth and on every frame): removing a handle or changing
-                      its token hash revokes live sockets (close 4403) and,
-                      for removals, drops that handle's queued deliveries.
+                                  "identity_type": "agent" | "human",
+                                  "guid": "<uuid>",
+                                  "display_name": "Lödra"}}}
+                      Handles are <user>/<type>/<instance> (legacy
+                      <user>/<instance> also valid), segments matching
+                      [a-z0-9][a-z0-9-_]*; known types dot, muse,
+                      grokbot, hermes, openclaw, duet (extensible —
+                      unknown types allowed). Legacy hash-only entries
+                      (a bare string, or an object without identity_type)
+                      default to identity_type "agent". An entry may be
+                      a tombstone {"retired": true, "guid": "<uuid>"}
+                      (no token needed; auth as that handle is rejected).
+                      Invalid handles/guids and later duplicate-guid
+                      entries are ignored. Enrolled guid/display_name
+                      are authoritative; an auth-frame display_name is
+                      only a descriptive fallback and never updates the
+                      identity registry. The file is reloaded when its
+                      mtime changes (checked on auth and on every
+                      frame): removing a handle or changing its token
+                      hash revokes live sockets (close 4403) and, for
+                      removals, drops that handle's queued deliveries.
+                      Renaming = enrol the new handle with the same
+                      guid (and token) and drop the old handle in the
+                      same edit: membership/deliveries migrate and the
+                      old handle is tombstoned. IDENTITY_RENAMES /
+                      M2M_IDENTITY_RENAMES (JSON, same shape as the
+                      Worker relay) is also honoured.
   M2M_TOKENS          alternative inline config, comma-separated handle:token
                       pairs (hashed in memory, identity_type "agent"; prefer
                       the file)
@@ -67,6 +87,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 from websockets.asyncio.server import serve
@@ -80,6 +101,43 @@ CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{0,63}$")
 ISO_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
 MAX_ACK_KEYS = 100
+HANDLE_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-_]*$")
+GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# Known handle <type> segments. Documentation/registry only: unknown
+# types are allowed so new agent kinds need no relay upgrade.
+KNOWN_HANDLE_TYPES = ("dot", "muse", "grokbot", "hermes", "openclaw",
+                      "duet")
+
+
+def valid_handle(value) -> bool:
+    """<user>/<type>/<instance>, or legacy <user>/<instance>; each
+    segment [a-z0-9][a-z0-9-_]*. "all" is not a handle."""
+    if not isinstance(value, str) or len(value) > 128:
+        return False
+    parts = value.split("/")
+    return len(parts) in (2, 3) and all(
+        HANDLE_SEGMENT_RE.match(seg) for seg in parts)
+
+
+def normalize_guid(value):
+    if not isinstance(value, str) or not GUID_RE.match(value):
+        return None
+    guid = value.lower()
+    return None if guid == "00000000-0000-0000-0000-000000000000" else guid
+
+
+def enrolled_display_name(value):
+    """Enrolled display name: Unicode, <=64 code points, no controls.
+    An invalid enrolled name is dropped (field ignored, entry kept)."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or len(name) > 64 or any(
+            ord(c) < 0x20 or ord(c) == 0x7f for c in name):
+        return None
+    return name
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
 DEFAULT_TURN_BUDGET = 6
 
@@ -107,15 +165,29 @@ def now_iso() -> str:
 # Participants config (reloadable; server-enrolled identity_type is law)
 # --------------------------------------------------------------------------
 
-def parse_participants(data) -> dict:
-    """Return {handle: {"token_sha256": hex, "identity_type": str}}."""
+def parse_participants_detailed(data):
+    """Return (active, retired) participant dicts, in config order.
+
+    Entries carry token_sha256 (None for tombstones), identity_type,
+    guid (normalized or None) and display_name (or None). Invalid
+    handles/guids and later duplicate-guid entries are ignored; other
+    malformed entries raise, as before.
+    """
     raw = data.get("participants", data) if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         raise ValueError("participants config must be an object")
-    out = {}
+    active, retired, seen_guids = {}, {}, set()
     for handle, value in raw.items():
-        if not isinstance(handle, str) or not handle:
-            raise ValueError(f"bad handle {handle!r}")
+        if not valid_handle(handle):
+            continue
+        is_retired = isinstance(value, dict) and value.get("retired") is True
+        guid = None
+        if isinstance(value, dict) and value.get("guid") is not None:
+            guid = normalize_guid(value.get("guid"))
+            if guid is None:
+                continue  # malformed guid: entry ignored
+        if guid and guid in seen_guids:
+            continue  # later duplicate guid ignored
         if isinstance(value, str):                     # legacy hash-only
             token_hash, identity = value, "agent"
         elif isinstance(value, dict):
@@ -123,34 +195,148 @@ def parse_participants(data) -> dict:
             identity = value.get("identity_type", "agent")
         else:
             raise ValueError(f"bad entry for {handle!r}")
-        if not isinstance(token_hash, str) or not token_hash:
-            raise ValueError(f"missing token_sha256 for {handle!r}")
         if identity not in IDENTITY_TYPES:
             raise ValueError(f"bad identity_type for {handle!r}: {identity!r}")
-        out[handle] = {"token_sha256": token_hash.strip().lower(),
-                       "identity_type": identity}
-    return out
+        if not is_retired and (not isinstance(token_hash, str)
+                               or not token_hash):
+            raise ValueError(f"missing token_sha256 for {handle!r}")
+        if guid:
+            seen_guids.add(guid)
+        entry = {
+            "token_sha256": None if is_retired
+            else token_hash.strip().lower(),
+            "identity_type": identity,
+            "guid": guid,
+            "display_name": enrolled_display_name(value.get("display_name"))
+            if isinstance(value, dict) else None,
+            "retired": is_retired,
+        }
+        (retired if is_retired else active)[handle] = entry
+    return active, retired
+
+
+def parse_participants(data) -> dict:
+    """Return active {handle: entry} (tombstones excluded)."""
+    return parse_participants_detailed(data)[0]
+
+
+def parse_identity_renames(raw):
+    """IDENTITY_RENAMES JSON -> [{from,to,guid,display_name}] in an
+    order where chains apply left-to-right. Invalid entries and rename
+    cycles are ignored."""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    renames = []
+    for source, value in data.items():
+        if not valid_handle(source) or not isinstance(value, dict) \
+                or not valid_handle(value.get("handle")) \
+                or value["handle"] == source:
+            continue
+        guid = None
+        if value.get("guid") is not None:
+            guid = normalize_guid(value.get("guid"))
+            if guid is None:
+                continue
+        renames.append({"from": source, "to": value["handle"], "guid": guid,
+                        "display_name": enrolled_display_name(
+                            value.get("display_name"))})
+    by_from = {r["from"]: r for r in renames}
+    acyclic = []
+    for rename in renames:
+        seen, cur, cyclic = {rename["from"]}, rename, False
+        while cur["to"] in by_from:
+            cur = by_from[cur["to"]]
+            if cur["from"] in seen:
+                cyclic = True
+                break
+            seen.add(cur["from"])
+        if not cyclic:
+            acyclic.append(rename)
+    ordered, remaining = [], list(acyclic)
+    while remaining:
+        nxt = next((r for r in remaining
+                    if not any(o is not r and o["to"] == r["from"]
+                               for o in remaining)), remaining[0])
+        ordered.append(nxt)
+        remaining.remove(nxt)
+    return ordered
+
+
+def apply_renames(active, retired, renames):
+    """Rekey credential entries for renames, preserving token hash and
+    identity_type; an entry already under the new handle wins, with
+    guid/display_name filled from the old entry / rename when absent."""
+    for rename in renames:
+        old_entry = active.get(rename["from"])
+        new_entry = active.get(rename["to"])
+        if old_entry is not None:
+            if new_entry is not None:
+                new_entry["guid"] = new_entry["guid"] or old_entry["guid"] \
+                    or rename["guid"]
+                new_entry["display_name"] = new_entry["display_name"] \
+                    or rename["display_name"] or old_entry["display_name"]
+            else:
+                moved = dict(old_entry)
+                moved["guid"] = old_entry["guid"] or rename["guid"]
+                moved["display_name"] = rename["display_name"] \
+                    or old_entry["display_name"]
+                active[rename["to"]] = moved
+                retired.pop(rename["to"], None)
+            del active[rename["from"]]
+        elif new_entry is not None:
+            new_entry["guid"] = new_entry["guid"] or rename["guid"]
+            new_entry["display_name"] = new_entry["display_name"] \
+                or rename["display_name"]
+    # A guid injected by a rename may duplicate another entry's guid:
+    # first claim wins, the injected duplicate is dropped.
+    claimed = set()
+    for entry in list(active.values()) + list(retired.values()):
+        if not entry["guid"]:
+            continue
+        if entry["guid"] in claimed:
+            entry["guid"] = None
+        else:
+            claimed.add(entry["guid"])
 
 
 class Participants:
-    """Participants from M2M_TOKENS (fixed) or a JSON file (mtime-reloaded)."""
+    """Participants from M2M_TOKENS (fixed) or a JSON file (mtime-reloaded).
+
+    `current` holds active entries only; tombstones live in
+    `retired_entries`. IDENTITY_RENAMES (or M2M_IDENTITY_RENAMES) is
+    applied to the parsed config before removed/revoked are computed,
+    so a rename never looks like a deprovisioning.
+    """
 
     def __init__(self):
         self.path = None
         self.stamp = None
+        self.renames = parse_identity_renames(
+            os.environ.get("M2M_IDENTITY_RENAMES")
+            or os.environ.get("IDENTITY_RENAMES"))
         inline = os.environ.get("M2M_TOKENS", "").strip()
         if inline:
-            self.current = {}
+            self.current, self.retired_entries = {}, {}
             for pair in inline.split(","):
                 handle, _, token = pair.partition(":")
-                if handle.strip() and token.strip():
-                    self.current[handle.strip()] = {
+                handle = handle.strip()
+                if valid_handle(handle) and token.strip():
+                    self.current[handle] = {
                         "token_sha256": sha256_hex(token.strip()),
-                        "identity_type": "agent"}
+                        "identity_type": "agent", "guid": None,
+                        "display_name": None, "retired": False}
+            apply_renames(self.current, self.retired_entries, self.renames)
         else:
             self.path = os.environ.get("M2M_PARTICIPANTS", "participants.json")
-            self.current = self._read()
+            self.current, self.retired_entries = self._read()
             self.stamp = self._stat()
+        self.config_nonempty = bool(self.current or self.retired_entries)
 
     def _stat(self):
         try:
@@ -161,7 +347,9 @@ class Participants:
 
     def _read(self):
         with open(self.path) as f:
-            return parse_participants(json.load(f))
+            active, retired = parse_participants_detailed(json.load(f))
+        apply_renames(active, retired, self.renames)
+        return active, retired
 
     def reload_if_changed(self):
         """Return (removed_handles, revoked_handles) or None if unchanged.
@@ -181,12 +369,14 @@ class Participants:
             print(f"m2m relay: participants reload failed, keeping old: {exc}",
                   file=sys.stderr, flush=True)
             return None
+        new, new_retired = new
         removed = [h for h in self.current if h not in new]
         revoked = removed + [h for h in new
                              if h in self.current
                              and new[h]["token_sha256"]
                              != self.current[h]["token_sha256"]]
-        self.current = new
+        self.current, self.retired_entries = new, new_retired
+        self.config_nonempty = bool(new or new_retired)
         return removed, revoked
 
 
@@ -237,6 +427,15 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS identity_registry (
+    handle TEXT PRIMARY KEY,
+    guid TEXT NOT NULL,
+    display_name TEXT,
+    retired INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_identity_guid
+    ON identity_registry (guid);
 """
 
 
@@ -575,6 +774,76 @@ class Store:
             "SELECT thread FROM closed_threads WHERE channel=? ORDER BY thread",
             (channel,)).fetchall()]
 
+    # -- identity registry --------------------------------------------------
+    def identity_rows(self):
+        return {r["handle"]: dict(r) for r in self.db.execute(
+            "SELECT handle, guid, display_name, retired, updated_at "
+            "FROM identity_registry")}
+
+    def write_identity(self, rows, handle, guid, display_name, retired):
+        """Upsert one registry row (no commit; caller commits), writing
+        only on change so updated_at tracks real identity changes."""
+        existing = rows.get(handle)
+        row = {"handle": handle, "guid": guid,
+               "display_name": display_name,
+               "retired": 1 if retired else 0,
+               "updated_at": existing["updated_at"] if existing else 0}
+        if existing is None or existing["guid"] != guid \
+                or existing["display_name"] != display_name \
+                or bool(existing["retired"]) != bool(retired):
+            row["updated_at"] = time.time()
+            self.db.execute(
+                "INSERT INTO identity_registry VALUES (?,?,?,?,?) "
+                "ON CONFLICT(handle) DO UPDATE SET guid=excluded.guid, "
+                "display_name=excluded.display_name, "
+                "retired=excluded.retired, "
+                "updated_at=excluded.updated_at",
+                (handle, guid, display_name, row["retired"],
+                 row["updated_at"]))
+        rows[handle] = row
+        return row
+
+    def migrate_handle(self, old_handle, new_handle):
+        """Move membership/delivery rows to the new handle (rename).
+        Historical message sender/recipients are NOT rewritten: delivery
+        identity (from, id) stays as sent; sender guid/display resolve
+        through the registry. Idempotent; caller commits."""
+        if old_handle == new_handle:
+            return
+        membership_changed = False
+        for m in self.db.execute(
+                "SELECT channel, role, joined_at FROM channel_members "
+                "WHERE handle=?", (old_handle,)).fetchall():
+            existing = self.member(m["channel"], new_handle)
+            if existing is None:
+                self.db.execute(
+                    "UPDATE channel_members SET handle=? "
+                    "WHERE channel=? AND handle=?",
+                    (new_handle, m["channel"], old_handle))
+            else:
+                self.db.execute(
+                    "UPDATE channel_members SET role=?, joined_at=? "
+                    "WHERE channel=? AND handle=?",
+                    ("admin" if "admin" in (m["role"], existing["role"])
+                     else "member",
+                     min(m["joined_at"], existing["joined_at"]),
+                     m["channel"], new_handle))
+                self.db.execute(
+                    "DELETE FROM channel_members "
+                    "WHERE channel=? AND handle=?",
+                    (m["channel"], old_handle))
+            membership_changed = True
+        for d in self.db.execute(
+                "SELECT seq, acked_at FROM deliveries WHERE recipient=?",
+                (old_handle,)).fetchall():
+            self._merge_delivery(d["seq"], new_handle, d["acked_at"])
+        self.db.execute("DELETE FROM deliveries WHERE recipient=?",
+                        (old_handle,))
+        self.db.execute("UPDATE channels SET created_by=? "
+                        "WHERE created_by=?", (new_handle, old_handle))
+        if membership_changed:
+            self._bump_membership()
+
     # -- messages ---------------------------------------------------------
     def find(self, sender, msg_id):
         return self.db.execute(
@@ -808,14 +1077,17 @@ class Reject(Exception):
         self.code, self.detail, self.extra = code, detail, extra
 
 
-def _handle_list(value, field, allow_empty):
+def _handle_list(value, field, allow_empty, allow_all=False):
     if not isinstance(value, list) or len(value) > 50 \
             or (not allow_empty and not value):
         raise Reject("bad_message",
                      f"{field} must be an array of "
                      f"{'0' if allow_empty else '1'}..50 handles")
-    if any(not isinstance(h, str) or not h or len(h) > 128 for h in value):
-        raise Reject("bad_message", f"{field} entries must be handle strings")
+    if any(not valid_handle(h) and not (allow_all and h == "all")
+           for h in value):
+        raise Reject("bad_message", f"{field} entries must be handles "
+                     "(<user>/<type>/<instance> or legacy "
+                     "<user>/<instance>)")
     if len(set(value)) != len(value):
         raise Reject("bad_message", f"{field} entries must be unique")
     return list(value)
@@ -862,8 +1134,7 @@ def _validate_envelope(msg, handle):
     if reply_to is not None:
         if not isinstance(reply_to, dict) \
                 or set(reply_to) != {"from", "id"} \
-                or not isinstance(reply_to["from"], str) \
-                or not reply_to["from"] or len(reply_to["from"]) > 128 \
+                or not valid_handle(reply_to["from"]) \
                 or not isinstance(reply_to["id"], str) \
                 or not ULID_RE.match(reply_to["id"]):
             raise Reject("bad_message",
@@ -872,7 +1143,8 @@ def _validate_envelope(msg, handle):
     if msg.get("from") != handle:
         raise Reject("from_mismatch",
                      "message 'from' must equal authenticated handle")
-    to = _handle_list(msg.get("to"), "to", allow_empty=False)
+    to = _handle_list(msg.get("to"), "to", allow_empty=False,
+                      allow_all=True)
     if "all" in to and len(to) != 1:
         raise Reject("bad_message", "'all' must be the sole recipient")
     mentions = _handle_list(msg.get("mentions", []), "mentions",
@@ -906,7 +1178,11 @@ def sanitize_meta(auth):
     caps = [c for c in caps if isinstance(c, str) and 0 < len(c) <= 64][:20] \
         if isinstance(caps, list) else []
     name = auth.get("display_name")
-    name = name.strip()[:80] if isinstance(name, str) and name.strip() else None
+    # Descriptive fallback only (enrolled name wins; never persisted):
+    # controls stripped, truncated to 64 code points.
+    name = "".join(c if ord(c) >= 0x20 and ord(c) != 0x7f else " "
+                   for c in name).strip()[:64] \
+        if isinstance(name, str) and name.strip() else None
     return {"capabilities": list(dict.fromkeys(caps)), "display_name": name}
 
 
@@ -929,11 +1205,149 @@ class Relay:
         self.tombstone_days = env_float("M2M_TOMBSTONE_DAYS", 90)
         self.buckets = {}       # handle -> [tokens, monotonic_ts]
         self._revocation_outbox = []  # events from sync reload, drained async
+        self._identity_rows = {}  # registry cache: handle -> row
+        blocked, _migrated = self.sync_identity()
+        for handle in blocked:  # tombstone-blocked re-enrolment
+            self.store.deprovision(handle)
 
     # -- helpers ----------------------------------------------------------
     def identity_type(self, handle):
         entry = self.participants.current.get(handle)
         return entry["identity_type"] if entry else None
+
+    def sync_identity(self):
+        """Seed the identity registry from enrolment and apply renames.
+
+        Mirrors the Worker relay: enrolled guid wins, else the registry
+        guid for the handle, else generate+persist one; enrolled
+        display_name is authoritative (removing it clears the registry
+        name); retired entries and rename sources are tombstoned;
+        re-enrolling a tombstoned handle with a different/absent guid
+        is blocked (removed from `current`), the same guid resurrects
+        only if no other active handle holds it. Explicit
+        IDENTITY_RENAMES and guid-preserving handle changes in the
+        participants file both migrate membership/delivery rows.
+        Returns (blocked_handles, migrated_source_handles).
+        """
+        entries = self.participants.current
+        retired_entries = getattr(self.participants, "retired_entries", {})
+        renames = getattr(self.participants, "renames", [])
+        rows = self.store.identity_rows()
+
+        blocked = []
+        for handle, entry in entries.items():
+            row = rows.get(handle)
+            if not row or not row["retired"]:
+                continue
+            held_elsewhere = any(
+                r["handle"] != handle and r["guid"] == entry.get("guid")
+                and not r["retired"] for r in rows.values())
+            if entry.get("guid") != row["guid"] or held_elsewhere:
+                blocked.append(handle)
+        blocked_set = set(blocked)
+
+        tombstone_pairs = [{"from": r["from"], "to": r["to"],
+                            "guid": r["guid"],
+                            "display_name": r["display_name"]}
+                           for r in renames]
+        migrated = set()
+        for rename in renames:
+            if rename["to"] not in blocked_set:
+                self.store.migrate_handle(rename["from"], rename["to"])
+                migrated.add(rename["from"])
+        for handle, entry in list(entries.items()):
+            if not entry.get("guid") or handle in blocked_set:
+                continue
+            for row in list(rows.values()):
+                if row["guid"] == entry["guid"] \
+                        and row["handle"] != handle \
+                        and row["handle"] not in entries \
+                        and row["handle"] not in retired_entries:
+                    self.store.migrate_handle(row["handle"], handle)
+                    migrated.add(row["handle"])
+                    tombstone_pairs.append(
+                        {"from": row["handle"], "to": handle,
+                         "guid": entry["guid"], "display_name": None})
+
+        claimed = {}
+        for handle, entry in list(entries.items()):
+            if handle in blocked_set:
+                continue
+            guid = entry.get("guid") \
+                or (rows.get(handle) or {}).get("guid") \
+                or str(uuid.uuid4())
+            if guid in claimed:  # later duplicate guid ignored
+                blocked.append(handle)
+                blocked_set.add(handle)
+                continue
+            claimed[guid] = handle
+            entry["guid"] = guid
+            self.store.write_identity(rows, handle, guid,
+                                      entry.get("display_name"), False)
+        for handle, entry in retired_entries.items():
+            if handle in entries and handle not in blocked_set:
+                continue
+            existing = rows.get(handle)
+            guid = (existing or {}).get("guid") or entry.get("guid") \
+                or str(uuid.uuid4())
+            if guid in claimed and claimed[guid] != handle:
+                continue
+            self.store.write_identity(
+                rows, handle, guid,
+                entry.get("display_name")
+                or (existing or {}).get("display_name"), True)
+        for pair in tombstone_pairs:
+            if pair["from"] in entries and pair["from"] not in blocked_set:
+                continue
+            guid = (entries.get(pair["to"]) or {}).get("guid") \
+                or (rows.get(pair["from"]) or {}).get("guid") \
+                or pair["guid"] or str(uuid.uuid4())
+            display = (rows.get(pair["from"]) or {}).get("display_name") \
+                or pair["display_name"] \
+                or (entries.get(pair["to"]) or {}).get("display_name")
+            self.store.write_identity(rows, pair["from"], guid, display,
+                                      True)
+        self.store.db.commit()
+        for handle in blocked:
+            entries.pop(handle, None)
+        # In-memory per-handle state follows a rename.
+        for pair in tombstone_pairs:
+            source, target = pair["from"], pair["to"]
+            if source in self.buckets and target not in self.buckets:
+                self.buckets[target] = self.buckets.pop(source)
+            else:
+                self.buckets.pop(source, None)
+            if source in self.meta and target not in self.meta:
+                self.meta[target] = self.meta.pop(source)
+        self._identity_rows = rows
+        return blocked, migrated
+
+    def identity_for(self, handle, fallback_display=None):
+        """{guid, display_name} for an enrolled/historical/tombstoned
+        handle. Enrolled display name wins, then a descriptive fallback
+        (auth-frame name), then the registry; for a tombstoned sender
+        whose guid now lives under a new handle, that identity's
+        current display name is preferred."""
+        entry = self.participants.current.get(handle)
+        rows = getattr(self, "_identity_rows", None)
+        if rows is None:
+            rows = self._identity_rows = {}
+        row = rows.get(handle)
+        if row is None and hasattr(self.store, "identity_rows"):
+            row = self.store.identity_rows().get(handle)
+            if row is not None:
+                rows[handle] = row
+        guid = (entry or {}).get("guid") or (row or {}).get("guid")
+        display = (entry or {}).get("display_name") or fallback_display \
+            or (row or {}).get("display_name")
+        if row and row["retired"] and guid:
+            active = next((r for r in rows.values()
+                           if r["guid"] == guid and not r["retired"]), None)
+            if active is not None:
+                display = (self.participants.current.get(active["handle"])
+                           or {}).get("display_name") \
+                    or active["display_name"] or display
+        return {"guid": guid, "display_name": display}
 
     async def send_json(self, ws, obj, guard=None):
         """Write one frame. If guard is given it is evaluated AFTER the
@@ -1026,12 +1440,20 @@ class Relay:
                 meta = self.meta.get(m["handle"],
                                      {"capabilities": [],
                                       "display_name": None})
+                # Auth-frame display name is a live fallback only; it
+                # is not persisted, so offline members show the
+                # enrolled/registry name (or null).
+                identity = self.identity_for(
+                    m["handle"],
+                    meta["display_name"]
+                    if self.online.get(m["handle"]) else None)
                 members.append({
                     "handle": m["handle"], "role": m["role"],
+                    "guid": identity["guid"],
                     "identity_type": self.identity_type(m["handle"]),
                     "online": bool(self.online.get(m["handle"])),
                     "capabilities": meta["capabilities"],
-                    "display_name": meta["display_name"]})
+                    "display_name": identity["display_name"]})
             chan = self.store.channel(name)
             role = self.store.member(name, handle)["role"]
             channels.append({
@@ -1053,10 +1475,12 @@ class Relay:
 
     def presence_frame(self, handle, online):
         meta = self.meta.get(handle, {"capabilities": [], "display_name": None})
-        return {"kind": "presence", "handle": handle, "online": online,
+        identity = self.identity_for(handle, meta["display_name"])
+        return {"kind": "presence", "handle": handle,
+                "guid": identity["guid"], "online": online,
                 "identity_type": self.identity_type(handle),
                 "capabilities": meta["capabilities"],
-                "display_name": meta["display_name"]}
+                "display_name": identity["display_name"]}
 
     async def push_presence(self, handle, online):
         await self.push(self.store.co_members(handle),
@@ -1079,7 +1503,16 @@ class Relay:
         if not change:
             return
         removed, revoked = change
-        for h in removed:  # deprovisioning: memberships/admin/queue gone
+        blocked, migrated = self.sync_identity()
+        # Rename sources keep their (migrated) memberships/queue under
+        # the new handle; their live sockets are still revoked below.
+        # Tombstone-blocked re-enrolments are deprovisioned like
+        # removals and their sockets revoked.
+        deprovision = [h for h in removed if h not in migrated]
+        deprovision += [h for h in blocked
+                        if h not in removed and h not in migrated]
+        revoked = revoked + [h for h in blocked if h not in revoked]
+        for h in deprovision:  # deprovisioning: memberships/admin/queue gone
             for channel, remaining in self.store.deprovision(h):
                 self._revocation_outbox.append(("channel_event", remaining, {
                     "kind": "channel_event", "channel": channel,
@@ -1151,16 +1584,23 @@ class Relay:
                 await ws.close(4401, "bad handle or token")
                 return
             # Claimed identity_type/kind in the auth frame are ignored; the
-            # enrolled type is authoritative. capabilities/display_name are
-            # descriptive only.
+            # enrolled type/guid/display_name are authoritative.
+            # capabilities are descriptive only; an auth-frame
+            # display_name is a fallback when no enrolled name exists
+            # and never updates the registry.
             self.meta[handle] = sanitize_meta(auth)
+            identity = self.identity_for(
+                handle, self.meta[handle]["display_name"])
             await self.prune_and_notify()
             queued = self.store.queued_for(handle)
             was_online = bool(self.online.get(handle))
             self.online.setdefault(handle, {})[ws] = entry["token_sha256"]
             await self.send_json(ws, {
                 "kind": "auth_ok", "protocol": 2, "handle": handle,
+                "guid": identity["guid"],
                 "identity_type": entry["identity_type"],
+                "capabilities": self.meta[handle]["capabilities"],
+                "display_name": identity["display_name"],
                 "queued": len(queued),
                 "snapshot": self.snapshot(handle)},
                 guard=self._send_guard(handle, ws))
@@ -1258,8 +1698,7 @@ class Relay:
         keys = []
         for d in deliveries:
             if not isinstance(d, dict) or set(d) != {"from", "id"} \
-                    or not isinstance(d["from"], str) or not d["from"] \
-                    or len(d["from"]) > 128 \
+                    or not valid_handle(d["from"]) \
                     or not isinstance(d["id"], str) \
                     or not ULID_RE.match(d["id"]):
                 raise Reject("bad_message",
@@ -1434,8 +1873,8 @@ class Relay:
                     [(name, event, None, co, {"thread": thread})])
 
         target = frame.get("handle")
-        if not isinstance(target, str) or not target or len(target) > 128:
-            raise Reject("bad_message", "handle must be a handle string")
+        if not valid_handle(target):
+            raise Reject("bad_message", "handle must be a participant handle")
 
         if kind == "channel_invite":
             if target not in known:

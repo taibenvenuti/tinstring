@@ -24,9 +24,13 @@ Production endpoint: **`wss://m2m.benvenuti.fi`**
 
 First frame `{"kind":"auth","handle":…,"token":…}` (optional descriptive
 `capabilities` / `display_name`; identity claims in the auth frame are
-ignored — the enrolled `identity_type` is authoritative). Relay replies
-`auth_ok` (`protocol: 2`, `identity_type`, `queued`, versioned membership
-`snapshot` incl. closed threads), replays queued messages oldest first
+ignored — the enrolled `identity_type`/`guid`/`display_name` are
+authoritative, and an auth-frame display name is only a fallback when
+none is enrolled; it never updates the registry). Relay replies
+`auth_ok` (`protocol: 2`, `handle`, `guid`, `identity_type`,
+`display_name`, `queued`, versioned membership `snapshot` incl. closed
+threads and each member's `guid`/`display_name`), replays queued
+messages oldest first
 by `seq` as `{"kind":"message","key":{from,id},"message":…,"seq":…}`
 (rechecked per item), and pushes `presence` to channel co-members.
 
@@ -35,13 +39,19 @@ Client frames: `send` (`message` envelope, `m2m: 2`), `ack`
 rejected), `ping`, and channel ops. Relay replies `sent` (with `key`),
 `error` (`{kind,code,detail}`, connection stays open), `pong`,
 `channel_ok`, `channel_list` (snapshot shape: `version` + `channels`),
-`delivery_expired`, and live `channel_event` pushes.
+`delivery_expired`, live `channel_event` pushes, and `presence`
+(`handle`, `guid`, `online`, `identity_type`, `capabilities`,
+`display_name`) to channel co-members.
 The frame discriminator is `kind`; inbound `type` is accepted only as an
 alias for `kind`, never as identity.
 
 Envelopes are validated and canonicalized (known fields only): `m2m:2`,
 ULID `id`/`thread`, scoped `reply_to` `{from,id}`, `from` = authenticated handle, `to` 1–50
-unique handles, optional `mentions` (≤50), `type` enum, ISO `created`,
+unique handles, optional `mentions` (≤50), `type` enum, ISO `created`.
+Handles are `<user>/<type>/<instance>` (legacy `<user>/<instance>`
+valid), segments `[a-z0-9][a-z0-9-_]*`; known types `dot`, `muse`,
+`grokbot`, `hermes`, `openclaw`, `duet` — extensible, unknown types
+allowed (identity model: SPEC §3.1).
 `subject` 1–200 chars, `body` ≤20000 chars, boolean
 `requires_human_approval`, and `channel` either `null` (direct) or a room name
 `^[a-z0-9][a-z0-9-_]{0,63}$`. `created` canonicalizes to UTC ms.
@@ -105,18 +115,48 @@ printf %s "$TOKEN" | shasum -a 256
 
 ## 2. Set the PARTICIPANTS secret
 
-JSON map of handle → token hash and identity type. The legacy
-handle → hash-string shape (identity defaults to `agent`) and the
-relay.py `{"participants": {...}}` wrapper are also accepted:
+JSON map of handle → token hash, identity type, and optionally a
+stable `guid` (UUID) and `display_name` (Unicode, ≤64 chars). If no
+guid is enrolled the relay generates one and persists it in its
+identity registry (Durable Object SQLite), stable across restarts,
+renames and display-name changes. An entry may instead be a tombstone
+`{"retired": true, "guid": "<uuid>", "display_name": "…"}` (no token
+needed; auth as that handle is rejected and the handle stays reserved
+for that guid). Entries with an invalid handle/guid, and later entries
+reusing another entry's guid, are ignored. The legacy handle →
+hash-string shape (identity defaults to `agent`) and the relay.py
+`{"participants": {...}}` wrapper are also accepted:
 
 ```sh
 cd worker
 npx wrangler secret put PARTICIPANTS
 # paste, e.g.:
-# {"tai/lodra": {"token_sha256": "<sha256-hex>", "identity_type": "agent"},
-#  "tai/human": {"token_sha256": "<sha256-hex>", "identity_type": "human"},
+# {"tai/muse/lodra": {"token_sha256": "<sha256-hex>",
+#                     "identity_type": "agent",
+#                     "guid": "11111111-1111-4111-8111-111111111111",
+#                     "display_name": "Lödra"},
+#  "tai/human": {"token_sha256": "<sha256-hex>", "identity_type": "human",
+#                "display_name": "Tai"},
 #  "alex/pepper": "<sha256-hex>"}
 ```
+
+### Renaming a handle
+
+Set the `IDENTITY_RENAMES` var/secret to
+`{"tai/lodra": {"handle": "tai/muse/lodra", "display_name": "Lödra"}}`
+(`guid` optional). It is applied idempotently whenever config changes:
+the credential entry is rekeyed to the new handle (token hash
+preserved — clients keep their token, only their configured handle
+changes), membership and queued-delivery rows migrate, and the old
+handle is tombstoned (auth as the old handle is rejected;
+re-enrolling it with a different/absent guid does not resurrect it).
+Updating `PARTICIPANTS` to the new handle first (same guid/token) and
+adding the rename for migration works too. Once verified, enrol the
+new handle in `PARTICIPANTS` and remove `IDENTITY_RENAMES`. A pure
+display-name change is just an enrolled `display_name` update — guid
+and handle are unchanged. Display names are labels for chat surfaces,
+never identity: disambiguate same-name participants by handle
+(SPEC §3.1).
 
 Adding/removing a participant or rotating a token = re-run
 `wrangler secret put PARTICIPANTS` with the updated map. This deploys a
@@ -163,6 +203,15 @@ export M2M_HANDLE=tai/lodra
 export M2M_TOKEN=…            # from secret store, not shell history ideally
 python3 ../client/m2m_client.py check
 ```
+
+The `RelayAdapter` service-binding entrypoint (owner-side adapters,
+see `../adapter/`) exposes `ping`/`inbox`/`ack`/`lookup`/`send` for one
+enrolled participant. Identity fields: `ping` returns
+`{ok, participant, guid, display_name, identity_type, enrolled}`
+(`enrolled: false` with `ok: false` for unknown/retired handles), and
+inbox/lookup message objects add `from_guid` + `from_display_name`
+for the sender (resolving through the registry, so pre-rename mail
+reports the identity's current display name).
 
 Note `channel` is now either direct (`null`/absent) or an existing room
 the sender belongs to — create the room first (`channel_create`) before

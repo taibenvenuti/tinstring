@@ -22,9 +22,26 @@
 //   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working
 //   GRANT_MAX_REPLIES_PER_DAY daily reply cap (UTC day), default 10
 //   GRANT_MAX_BODY_CHARS      reply body cap, default 4000
+//   GRANT_PARTICIPANT_GUID    optional pin: the relay-reported GUID
+//                             for PARTICIPANT_HANDLE (from ping) must
+//                             match, else deny guid_mismatch
+//   GRANT_COUNTERPARTY_GUID   optional pin: the relay-reported GUID
+//                             for GRANT_COUNTERPARTY (from lookup's
+//                             from_guid) must match, else deny
+//                             guid_mismatch
+//
+// Handles are `<user>/<type>/<instance>` (tai/dot/1, tai/muse/1);
+// display names ("Törla") are mutable labels for chat surfaces only
+// and are never trusted identity — see identity.mjs. GUID pins are
+// what stop a handle re-enrolled to a different agent from silently
+// inheriting this grant.
 //
 // A target whose requires_human_approval is not exactly false is never
 // answered unattended (SPEC: that flag means a human approves first).
+
+import { parseGuidPin, checkGuidPin } from "./identity.mjs";
+
+export { checkGuidPin };
 
 export const DEFAULT_MAX_REPLIES_PER_DAY = 10;
 export const DEFAULT_MAX_BODY_CHARS = 4000;
@@ -45,10 +62,21 @@ export function parseGrantConfig(env) {
   if (typeof participant !== "string" || !HANDLE_RE.test(participant)) {
     return bad0("PARTICIPANT_HANDLE is not configured");
   }
+  // GUID pins are parsed even read-only: m2m_oauth_check / m2m_inbox
+  // enforce the participant pin against the relay ping. A set but
+  // malformed pin fails closed rather than being silently dropped.
+  const participantGuid = parseGuidPin(
+    env?.GRANT_PARTICIPANT_GUID, "GRANT_PARTICIPANT_GUID");
+  if (participantGuid.error) return bad0(participantGuid.error);
+  const counterpartyGuid = parseGuidPin(
+    env?.GRANT_COUNTERPARTY_GUID, "GRANT_COUNTERPARTY_GUID");
+  if (counterpartyGuid.error) return bad0(counterpartyGuid.error);
+  const guidPins = { participantGuid: participantGuid.pin,
+                     counterpartyGuid: counterpartyGuid.pin };
   if (!repliesEnabled) {
     // Read-only deployment: grant vars may be absent/placeholder while
     // the owner bootstraps. Replies deny in evaluateReply.
-    return { config: { participant, repliesEnabled: false } };
+    return { config: { participant, repliesEnabled: false, ...guidPins } };
   }
   const room = env?.GRANT_ROOM;
   const counterparty = env?.GRANT_COUNTERPARTY;
@@ -88,7 +116,7 @@ export function parseGrantConfig(env) {
   }
   return { config: { participant, repliesEnabled: true, room,
                      counterparty, types, expiresAt,
-                     maxPerDay, maxBodyChars } };
+                     maxPerDay, maxBodyChars, ...guidPins } };
 }
 
 export function isScopedKey(v) {
@@ -133,6 +161,9 @@ export function evaluateReply({ config, now, replyTo, body, target }) {
     return deny("wrong_counterparty",
       `grant only covers replies to ${config.counterparty}`);
   }
+  const guid = checkGuidPin(config.counterpartyGuid, target.from_guid,
+                            "counterparty");
+  if (!guid.allow) return deny(guid.code, guid.detail);
   if (target.channel !== config.room) {
     return deny("wrong_room",
       `grant only covers replies in room ${config.room}`);
