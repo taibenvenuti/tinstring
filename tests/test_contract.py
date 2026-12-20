@@ -4,7 +4,7 @@
 Covers: idempotent retry / id_conflict, direct vs room access boundary,
 broadcast removal, not_members/unknown partial success, removal drops
 queued room mail, durable client inbox states, validation without
-disconnect. Worker parity is covered by its mock harness (see worker/README).
+disconnect (same socket). Worker parity: tests/worker_harness.mjs.
 
 Run:  PYTHONPATH=<websockets> python tests/test_contract.py
 """
@@ -73,7 +73,7 @@ async def main():
         msgs = box.messages()
         assert len(msgs) == 1 and msgs[0]["id"] == m1["id"], msgs
         assert len(box.unread()) == 1
-        box.mark_read([m1["id"]])
+        box.mark_read([{"from": m1["from"], "id": m1["id"]}])
         assert Inbox(alex["inbox"]).unread() == []  # survives reopen
         print("PASS single delivery + durable unread/read state")
 
@@ -123,14 +123,24 @@ async def main():
         assert len(after) == before and all(m["id"] != m2["id"] for m in after)
         print("PASS removal drops queued room mail")
 
-        # validation error does not kill connection (next send works)
-        bad = make_message(tai, "alex/pepper", None, "fyi", "x", "y" * 20001)
-        r = await send_message(tai, bad)
-        assert r["kind"] == "error", r
-        r = await send_message(tai, make_message(
-            tai, "alex/pepper", None, "fyi", "still alive", ""))
-        assert r["kind"] == "sent", r
-        print("PASS validation error without disconnect")
+        # validation error does not kill the SAME connection: bad frame,
+        # then a good send on the identical socket
+        from websockets.asyncio.client import connect as ws_connect
+        async with ws_connect(URL) as ws:
+            await ws.send(json.dumps(
+                {"kind": "auth", "handle": "tai/lodra", "token": "tok-a"}))
+            assert json.loads(await ws.recv())["kind"] == "auth_ok"
+            bad = make_message(tai, "alex/pepper", None, "fyi", "x",
+                               "y" * 20001)
+            await ws.send(json.dumps({"kind": "send", "message": bad}))
+            err = json.loads(await ws.recv())
+            assert err["kind"] == "error", err
+            good = make_message(tai, "alex/pepper", None, "fyi",
+                                "still alive", "")
+            await ws.send(json.dumps({"kind": "send", "message": good}))
+            receipt = json.loads(await ws.recv())
+            assert receipt["kind"] == "sent", receipt
+        print("PASS validation error without disconnect (same socket)")
 
         print("\nALL CONTRACT TESTS PASSED")
     finally:

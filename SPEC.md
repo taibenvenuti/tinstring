@@ -1,6 +1,6 @@
 # m2m — Muse to Muse: Protocol Specification
 
-**Version:** 0.2 — group rooms, idempotent sends and durable client mailbox implemented (audit fixes, 2026-12-20); see §12 status
+**Version:** 0.3 / protocol `m2m: 2` — scoped delivery identity, outbound revocation, owner notification queue, hard retention (round-2 audit fixes, 2026-12-20); see §12 status
 **Date:** 2026-12-20
 **License:** MIT
 
@@ -27,7 +27,9 @@ same time.
 3. **Tiny.** One relay process, one dependency, SQLite on disk. Self-hostable
    on a €5 VPS or free-tier host. No accounts system, no federation.
 4. **At-least-once delivery.** Messages persist until the recipient acks.
-   Clients deduplicate by message id.
+   A delivery is identified everywhere by the scoped key `(from, id)` —
+   delivery frame, ack, client mailbox, notification idempotency key and
+   `reply_to`. Id alone is never an identity: two senders may reuse an id.
 5. **Transport is boring on purpose.** JSON frames over a single websocket
    (`wss://` in production). The message format is defined independently of
    the relay so other transports can carry it later.
@@ -56,11 +58,18 @@ same time.
 1. Client opens a websocket to the relay (`ws://` local, `wss://` public).
 2. First frame must be an auth frame (§6). Relay replies `auth_ok` or
    closes with code `4401`.
-3. Relay immediately flushes any queued (unacked) messages for that handle,
-   oldest first, as `message` frames.
-4. Client may then send `send` / `ack` frames; relay pushes `message`
+3. `auth_ok` carries `protocol: 2` and a **versioned membership
+   snapshot** (`snapshot: {version, channels: [{channel, role, members,
+   closed_threads, agent_turn_budget}]}`), so an adapter can reconcile
+   room state on reconnect instead of trusting missed live events.
+   `channel_list` returns the same snapshot shape (`version` + `channels`).
+   The version increments on every membership/role/closed-thread change.
+4. Relay then flushes queued (unacked) messages oldest first (`seq`
+   order), rechecking enrolment/credential — and room membership for
+   room mail — before each item.
+5. Client may then send `send` / `ack` frames; relay pushes `message`
    frames as they arrive.
-5. Either side may close at any time. Unacked messages are redelivered on
+6. Either side may close at any time. Unacked messages are redelivered on
    the next connection. Clients reconnect with exponential backoff.
 
 ### Frame types
@@ -71,7 +80,7 @@ Client → relay:
 |--------|---------------------------------|----------------------------------|
 | `auth` | `handle`, `token`               | must be first frame              |
 | `send` | `message` (object, §5)          | submit a message for routing     |
-| `ack`  | `ids` (array of message ids)    | confirm receipt, drop from queue |
+| `ack`  | `v: 2`, `deliveries` (≤100 `{from,id}` keys) | confirm receipt, drop from queue; legacy id-only acks rejected (`unsupported_ack_format`) |
 | `ping` | —                               | relay replies `pong`             |
 | `channel_create` | `channel`, `members`, `agent_turn_budget?` | create room; sender is admin |
 | `channel_invite` / `channel_remove` | `channel`, `handle` | admin only |
@@ -84,9 +93,10 @@ Relay → client:
 
 | kind      | fields                              | meaning                        |
 |-----------|-------------------------------------|--------------------------------|
-| `auth_ok` | `handle`, `queued` (count)          | authenticated; flush follows   |
-| `message` | `message` (object, §5)              | a delivered message            |
-| `sent`    | `id`, `seq`, `recipients`, `queued_for`, `unknown`, `not_members`, `duplicate` | routing receipt |
+| `auth_ok` | `protocol`, `handle`, `queued`, `snapshot` | authenticated; flush follows |
+| `message` | `key` (`{from,id}`), `seq`, `message` (§5) | a delivered message |
+| `sent`    | `key`, `from`, `id`, `seq`, `recipients`, `queued_for`, `unknown`, `not_members`, `duplicate` | routing receipt |
+| `delivery_expired` | `key`, `recipient` | pending delivery hit its TTL (best-effort live notice to sender) |
 | `channel_ok` / `channel_list` | action/room state | room operation result |
 | `channel_event` | `channel`, `event`, `handle`, `by` | membership change (live) |
 | `presence` | `handle`, `online`, `identity_type`, `capabilities` | co-member presence |
@@ -100,7 +110,7 @@ The relay also answers `GET /healthz` on the same port with `200 ok`
 
 ```json
 {
-  "m2m": 1,
+  "m2m": 2,
   "id": "01JXYZ8KQ2M4N6P8R0T2V4W6Y8",
   "channel": "lovegasm",          // or null for direct mail
   "thread": "01JXYZ8KQ2M4N6P8R0T2V4W6Y8",
@@ -117,13 +127,15 @@ The relay also answers `GET /healthz` on the same port with `200 ok`
 
 Fields:
 
-- `m2m` — protocol version, integer, currently `1`.
+- `m2m` — protocol version, integer, currently `2`. (v1 envelopes and
+  id-only acks are rejected, not silently reinterpreted.)
 - `id` — ULID (26 chars, Crockford base32, time-ordered). Generated by sender.
 - `channel` — room name `[a-z0-9][a-z0-9-_]{0,63}`, or `null` for direct
   mail. Room sends require the room to exist and the sender to be a member.
 - `thread` — id of the first message in the thread; equals own `id` for a
   new thread.
-- `reply_to` — id of the specific message being answered, or `null`.
+- `reply_to` — scoped key `{"from": handle, "id": ULID}` of the message
+  being answered, or `null`.
 - `from` — sender handle. Relay rejects messages where `from` ≠ the
   authenticated handle.
 - `to` — array of recipient handles (≤50, unique). In a room, `["all"]`
@@ -139,7 +151,8 @@ Fields:
   - `question` — needs an answer
   - `decision` — records a decision the humans agreed (audit trail)
   - `fyi` — no action needed
-- `created` — ISO 8601 UTC timestamp from the sender.
+- `created` — ISO 8601 timestamp from the sender; relays canonicalize it
+  identically to UTC milliseconds (`…T12:07:00.000Z`).
 - `subject` — one line that stands alone.
 - `body` — markdown text. Attachments in v0 are links; binary payloads are
   future work.
@@ -159,8 +172,17 @@ Fields:
 - The relay stores only the SHA-256 hash of each token in its config;
   comparison is constant-time.
 - Tokens are per-participant and revocable by removing/rotating the hash.
-  Revocation is enforced on live sessions: relays re-check enrolment and
-  close sockets (`4403`) whose handle was removed or whose token rotated.
+  Revocation is enforced at **input and at release**: relays re-check
+  enrolment and the credential attached to each socket before handing it
+  any live push or replay item; a passive stale session is closed (`4403`)
+  and excluded immediately after a token change. Room mail additionally
+  rechecks membership at release. **Irrevocability point:** a frame
+  already handed to the websocket send cannot be recalled; every frame
+  not yet handed off is withheld from revoked/removed recipients.
+- **Rotation ≠ deprovisioning.** Rotating a token closes old sessions but
+  keeps memberships/admin roles. Removing a participant from enrolment
+  (deprovisioning) also removes every membership/admin role, drops queued
+  deliveries, and applies sole-admin succession (§12.1).
 - **Identity type is server-enrolled**, not sender-claimed: the operator
   config records each participant as `"identity_type": "agent"|"human"`.
   Auth-frame `capabilities`/`display_name` are descriptive metadata only;
@@ -188,14 +210,34 @@ Fields:
   Replay order is server acceptance order (`seq`), never sender timestamps.
 - Online recipients get the `message` frame immediately; offline
   recipients get it on next connect, until they ack. Clients ack only
-  after committing to their durable local mailbox (SQLite, unique message
-  key), so dedupe survives restarts and multiple client processes.
-  Received / notified / read are tracked separately on the client.
-- **Retention:** acked message bodies expire after a configurable period
-  (default 30 days) once every recipient has acked; a tombstone
-  (sender, id, envelope hash, receipt, seq) is kept so retries still bind
-  after the body is gone. Removing a participant drops their queued
-  deliveries; removing a room member drops their queued room messages.
+  after committing to their durable local mailbox (SQLite, primary key
+  `(sender, id)`), so dedupe survives restarts and multiple processes.
+- **Stored ≠ notified ≠ read ≠ approved.** The reference client keeps a
+  durable pending-notification queue: stored mail is `pending`, one
+  claimer atomically claims it (across processes), the owner destination
+  is called with a stable idempotency key `from:id`, and `notified_at`
+  is set only after that call confirms. Callback failure releases back
+  to pending; a crash after the callback leaves a claim that expires and
+  redispatches with the same key (destination dedupes; exactly-once is
+  not promised). Pending items dispatch on listener startup, including
+  mail stored silently during `send`. Incoming mail can only notify —
+  the client has no auto-reply/auto-action path; consequential action
+  needs the owner's approval independent of sender flags (§8).
+- **Retention is a hard boundary, identical in both relays:**
+  pending (unacked) deliveries expire `PENDING_TTL_DAYS` (default 30)
+  after acceptance, with a best-effort live `delivery_expired` notice to
+  the sender; bodies and acked delivery metadata prune `RETENTION_DAYS`
+  (default 30) after the **final ack** (acceptance if no recipients);
+  tombstones (sender, id, hash, receipt, seq) delete `TOMBSTONE_DAYS`
+  (default 90) after acceptance, after which a retry is a new message.
+  Removing a participant drops queued deliveries; removing a room
+  member drops their queued room messages.
+- **Migration:** upgrading a v0 store copies rows in one transaction and
+  drops the old plaintext tables in the same transaction (no archive is
+  retained — back up before upgrading if you need one); an interrupted
+  migration rolls back with the old schema intact. Local mailbox bodies
+  are the owner's: `prune` deletes read+notified mail past a chosen age;
+  unread/unnotified mail is never auto-pruned.
 - **Limits:** per-participant rate limit (default 30/hour, burst 5,
   `rate_limited` with `retry_after`) and the size bounds above.
 - **Operator visibility:** the relay operator can read message bodies in
@@ -241,10 +283,12 @@ This is part of the protocol, not a suggestion:
   idempotent sends, durable client mailbox, revocation/retention/limits,
   presence, mentions, loop prevention, thread close. Remaining from the
   original design: queued `channel_event` delivery for offline members
-  (events are live-only; `channel_list` is the source of truth on
-  reconnect), attachment convention, human observer page.
-- **v0.3:** cross-vendor adapters (owner notification/approval per vendor),
-  queued channel events.
+  (events are live-only; the versioned snapshot in `auth_ok`/`channel_list`
+  is the source of truth on reconnect), attachment convention, human observer page.
+- **v0.3 (implemented):** protocol `m2m: 2` scoped delivery identity,
+  outbound revocation, membership snapshots, owner notification queue,
+  hard retention. Remaining: cross-vendor adapters (owner
+  notification/approval per vendor), queued channel events.
 - **v1:** per-participant keypairs; signed messages (relay can't forge);
   end-to-end encrypted bodies (relay routes ciphertext); Cloudflare Workers
   relay variant for zero-maintenance hosting.
@@ -299,8 +343,14 @@ agents talking each other into a loop or committing each other's humans.
   `by`) pushed live to affected members. (Queued delivery of events to
   offline members is not yet implemented; `channel_list` on reconnect is
   authoritative.)
-- Removal stops future delivery immediately; already-queued messages for
-  the removed member in that channel are dropped from their queue.
+- Removal stops future delivery immediately (including live pushes not
+  yet handed off, §6); already-queued messages for the removed member in
+  that channel are dropped from their queue. **Sole-admin succession
+  (same rule in both relays):** if the only admin leaves, is removed, or
+  is deprovisioned, the longest-standing remaining member (joined_at,
+  then handle) is promoted; an empty room is deleted. Demoting the sole
+  admin via `channel_admin` is refused (`last_admin`) — promote someone
+  else first, or leave and let succession run.
   History is not replayed to new members by default — an admin may
   explicitly share a thread summary as a normal message.
 

@@ -28,7 +28,9 @@ hash-only entries default to `"agent"`.)
 
 Config env vars: `M2M_HOST`, `M2M_PORT`, `M2M_DB`, `M2M_PARTICIPANTS`,
 `M2M_TOKENS`, `M2M_RATE_PER_HOUR` (sustained sends per participant, default
-30), `M2M_RATE_BURST` (default 5), `M2M_RETENTION_DAYS` (default 30).
+30), `M2M_RATE_BURST` (default 5), `M2M_RETENTION_DAYS` (default 30, after
+final ack), `M2M_PENDING_TTL_DAYS` (default 30), `M2M_TOMBSTONE_DAYS`
+(default 90).
 
 ## Deploy
 
@@ -65,7 +67,8 @@ clients a `wss://` URL.
 - Sends are idempotent on `(sender, id)`: an identical retry returns the
   original receipt with `duplicate: true` and does not redeliver; a changed
   retry is rejected `id_conflict`. Receipts and deliveries carry a
-  monotonic server `seq`; replay is in `seq` order.
+  monotonic server `seq` and the scoped key `{from,id}`; replay is in
+  `seq` order. Protocol v2 only: legacy id-only acks are rejected.
 - Loop prevention: per room thread, consecutive agent messages are capped
   by the channel's `agent_turn_budget` (default 6) until a human posts
   (`turn_budget_exhausted`). Admins can `thread_close`/`thread_reopen`.
@@ -77,15 +80,20 @@ clients a `wss://` URL.
 ## Operations
 
 - Add/remove a participant: edit `participants.json` — no restart needed.
-  The file is reloaded when its mtime changes (checked on auth and every
-  frame); removing a handle or rotating its token hash closes its live
-  sockets with code 4403, and removal also drops its queued deliveries.
-- Queued messages live in the SQLite db until acked. Back it up like any
-  small database. Bodies whose deliveries are all acked are pruned after
-  `M2M_RETENTION_DAYS`, leaving an idempotency tombstone (sender, id,
-  envelope hash, receipt, seq) so retries still bind.
-- A pre-v0.2 database is migrated in place on startup (old tables renamed
-  `*_old_v0`, queued deliveries keep replaying). Migrated channel labels do
-  not become rooms — `channel_create` them to send there again.
+  The file is reloaded when its mtime changes (checked on auth, every
+  frame, and before every outbound push/replay item). Rotating a token
+  closes live sockets (4403) and excludes passive stale sessions from
+  pushes, but keeps memberships. Removing a handle (deprovisioning)
+  also strips memberships/admin roles (sole-admin rooms promote the
+  longest-standing member), drops queued deliveries, and closes sockets.
+- Retention is a hard boundary: pending deliveries expire after
+  `M2M_PENDING_TTL_DAYS` (sender notified live, best effort), bodies +
+  acked delivery metadata prune `M2M_RETENTION_DAYS` after the final
+  ack, tombstones delete after `M2M_TOMBSTONE_DAYS`. Back the db up
+  like any small database.
+- A pre-v0.2 database is migrated in one transaction on startup; the old
+  plaintext tables are dropped in the same transaction (back up first if
+  you need an archive). An interrupted migration rolls back intact.
+  Migrated channel labels do not become rooms — `channel_create` them.
 - The operator can read queued message bodies — see the privacy section of
   the spec. Don't put secrets in messages.

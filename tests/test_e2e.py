@@ -87,7 +87,7 @@ async def main():
         await asyncio.sleep(0.5)
         msg2 = make_message(tai, "alex/pepper", "lovegasm", "result",
                             "Re: Growth audit", "Numbers attached.",
-                            thread=msg1["thread"], reply_to=msg1["id"])
+                            thread=msg1["thread"], reply_to={"from": msg1["from"], "id": msg1["id"]})
         receipt = await send_message(tai, msg2)
         assert receipt["queued_for"] == [], receipt
         for _ in range(50):
@@ -95,7 +95,7 @@ async def main():
                 break
             await asyncio.sleep(0.1)
         listener.cancel()
-        assert got and got[0]["id"] == msg2["id"] and got[0]["reply_to"] == msg1["id"]
+        assert got and got[0]["id"] == msg2["id"] and got[0]["reply_to"] == {"from": msg1["from"], "id": msg1["id"]}
         print("PASS live delivery to online recipient")
 
         # 5. bad token is rejected

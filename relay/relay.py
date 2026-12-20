@@ -22,8 +22,12 @@ Config (env):
                       the file)
   M2M_RATE_PER_HOUR   sustained send rate per participant (default 30)
   M2M_RATE_BURST      token-bucket burst capacity        (default 5)
-  M2M_RETENTION_DAYS  prune acked message bodies after this many days,
-                      keeping an idempotency tombstone   (default 30)
+  M2M_RETENTION_DAYS  prune fully-acked bodies this many days after the
+                      final ack (default 30)
+  M2M_PENDING_TTL_DAYS expire unacked deliveries this many days after
+                      acceptance (default 30)
+  M2M_TOMBSTONE_DAYS  delete idempotency tombstones this many days after
+                      acceptance (default 90)
 
 Usage:
   python relay.py                 # run the relay
@@ -37,11 +41,14 @@ Notes:
     members.
   * Sends are idempotent on (sender, id): an identical retry returns the
     original receipt with duplicate=true; a changed retry is id_conflict.
-  * A pre-v0.2 database (messages keyed by id alone) is migrated in place on
-    startup: old tables are renamed *_old_v0, rows copied into the new schema
-    (synthesised receipts, seq assigned in old created/id order), and queued
-    deliveries keep replaying. Migrated channel labels do not become rooms;
-    create the channel to send to it again.
+  * Protocol v2: a delivery is identified everywhere by (from, id); ack
+    frames carry explicit {from, id} keys. Legacy id-only acks are rejected.
+  * A pre-v0.2 database (messages keyed by id alone) is migrated in one
+    transaction on startup; after a verified copy the old plaintext tables
+    are dropped in the same transaction (back up first if you need an
+    archive — the relay keeps none). An interrupted migration rolls back
+    with the old schema intact. Migrated channel labels do not become
+    rooms; create the channel to send to it again.
 """
 
 import asyncio
@@ -65,6 +72,9 @@ MESSAGE_TYPES = {"message", "task", "result", "question", "decision", "fyi"}
 IDENTITY_TYPES = {"agent", "human"}
 ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{0,63}$")
+ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
+MAX_ACK_KEYS = 100
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
 DEFAULT_TURN_BUDGET = 6
 
@@ -218,6 +228,10 @@ CREATE TABLE IF NOT EXISTS closed_threads (
     thread TEXT NOT NULL,
     PRIMARY KEY (channel, thread)
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
 
 
@@ -226,60 +240,111 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self._migrate_legacy()
-        self.db.executescript(SCHEMA)
+        for stmt in SCHEMA.split(";"):
+            if stmt.strip():
+                self.db.execute(stmt)
         self.db.commit()
 
-    def _migrate_legacy(self):
+    def _migrate_legacy(self, _fail_after=None):
+        """Migrate the v0 schema in ONE transaction.
+
+        _fail_after (test hook): raise after copying that many rows to
+        prove an interrupted migration rolls back with old tables intact.
+        On success the old plaintext tables are dropped in the same
+        transaction — no plaintext archive is retained (operator backs up
+        before upgrading if they want one).
+        """
         cols = [r[1] for r in
                 self.db.execute("PRAGMA table_info(messages)").fetchall()]
         if not cols or "seq" in cols:
             return  # fresh db, or already current schema
-        # v0 schema: messages(id PK, sender, channel, payload, created),
-        # deliveries(message_id, recipient, acked_at ISO text).
-        self.db.executescript(
-            "ALTER TABLE messages RENAME TO messages_old_v0;"
-            "ALTER TABLE deliveries RENAME TO deliveries_old_v0;")
-        self.db.executescript(SCHEMA)
-        old = self.db.execute(
-            "SELECT * FROM messages_old_v0 ORDER BY created, id").fetchall()
-        for row in old:
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("ALTER TABLE messages RENAME TO messages_old_v0")
+            self.db.execute(
+                "ALTER TABLE deliveries RENAME TO deliveries_old_v0")
+            for stmt in SCHEMA.split(";"):
+                if stmt.strip():
+                    self.db.execute(stmt)
+            old = self.db.execute(
+                "SELECT * FROM messages_old_v0 ORDER BY created, id").fetchall()
+            copied = 0
+            for row in old:
+                try:
+                    envelope = json.loads(row["payload"])
+                except (ValueError, TypeError):
+                    envelope = {"id": row["id"], "from": row["sender"]}
+                if not isinstance(envelope, dict):
+                    envelope = {"id": row["id"], "from": row["sender"]}
+                env_json = canonical_json(envelope)
+                recipients = [r[0] for r in self.db.execute(
+                    "SELECT recipient FROM deliveries_old_v0 "
+                    "WHERE message_id=?", (row["id"],)).fetchall()]
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO messages (sender,id,channel,thread,"
+                    "sender_type,envelope,envelope_hash,receipt,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (row["sender"], row["id"], row["channel"] or None,
+                     envelope.get("thread"), "agent", env_json,
+                     sha256_hex(env_json), "{}", time.time()))
+                copied += 1
+                if _fail_after is not None and copied >= _fail_after:
+                    raise RuntimeError("simulated interrupted migration")
+                if cur.rowcount == 0:
+                    continue
+                seq = cur.lastrowid
+                receipt = {"kind": "sent",
+                           "key": {"from": row["sender"], "id": row["id"]},
+                           "from": row["sender"], "id": row["id"],
+                           "seq": seq, "recipients": recipients,
+                           "queued_for": [], "unknown": [], "not_members": [],
+                           "duplicate": False}
+                self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
+                                (json.dumps(receipt), seq))
+                for d in self.db.execute(
+                        "SELECT recipient, acked_at FROM deliveries_old_v0 "
+                        "WHERE message_id=?", (row["id"],)).fetchall():
+                    acked = None
+                    if d["acked_at"]:
+                        try:
+                            acked = datetime.fromisoformat(
+                                str(d["acked_at"]).replace("Z", "+00:00")
+                            ).timestamp()
+                        except ValueError:
+                            acked = time.time()
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
+                        (seq, d["recipient"], acked))
+            # Verified copy (row counts) before dropping plaintext originals.
+            new_count = self.db.execute(
+                "SELECT COUNT(*) FROM messages").fetchone()[0]
+            if new_count < len(old):
+                raise RuntimeError("migration copy incomplete; rolling back")
+            self.db.execute("DROP TABLE deliveries_old_v0")
+            self.db.execute("DROP TABLE messages_old_v0")
+            self.db.execute("COMMIT")
+        except Exception:
             try:
-                envelope = json.loads(row["payload"])
-            except (ValueError, TypeError):
-                envelope = {"id": row["id"], "from": row["sender"]}
-            env_json = canonical_json(envelope)
-            recipients = [r[0] for r in self.db.execute(
-                "SELECT recipient FROM deliveries_old_v0 WHERE message_id=?",
-                (row["id"],)).fetchall()]
-            cur = self.db.execute(
-                "INSERT OR IGNORE INTO messages (sender,id,channel,thread,"
-                "sender_type,envelope,envelope_hash,receipt,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (row["sender"], row["id"], row["channel"] or None,
-                 envelope.get("thread") if isinstance(envelope, dict) else None,
-                 "agent", env_json, sha256_hex(env_json), "{}", time.time()))
-            if cur.rowcount == 0:
-                continue
-            seq = cur.lastrowid
-            receipt = {"kind": "sent", "id": row["id"], "seq": seq,
-                       "recipients": recipients, "queued_for": [],
-                       "unknown": [], "not_members": [], "duplicate": False}
-            self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
-                            (json.dumps(receipt), seq))
-            for d in self.db.execute(
-                    "SELECT recipient, acked_at FROM deliveries_old_v0 "
-                    "WHERE message_id=?", (row["id"],)).fetchall():
-                acked = None
-                if d["acked_at"]:
-                    try:
-                        acked = datetime.fromisoformat(
-                            d["acked_at"]).timestamp()
-                    except ValueError:
-                        acked = time.time()
-                self.db.execute(
-                    "INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
-                    (seq, d["recipient"], acked))
-        self.db.commit()
+                self.db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    # -- membership version / snapshot -------------------------------------
+    def membership_version(self):
+        row = self.db.execute(
+            "SELECT value FROM meta WHERE key='membership_version'").fetchone()
+        return row[0] if row else 0
+
+    def _bump_membership(self):
+        self.db.execute(
+            "INSERT INTO meta VALUES ('membership_version', 1) "
+            "ON CONFLICT(key) DO UPDATE SET value=value+1")
+
+    def closed_threads_of(self, channel):
+        return [r[0] for r in self.db.execute(
+            "SELECT thread FROM closed_threads WHERE channel=? ORDER BY thread",
+            (channel,)).fetchall()]
 
     # -- messages ---------------------------------------------------------
     def find(self, sender, msg_id):
@@ -297,7 +362,10 @@ class Store:
              envelope["thread"], sender_type, env_json, sha256_hex(env_json),
              "{}", time.time()))
         seq = cur.lastrowid
-        receipt = {"kind": "sent", "id": envelope["id"], "seq": seq,
+        receipt = {"kind": "sent",
+                   "key": {"from": envelope["from"], "id": envelope["id"]},
+                   "from": envelope["from"], "id": envelope["id"],
+                   "seq": seq,
                    "recipients": recipients, "queued_for": queued_for,
                    "unknown": unknown, "not_members": not_members,
                    "duplicate": False}
@@ -311,20 +379,24 @@ class Store:
 
     def queued_for(self, handle):
         rows = self.db.execute(
-            """SELECT m.seq, m.envelope FROM deliveries d
-               JOIN messages m ON m.seq = d.seq
+            """SELECT m.seq, m.sender, m.id, m.channel, m.envelope
+               FROM deliveries d JOIN messages m ON m.seq = d.seq
                WHERE d.recipient=? AND d.acked_at IS NULL
                  AND m.envelope IS NOT NULL
                ORDER BY m.seq""", (handle,)).fetchall()
-        return [(r["seq"], json.loads(r["envelope"])) for r in rows]
+        return [{"seq": r["seq"], "channel": r["channel"],
+                 "key": {"from": r["sender"], "id": r["id"]},
+                 "message": json.loads(r["envelope"])} for r in rows]
 
-    def ack(self, handle, ids):
+    def ack(self, handle, keys):
+        """keys: [(sender, id)] — scoped, never id alone."""
         now = time.time()
         self.db.executemany(
             """UPDATE deliveries SET acked_at=?
                WHERE recipient=? AND acked_at IS NULL
-                 AND seq IN (SELECT seq FROM messages WHERE id=?)""",
-            [(now, handle, i) for i in ids])
+                 AND seq IN (SELECT seq FROM messages
+                             WHERE sender=? AND id=?)""",
+            [(now, handle, sender, mid) for sender, mid in keys])
         self.db.commit()
 
     def drop_queued(self, handle, channel=None):
@@ -349,8 +421,31 @@ class Store:
             streak += 1
         return streak
 
-    def prune(self, retention_days):
-        cutoff = time.time() - retention_days * 86400
+    def prune(self, retention_days, pending_ttl_days=30,
+              tombstone_days=90):
+        """Hard retention boundaries, identical semantics in both relays.
+
+        - Pending (unacked) deliveries expire pending_ttl_days after
+          acceptance; returns [(sender, id, recipient)] expired so the
+          caller can notify senders still online (best effort).
+        - Bodies prune retention_days after the FINAL ack (or acceptance
+          if no recipients); acked delivery metadata is deleted with them.
+        - Tombstones (sender,id,hash,receipt,seq) delete tombstone_days
+          after acceptance; a retry after that is a new message.
+        """
+        now = time.time()
+        expired = [(r["sender"], r["id"], r["recipient"]) for r in
+                   self.db.execute(
+                       """SELECT m.sender, m.id, d.recipient
+                          FROM deliveries d JOIN messages m ON m.seq=d.seq
+                          WHERE d.acked_at IS NULL AND m.created_at < ?""",
+                       (now - pending_ttl_days * 86400,)).fetchall()]
+        if expired:
+            self.db.execute(
+                """DELETE FROM deliveries WHERE acked_at IS NULL AND seq IN
+                   (SELECT seq FROM messages WHERE created_at < ?)""",
+                (now - pending_ttl_days * 86400,))
+        cutoff = now - retention_days * 86400
         seqs = [r[0] for r in self.db.execute(
             """SELECT m.seq FROM messages m WHERE m.pruned=0 AND (
                    (NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.seq=m.seq)
@@ -366,8 +461,11 @@ class Store:
                 "UPDATE messages SET envelope=NULL, pruned=1 WHERE seq=?",
                 (seq,))
             self.db.execute("DELETE FROM deliveries WHERE seq=?", (seq,))
-        if seqs:
-            self.db.commit()
+        self.db.execute(
+            "DELETE FROM messages WHERE pruned=1 AND created_at < ?",
+            (now - tombstone_days * 86400,))
+        self.db.commit()
+        return expired
 
     # -- channels ---------------------------------------------------------
     def channel(self, name):
@@ -406,12 +504,14 @@ class Store:
                 self.db.execute(
                     "INSERT OR IGNORE INTO channel_members VALUES (?,?,?,?)",
                     (name, h, "member", now_iso()))
+        self._bump_membership()
         self.db.commit()
 
     def add_member(self, name, handle):
         self.db.execute(
             "INSERT OR IGNORE INTO channel_members VALUES (?,?,?,?)",
             (name, handle, "member", now_iso()))
+        self._bump_membership()
         self.db.commit()
 
     def remove_member(self, name, handle):
@@ -427,13 +527,29 @@ class Store:
             self.db.execute(  # promote longest-standing member
                 "UPDATE channel_members SET role='admin' "
                 "WHERE channel=? AND handle=?", (name, remaining[0]["handle"]))
+        self._bump_membership()
         self.db.commit()
 
     def set_role(self, name, handle, role):
         self.db.execute(
             "UPDATE channel_members SET role=? WHERE channel=? AND handle=?",
             (role, name, handle))
+        self._bump_membership()
         self.db.commit()
+
+    def deprovision(self, handle):
+        """Participant removed from enrolment (distinct from token rotation,
+        which keeps memberships): lose every membership/admin role, queued
+        deliveries dropped, sole-admin rooms promote the longest-standing
+        remaining member, empty rooms are deleted. Returns
+        [(channel, [remaining handles])]."""
+        affected = []
+        for name in self.channels_of(handle):
+            self.remove_member(name, handle)
+            affected.append(
+                (name, [m["handle"] for m in self.members(name)]))
+        self.drop_queued(handle)
+        return affected
 
     def thread_closed(self, channel, thread):
         return self.db.execute(
@@ -449,6 +565,7 @@ class Store:
             self.db.execute(
                 "DELETE FROM closed_threads WHERE channel=? AND thread=?",
                 (channel, thread))
+        self._bump_membership()
         self.db.commit()
 
 
@@ -475,37 +592,66 @@ def _handle_list(value, field, allow_empty):
     return list(value)
 
 
+def _canonical_created(created):
+    """Strict ISO8601 -> UTC milliseconds Z, identical to the Worker."""
+    if not isinstance(created, str) or not ISO_RE.match(created):
+        raise Reject("bad_message", "created must be an ISO8601 string")
+    try:
+        dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    except ValueError:
+        raise Reject("bad_message", "created must be an ISO8601 string")
+    if dt.tzinfo is None:
+        raise Reject("bad_message", "created must carry a timezone")
+    dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
 def validate_envelope(msg, handle):
-    """Return the canonical envelope (known fields only, defaults filled)."""
+    """Return the canonical envelope (known fields only, defaults filled).
+
+    Never raises anything but Reject, whatever JSON types arrive.
+    Protocol v2: reply_to is a scoped key {"from","id"} or null.
+    """
+    try:
+        return _validate_envelope(msg, handle)
+    except Reject:
+        raise
+    except Exception:
+        raise Reject("bad_message", "message fields have invalid types")
+
+
+def _validate_envelope(msg, handle):
     if not isinstance(msg, dict):
         raise Reject("bad_message", "message must be an object")
-    if type(msg.get("m2m")) is not int or msg["m2m"] != 1:
-        raise Reject("bad_message", "m2m must be 1")
+    if type(msg.get("m2m")) is not int or msg["m2m"] != 2:
+        raise Reject("bad_message", "m2m must be 2")
     for field in ("id", "thread"):
         if not isinstance(msg.get(field), str) \
                 or not ULID_RE.match(msg[field]):
             raise Reject("bad_message", f"{field} must be a ULID")
     reply_to = msg.get("reply_to")
-    if reply_to is not None and not (isinstance(reply_to, str)
-                                     and ULID_RE.match(reply_to)):
-        raise Reject("bad_message", "reply_to must be a ULID or null")
+    if reply_to is not None:
+        if not isinstance(reply_to, dict) \
+                or set(reply_to) != {"from", "id"} \
+                or not isinstance(reply_to["from"], str) \
+                or not reply_to["from"] or len(reply_to["from"]) > 128 \
+                or not isinstance(reply_to["id"], str) \
+                or not ULID_RE.match(reply_to["id"]):
+            raise Reject("bad_message",
+                         'reply_to must be null or {"from": handle, '
+                         '"id": ULID}')
     if msg.get("from") != handle:
         raise Reject("from_mismatch",
                      "message 'from' must equal authenticated handle")
     to = _handle_list(msg.get("to"), "to", allow_empty=False)
+    if "all" in to and len(to) != 1:
+        raise Reject("bad_message", "'all' must be the sole recipient")
     mentions = _handle_list(msg.get("mentions", []), "mentions",
                             allow_empty=True)
     if msg.get("type") not in MESSAGE_TYPES:
         raise Reject("bad_type",
                      f"type must be one of {sorted(MESSAGE_TYPES)}")
-    created = msg.get("created")
-    if not isinstance(created, str) or len(created) > 40 or "T" not in created:
-        raise Reject("bad_message", "created must be an ISO8601 string")
-    try:
-        datetime.fromisoformat(created.replace("Z", "+00:00")
-                               .replace("z", "+00:00"))
-    except ValueError:
-        raise Reject("bad_message", "created must be an ISO8601 string")
+    created = _canonical_created(msg.get("created"))
     subject, body = msg.get("subject"), msg.get("body")
     if not isinstance(subject, str) or not 1 <= len(subject) <= 200:
         raise Reject("bad_message", "subject must be a string of 1..200 chars")
@@ -519,7 +665,7 @@ def validate_envelope(msg, handle):
                                     and CHANNEL_RE.match(channel)):
         raise Reject("bad_message",
                      "channel must be null or match ^[a-z0-9][a-z0-9-_]{0,63}$")
-    return {"m2m": 1, "id": msg["id"], "channel": channel,
+    return {"m2m": 2, "id": msg["id"], "channel": channel,
             "thread": msg["thread"], "reply_to": reply_to, "from": handle,
             "to": to, "type": msg["type"], "created": created,
             "subject": subject, "body": body,
@@ -543,13 +689,15 @@ class Relay:
     def __init__(self, participants: Participants, store: Store):
         self.participants = participants
         self.store = store
-        self.online = {}        # handle -> set of websockets
+        self.online = {}        # handle -> {websocket: token_sha256}
         self.meta = {}          # handle -> {capabilities, display_name}
         self.send_locks = {}    # id(ws) -> asyncio.Lock
         self.lock = asyncio.Lock()   # serialises state mutations
         self.rate_per_hour = env_float("M2M_RATE_PER_HOUR", 30)
         self.rate_burst = max(1.0, env_float("M2M_RATE_BURST", 5))
         self.retention_days = env_float("M2M_RETENTION_DAYS", 30)
+        self.pending_ttl_days = env_float("M2M_PENDING_TTL_DAYS", 30)
+        self.tombstone_days = env_float("M2M_TOMBSTONE_DAYS", 90)
         self.buckets = {}       # handle -> [tokens, monotonic_ts]
 
     # -- helpers ----------------------------------------------------------
@@ -569,16 +717,73 @@ class Relay:
         except Exception:
             pass
 
-    async def push(self, handles, obj, exclude=None):
+    def _credential_ok(self, handle, ws):
+        entry = self.participants.current.get(handle)
+        return bool(entry) and self.online.get(handle, {}).get(ws) == \
+            entry["token_sha256"]
+
+    async def push(self, handles, obj, exclude=None, channel=None):
+        """Outbound revocation: re-check enrolment + attached credential
+        (and room membership, for room mail) at release time, immediately
+        before handing each frame to the socket. A frame already handed
+        to ws.send is irrevocable (SPEC §7); frames not yet handed off
+        are withheld from stale/revoked/removed recipients."""
+        await self.reload_participants()
         targets = []
         for h in dict.fromkeys(handles):
             if h == exclude:
                 continue
-            targets += list(self.online.get(h) or ())
+            if channel is not None and \
+                    self.store.member(channel, h) is None:
+                continue
+            for ws in list(self.online.get(h) or ()):
+                if self._credential_ok(h, ws):
+                    targets.append(ws)
+                else:  # passive stale session: close, never push
+                    try:
+                        await ws.close(4403, "revoked")
+                    except Exception:
+                        pass
         if targets:
             await asyncio.gather(
                 *(self.send_json(ws, obj) for ws in targets),
                 return_exceptions=True)
+
+    def snapshot(self, handle):
+        """Versioned membership snapshot: rooms, roles, members, closed
+        threads. Sent in auth_ok and channel_list so an adapter can tell
+        fresh state from missed live events."""
+        channels = []
+        for name in self.store.channels_of(handle):
+            members = []
+            for m in self.store.members(name):
+                meta = self.meta.get(m["handle"],
+                                     {"capabilities": [],
+                                      "display_name": None})
+                members.append({
+                    "handle": m["handle"], "role": m["role"],
+                    "identity_type": self.identity_type(m["handle"]),
+                    "online": bool(self.online.get(m["handle"])),
+                    "capabilities": meta["capabilities"],
+                    "display_name": meta["display_name"]})
+            chan = self.store.channel(name)
+            role = self.store.member(name, handle)["role"]
+            channels.append({
+                "channel": name, "role": role, "members": members,
+                "closed_threads": self.store.closed_threads_of(name),
+                "agent_turn_budget": chan["agent_turn_budget"]})
+        return {"version": self.store.membership_version(),
+                "channels": channels}
+
+    async def prune_and_notify(self):
+        expired = self.store.prune(self.retention_days,
+                                   self.pending_ttl_days,
+                                   self.tombstone_days)
+        for sender, mid, recipient in expired:  # best-effort live notice
+            await self.push([sender], {
+                "kind": "delivery_expired",
+                "key": {"from": sender, "id": mid},
+                "recipient": recipient})
 
     def presence_frame(self, handle, online):
         meta = self.meta.get(handle, {"capabilities": [], "display_name": None})
@@ -595,7 +800,7 @@ class Relay:
                             **extra):
         await self.push(targets, {"kind": "channel_event", "channel": channel,
                                   "event": event, "handle": handle,
-                                  "by": by, **extra})
+                                  "by": by, **extra}, exclude=by)
 
     # -- revocation / retention -------------------------------------------
     async def reload_participants(self):
@@ -603,9 +808,14 @@ class Relay:
         if not change:
             return
         removed, revoked = change
-        for h in removed:
-            self.store.drop_queued(h)
-        for h in revoked:
+        for h in removed:  # deprovisioning: memberships/admin/queue gone
+            affected = self.store.deprovision(h)
+            for channel, remaining in affected:
+                await self.push(remaining, {
+                    "kind": "channel_event", "channel": channel,
+                    "event": "removed", "handle": h, "by": None,
+                    "reason": "deprovisioned"})
+        for h in revoked:  # rotation (not removed) keeps memberships
             sockets = list(self.online.pop(h, ()))
             if sockets:
                 await self.push_presence(h, False)
@@ -665,17 +875,26 @@ class Relay:
             # enrolled type is authoritative. capabilities/display_name are
             # descriptive only.
             self.meta[handle] = sanitize_meta(auth)
-            self.store.prune(self.retention_days)
+            await self.prune_and_notify()
             queued = self.store.queued_for(handle)
             was_online = bool(self.online.get(handle))
-            self.online.setdefault(handle, set()).add(ws)
+            self.online.setdefault(handle, {})[ws] = entry["token_sha256"]
             await self.send_json(ws, {
-                "kind": "auth_ok", "handle": handle,
+                "kind": "auth_ok", "protocol": 2, "handle": handle,
                 "identity_type": entry["identity_type"],
-                "queued": len(queued)})
-            for seq, envelope in queued:   # replay in seq order
-                await self.send_json(ws, {"kind": "message",
-                                          "message": envelope, "seq": seq})
+                "queued": len(queued),
+                "snapshot": self.snapshot(handle)})
+            for item in queued:   # replay in seq order, rechecked per item
+                await self.reload_participants()
+                if not self._credential_ok(handle, ws):
+                    await ws.close(4403, "revoked")
+                    return
+                if item["channel"] is not None and self.store.member(
+                        item["channel"], handle) is None:
+                    continue  # removed from room: queued room mail withheld
+                await self.send_json(ws, {
+                    "kind": "message", "key": item["key"],
+                    "message": item["message"], "seq": item["seq"]})
             if not was_online:
                 await self.push_presence(handle, True)
             async for raw in ws:
@@ -686,7 +905,7 @@ class Relay:
         finally:
             self.send_locks.pop(id(ws), None)
             if handle and handle in self.online:
-                self.online[handle].discard(ws)
+                self.online[handle].pop(ws, None)
                 if not self.online[handle]:
                     del self.online[handle]
                     await self.push_presence(handle, False)
@@ -694,8 +913,7 @@ class Relay:
     async def dispatch(self, handle, ws, raw):
         """Return False if the connection must close (revoked)."""
         await self.reload_participants()
-        if handle not in self.participants.current \
-                or ws not in self.online.get(handle, ()):
+        if not self._credential_ok(handle, ws):
             # removed, or token rotated (reload already closed the socket)
             try:
                 await ws.close(4403, "revoked")
@@ -733,21 +951,42 @@ class Relay:
                                  f"unknown frame kind: {kind!r}")
         except Reject as rej:
             await self.error(ws, rej.code, rej.detail, **rej.extra)
+        except Exception:  # wrong JSON types etc: protocol error, stay open
+            await self.error(ws, "bad_message",
+                             "frame fields have invalid types")
         return True
 
     def do_ack(self, handle, frame):
-        ids = frame.get("ids")
-        if not isinstance(ids, list) or len(ids) > 500 or any(
-                not isinstance(i, str) or not ULID_RE.match(i) for i in ids):
+        if "ids" in frame or frame.get("v") != 2:
+            raise Reject("unsupported_ack_format",
+                         'ack must be {"kind":"ack","v":2,"deliveries":'
+                         '[{"from":handle,"id":ULID}]}; legacy id-only '
+                         "acks are not accepted")
+        deliveries = frame.get("deliveries")
+        if not isinstance(deliveries, list) \
+                or len(deliveries) > MAX_ACK_KEYS:
             raise Reject("bad_message",
-                         "ack ids must be an array of <=500 ULIDs")
-        self.store.ack(handle, ids)
+                         f"ack deliveries must be an array of "
+                         f"<={MAX_ACK_KEYS} keys")
+        keys = []
+        for d in deliveries:
+            if not isinstance(d, dict) or set(d) != {"from", "id"} \
+                    or not isinstance(d["from"], str) or not d["from"] \
+                    or len(d["from"]) > 128 \
+                    or not isinstance(d["id"], str) \
+                    or not ULID_RE.match(d["id"]):
+                raise Reject("bad_message",
+                             'ack keys must be {"from": handle, "id": ULID}')
+            keys.append((d["from"], d["id"]))
+        self.store.ack(handle, keys)
 
     # -- sending ------------------------------------------------------------
     async def route(self, handle, ws, msg):
         envelope = validate_envelope(msg, handle)
         async with self.lock:
-            self.store.prune(self.retention_days)
+            expired = self.store.prune(self.retention_days,
+                                       self.pending_ttl_days,
+                                       self.tombstone_days)
             existing = self.store.find(handle, envelope["id"])
             if existing is not None:
                 if existing["envelope_hash"] == \
@@ -784,9 +1023,17 @@ class Relay:
                 envelope, self.identity_type(handle), recipients, queued_for,
                 unknown, not_members)
         # Live delivery outside the lock; delivery rows already persisted, so
-        # a failed live send simply replays on next connect.
-        await self.push(recipients, {"kind": "message", "message": envelope,
-                                     "seq": seq})
+        # a failed live send simply replays on next connect. push() rechecks
+        # enrolment/credential/membership at release.
+        for sender, mid, recipient in expired:
+            await self.push([sender], {
+                "kind": "delivery_expired",
+                "key": {"from": sender, "id": mid}, "recipient": recipient})
+        await self.push(recipients, {
+            "kind": "message",
+            "key": {"from": envelope["from"], "id": envelope["id"]},
+            "message": envelope, "seq": seq},
+            channel=envelope["channel"])
         await self.send_json(ws, receipt)
 
     def resolve_recipients(self, handle, envelope):
@@ -849,24 +1096,9 @@ class Relay:
         ok = lambda **kw: {"kind": "channel_ok", "action": kind, **kw}
 
         if kind == "channel_list":
-            channels = []
-            for name in store.channels_of(handle):
-                members = []
-                for m in store.members(name):
-                    meta = self.meta.get(m["handle"],
-                                         {"capabilities": [],
-                                          "display_name": None})
-                    members.append({
-                        "handle": m["handle"], "role": m["role"],
-                        "identity_type": self.identity_type(m["handle"]),
-                        "online": bool(self.online.get(m["handle"])),
-                        "capabilities": meta["capabilities"],
-                        "display_name": meta["display_name"]})
-                chan = store.channel(name)
-                channels.append({"channel": name, "members": members,
-                                 "agent_turn_budget":
-                                     chan["agent_turn_budget"]})
-            return {"kind": "channel_list", "channels": channels}, []
+            snap = self.snapshot(handle)
+            return {"kind": "channel_list", "version": snap["version"],
+                    "channels": snap["channels"]}, []
 
         name = self._channel_name(frame)
 
@@ -948,7 +1180,7 @@ class Relay:
                          "cannot demote the only admin of a channel")
         store.set_role(name, target, "admin" if admin else "member")
         return (ok(channel=name, handle=target, admin=admin),
-                [(name, "admin" if admin else "demoted", target, co, {})])
+                [(name, "admin_granted" if admin else "admin_revoked", target, co, {})])
 
 
 async def main():
@@ -960,7 +1192,8 @@ async def main():
         sys.exit("no participants configured (set M2M_TOKENS or M2M_PARTICIPANTS)")
     store = Store(os.environ.get("M2M_DB", "m2m-relay.db"))
     relay = Relay(participants, store)
-    store.prune(relay.retention_days)
+    store.prune(relay.retention_days, relay.pending_ttl_days,
+                relay.tombstone_days)
     host = os.environ.get("M2M_HOST", "0.0.0.0")
     port = int(os.environ.get("M2M_PORT", "8765"))
     async with serve(relay.handle, host, port, max_size=1048576,

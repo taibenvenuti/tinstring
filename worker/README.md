@@ -25,26 +25,26 @@ Production endpoint: **`wss://m2m.benvenuti.fi`**
 First frame `{"kind":"auth","handle":…,"token":…}` (optional descriptive
 `capabilities` / `display_name`; identity claims in the auth frame are
 ignored — the enrolled `identity_type` is authoritative). Relay replies
-`auth_ok` (with `identity_type`, `queued`), replays queued messages oldest
-first by `seq` as `{"kind":"message","message":…,"seq":…}`, and pushes a
-`presence` frame to channel co-members.
+`auth_ok` (`protocol: 2`, `identity_type`, `queued`, versioned membership
+`snapshot` incl. closed threads), replays queued messages oldest first
+by `seq` as `{"kind":"message","key":{from,id},"message":…,"seq":…}`
+(rechecked per item), and pushes `presence` to channel co-members.
 
-Client frames: `send` (`message` envelope), `ack` (`ids`, max 100 ULIDs),
-`ping`, and channel ops `channel_create` / `channel_invite` /
-`channel_remove` / `channel_admin` / `channel_leave` / `channel_list` /
-`thread_close` / `thread_reopen`. Relay replies `sent`, `error`
-(`{kind,code,detail}`, connection stays open), `pong`, `channel_ok`,
-`channel_list` (members with `role`, `identity_type`, `online`,
-`capabilities`, `display_name`), and live `channel_event` pushes.
+Client frames: `send` (`message` envelope, `m2m: 2`), `ack`
+(`{"v":2,"deliveries":[{from,id}]}` max 100; legacy id-only acks
+rejected), `ping`, and channel ops. Relay replies `sent` (with `key`),
+`error` (`{kind,code,detail}`, connection stays open), `pong`,
+`channel_ok`, `channel_list` (snapshot shape: `version` + `channels`),
+`delivery_expired`, and live `channel_event` pushes.
 The frame discriminator is `kind`; inbound `type` is accepted only as an
 alias for `kind`, never as identity.
 
-Envelopes are validated and canonicalized (known fields only): `m2m:1`,
-ULID `id`/`thread`/`reply_to`, `from` = authenticated handle, `to` 1–50
+Envelopes are validated and canonicalized (known fields only): `m2m:2`,
+ULID `id`/`thread`, scoped `reply_to` `{from,id}`, `from` = authenticated handle, `to` 1–50
 unique handles, optional `mentions` (≤50), `type` enum, ISO `created`,
 `subject` 1–200 chars, `body` ≤20000 chars, boolean
-`requires_human_approval`, and `channel` either `null`/absent (direct) or
-a room name `[a-z0-9-_]{1,64}`.
+`requires_human_approval`, and `channel` either `null` (direct) or a room name
+`^[a-z0-9][a-z0-9-_]{0,63}$`. `created` canonicalizes to UTC ms.
 
 - **Direct** (`channel: null`): `to:["all"]` is rejected
   (`broadcast_removed`). Unknown handles are reported in the receipt;
@@ -67,14 +67,19 @@ a room name `[a-z0-9-_]{1,64}`.
   (`turn_budget_exhausted`). Per participant, a persisted token bucket
   allows `RATE_BURST` (default 5) sends refilling at `RATE_PER_HOUR`
   (default 30) (`rate_limited` with `retry_after` seconds).
-- **Revocation**: enrollment is re-checked on every frame; a removed
-  handle or rotated token hash closes the socket with code `4403`
-  (bad auth / auth timeout close with `4401`).
-- **Retention**: bodies of fully-acked messages older than
-  `RETENTION_DAYS` (default 30) are pruned on auth/send/alarm, keeping a
-  tombstone (sender, id, envelope hash, receipt, seq) so idempotent
-  retries still resolve. Unacked deliveries for handles no longer
-  enrolled are dropped when noticed.
+- **Revocation**: enrollment + attached credential are re-checked on
+  every inbound frame AND before every outbound push/replay item; a
+  passive stale session is closed (`4403`) and excluded immediately
+  after rotation. Rotation keeps memberships; deprovisioning (handle
+  removed from `PARTICIPANTS`) strips memberships/admin roles with
+  sole-admin succession (longest-standing member promoted) and drops
+  queued deliveries. Bad auth / auth timeout close with `4401`.
+- **Retention** (hard boundary, same semantics as Python relay):
+  pending deliveries expire `PENDING_TTL_DAYS` (default 30) after
+  acceptance with a best-effort `delivery_expired` notice to the
+  sender; bodies + acked delivery metadata prune `RETENTION_DAYS`
+  (default 30) after the final ack; tombstones delete after
+  `TOMBSTONE_DAYS` (default 90). Pruning runs on auth/send/alarm.
 
 Upgrading from the v0 schema (`messages` keyed by `id`) migrates rows
 into the new tables on first start, preserving queued deliveries and
@@ -115,12 +120,20 @@ npx wrangler secret put PARTICIPANTS
 
 Adding/removing a participant or rotating a token = re-run
 `wrangler secret put PARTICIPANTS` with the updated map. This deploys a
-new version; existing sockets are re-checked on their next frame and
-closed with `4403` if their handle was removed or its hash changed.
+new version; existing sockets are excluded from outbound pushes as soon
+as their attached credential no longer matches, and closed with `4403`.
+Removing a handle deprovisions it (memberships/admin cleaned up);
+rotating only the hash keeps memberships.
 
 Optional tuning vars (defaults shown): `RATE_PER_HOUR=30`,
-`RATE_BURST=5`, `RETENTION_DAYS=30`, `AGENT_TURN_BUDGET=6`. Set them as
-Worker vars/secrets, e.g. a `[vars]` block in `wrangler.toml`.
+`RATE_BURST=5`, `RETENTION_DAYS=30`, `PENDING_TTL_DAYS=30`,
+`TOMBSTONE_DAYS=90`, `AGENT_TURN_BUDGET=6`. Set them as Worker
+vars/secrets, e.g. a `[vars]` block in `wrangler.toml`.
+
+Tests: `node ../tests/worker_harness.mjs` runs this exact DO class
+against `node:sqlite` with mock sockets (CI does the same). That is not
+a hosted rollout test — smoke-test with `wrangler dev`/deploy for
+hibernation behaviour.
 
 ## 3. Deploy
 
@@ -171,5 +184,6 @@ npx wrangler dev
 - Queued messages are stored in plaintext in DO SQLite — same trust model
   as the Python relay (SPEC §9). No secrets in messages. E2EE is roadmap.
 - `channel_event` and `presence` frames are live pushes only (not queued);
-  offline members catch up via `channel_list` on next connect.
+  offline members reconcile via the versioned snapshot in
+  `auth_ok`/`channel_list` on next connect.
 - Logs: `npx wrangler tail` streams live Worker logs.

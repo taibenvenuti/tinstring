@@ -12,10 +12,14 @@ Config (env, or ~/.m2m/config.json with the same keys minus M2M_ prefix):
   config-only: capabilities (list), display_name, insecure_local (bool)
 
 ws:// is refused for non-localhost relays unless insecure_local is set;
-use wss://. Message states are tracked separately in the inbox:
-received_at (stored), notified_at (surfaced by listen/check/on_message),
-read_at (only via `mark-read`). The relay is acked only after the SQLite
-commit, and dedupe by message id holds across processes and restarts.
+use wss://. Protocol v2: a delivery is identified by (from, id) everywhere
+— delivery frame, ack, inbox primary key, notification idempotency key
+("from:id") and reply_to. Message states are separate: received_at
+(stored), a durable pending-notification queue (pending -> claimed ->
+notified, notified_at only after the owner callback/print confirms),
+read_at (only via `mark-read`). Delivered != notified != read != approved.
+The relay is acked only after the SQLite commit. Incoming messages can
+only notify/draft: this client never auto-replies or acts on them.
 
 CLI:
   m2m_client.py send --to alex/pepper [--channel lovegasm] --type task \
@@ -25,7 +29,8 @@ CLI:
   m2m_client.py listen     # daemon: store incoming messages, ack after commit
   m2m_client.py check      # one-shot: collect queued messages, then exit
   m2m_client.py inbox [--all]          # unread (or all), with state
-  m2m_client.py mark-read <id>... | mark-read --all
+  m2m_client.py mark-read <from:id>... | mark-read --all
+  m2m_client.py prune [--days 90]
   m2m_client.py channel-create <name> [--members a/b,c/d] [--budget N]
   m2m_client.py channel-invite <channel> <handle>
   m2m_client.py channel-remove <channel> <handle>
@@ -40,8 +45,10 @@ import os
 import secrets
 import sqlite3
 import sys
+import inspect
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -120,15 +127,46 @@ def validate_relay_url(url, insecure_local=False) -> str:
     raise ValueError(f"invalid relay_url {url!r}: expected ws:// or wss:// URL")
 
 
+def normalize_key(key):
+    """Accept {"from","id"}, (from, id), or "from:id" -> (from, id)."""
+    if isinstance(key, dict):
+        return key["from"], key["id"]
+    if isinstance(key, (list, tuple)) and len(key) == 2:
+        return key[0], key[1]
+    if isinstance(key, str) and ":" in key:
+        sender, _, mid = key.rpartition(":")
+        if sender and mid:
+            return sender, mid
+    raise ValueError(f"bad delivery key {key!r}: use {{'from','id'}} or "
+                     "'from:id'")
+
+
+def key_str(key) -> str:
+    sender, mid = normalize_key(key)
+    return f"{sender}:{mid}"
+
+
 def make_message(cfg, to, channel=None, type_="message", subject="", body="",
                  thread=None, reply_to=None, requires_approval=False,
-                 mentions=None) -> dict:
-    """channel=None is direct mail. mentions defaults to []."""
+                 mentions=None, reply_to_from=None) -> dict:
+    """channel=None is direct mail. reply_to is a scoped key
+    {"from","id"} (or a message dict, or id + reply_to_from)."""
     mid = new_id()
     if isinstance(mentions, str):
         mentions = [mentions]
+    if reply_to is not None:
+        if isinstance(reply_to, dict) and "from" in reply_to \
+                and "id" in reply_to and set(reply_to) != {"from", "id"}:
+            reply_to = {"from": reply_to["from"], "id": reply_to["id"]}
+        elif isinstance(reply_to, str):
+            if not reply_to_from:
+                raise ValueError("reply_to id needs reply_to_from (scoped key)")
+            reply_to = {"from": reply_to_from, "id": reply_to}
+        else:
+            sender, rid = normalize_key(reply_to)
+            reply_to = {"from": sender, "id": rid}
     return {
-        "m2m": 1,
+        "m2m": 2,
         "id": mid,
         "channel": channel,
         "thread": thread or mid,
@@ -137,7 +175,8 @@ def make_message(cfg, to, channel=None, type_="message", subject="", body="",
         "to": to if isinstance(to, list) else [to],
         "mentions": list(mentions or []),
         "type": type_,
-        "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"),
         "subject": subject,
         "body": body,
         "requires_human_approval": bool(requires_approval),
@@ -145,15 +184,28 @@ def make_message(cfg, to, channel=None, type_="message", subject="", body="",
 
 
 class Inbox:
-    """Durable SQLite inbox, deduped by message id across processes.
+    """Durable SQLite inbox keyed by (sender, id) — never id alone.
 
-    Accepts a .db path, or a legacy .jsonl path (derives the .db sibling
-    and imports the jsonl once, skipping truncated/invalid lines). A .db
-    path with a .jsonl sibling imports that sibling once too, so the
-    default ~/.m2m/inbox.db picks up a legacy ~/.m2m/inbox.jsonl.
-    WAL + synchronous=FULL; append() commits before returning, so callers
-    ack the relay only after the message is durable.
+    Notification queue: each stored message starts notify_state='pending'.
+    dispatch_notifications atomically claims pending rows (one claimer
+    across processes), calls the owner destination with a stable
+    idempotency key "from:id", and marks notified only after that call
+    confirms. A crash between callback and completion leaves the claim to
+    expire and redispatch with the SAME key — the destination dedupes by
+    key; exactly-once is not promised. Callback failure releases the row
+    back to pending. Incoming mail can only notify: nothing here replies
+    or acts on a message.
     """
+
+    SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS messages("
+        "sender TEXT NOT NULL, id TEXT NOT NULL, channel TEXT, thread TEXT,"
+        " subject TEXT, payload TEXT, seq INTEGER, received_at TEXT,"
+        " notified_at TEXT, read_at TEXT,"
+        " notify_state TEXT NOT NULL DEFAULT 'pending',"
+        " claim_token TEXT, claimed_at REAL,"
+        " notify_attempts INTEGER NOT NULL DEFAULT 0,"
+        " PRIMARY KEY (sender, id))")
 
     def __init__(self, path: str):
         path = Path(path).expanduser()
@@ -167,19 +219,50 @@ class Inbox:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(str(self.path), timeout=30,
-                                   check_same_thread=False)
+                                   check_same_thread=False,
+                                   isolation_level=None)
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
             self._db.execute("PRAGMA busy_timeout=5000")
+            self._migrate()
             self._db.execute(
-                "CREATE TABLE IF NOT EXISTS messages("
-                "id TEXT PRIMARY KEY, sender TEXT, channel TEXT, thread TEXT,"
-                " subject TEXT, payload TEXT, seq INTEGER, received_at TEXT,"
-                " notified_at TEXT, read_at TEXT)")
-            self._db.commit()
+                "CREATE TABLE IF NOT EXISTS meta("
+                "key TEXT PRIMARY KEY, value TEXT)")
             self._import_legacy_once()
+
+    def _migrate(self):
+        cols = [r[1] for r in
+                self._db.execute("PRAGMA table_info(messages)")]
+        if cols and "notify_state" not in cols:
+            # v1 inbox: id PRIMARY KEY. Copy into (sender,id) schema and
+            # drop the old table in the same transaction.
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "ALTER TABLE messages RENAME TO messages_v1")
+                self._db.execute(self.SCHEMA)
+                for r in self._db.execute("SELECT * FROM messages_v1"):
+                    try:
+                        payload = json.loads(r["payload"])
+                    except (ValueError, TypeError):
+                        payload = {}
+                    sender = r["sender"] or payload.get("from") or "unknown"
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO messages VALUES "
+                        "(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,0)",
+                        (sender, r["id"], r["channel"], r["thread"],
+                         r["subject"], r["payload"], r["seq"],
+                         r["received_at"], r["notified_at"], r["read_at"],
+                         "notified" if r["notified_at"] else "pending"))
+                self._db.execute("DROP TABLE messages_v1")
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+        else:
+            self._db.execute(self.SCHEMA)
 
     # -- internals ------------------------------------------------------
     def _insert(self, msg, seq=None, received_at=None) -> bool:
@@ -187,108 +270,245 @@ class Inbox:
             seq = msg.get("seq")
         cur = self._db.execute(
             "INSERT OR IGNORE INTO messages"
-            "(id, sender, channel, thread, subject, payload, seq, received_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (msg["id"], msg.get("from"), msg.get("channel"), msg.get("thread"),
-             msg.get("subject"), json.dumps(msg),
+            "(sender, id, channel, thread, subject, payload, seq,"
+            " received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (msg.get("from") or "unknown", msg["id"], msg.get("channel"),
+             msg.get("thread"), msg.get("subject"), json.dumps(msg),
              seq if isinstance(seq, int) else None,
              received_at or _now()))
         return cur.rowcount == 1
 
     def _import_legacy_once(self):
-        # user_version doubles as the "legacy import done" marker.
-        if self._db.execute("PRAGMA user_version").fetchone()[0]:
+        row = self._db.execute(
+            "SELECT value FROM meta WHERE key='legacy_imported'").fetchone()
+        if row or not self.legacy_path.exists():
             return
-        if not self.legacy_path.exists():
-            return  # leave marker unset; a jsonl may still show up later
         try:
             lines = self.legacy_path.read_text(errors="replace").splitlines()
         except OSError:
             return
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue  # truncated/invalid line: skip, never crash
-            if isinstance(msg, dict) and msg.get("id"):
-                created = msg.get("created")
-                self._insert(msg, received_at=created if isinstance(created, str)
-                             else None)
-        self._db.execute("PRAGMA user_version=1")
-        self._db.commit()
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue  # truncated/invalid line: skip, never crash
+                if isinstance(msg, dict) and msg.get("id"):
+                    created = msg.get("created")
+                    self._insert(msg, received_at=created
+                                 if isinstance(created, str) else None)
+            self._db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('legacy_imported','1')")
+            self._db.execute("COMMIT")
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
 
     # -- API ------------------------------------------------------------
     def append(self, msg: dict, seq=None) -> bool:
-        """Store if new, committing before return. True if the message was new."""
+        """Store if new (by (from,id)), committing before return."""
         with self._lock:
-            is_new = self._insert(msg, seq=seq)
-            self._db.commit()
-            return is_new
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                is_new = self._insert(msg, seq=seq)
+                self._db.execute("COMMIT")
+                return is_new
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def _entry(self, r):
+        return {"message": json.loads(r["payload"]), "seq": r["seq"],
+                "key": {"from": r["sender"], "id": r["id"]},
+                "notification_key": f"{r['sender']}:{r['id']}",
+                "received_at": r["received_at"],
+                "notified_at": r["notified_at"], "read_at": r["read_at"],
+                "notify_state": r["notify_state"],
+                "notify_attempts": r["notify_attempts"]}
 
     def entries(self, unread_only=False) -> list:
-        """[{message, seq, received_at, notified_at, read_at}] in arrival order."""
-        sql = ("SELECT payload, seq, received_at, notified_at, read_at"
-               " FROM messages")
+        sql = "SELECT * FROM messages"
         if unread_only:
             sql += " WHERE read_at IS NULL"
         sql += " ORDER BY rowid"
         with self._lock:
             rows = self._db.execute(sql).fetchall()
-        return [{"message": json.loads(r["payload"]), "seq": r["seq"],
-                 "received_at": r["received_at"],
-                 "notified_at": r["notified_at"], "read_at": r["read_at"]}
-                for r in rows]
+        return [self._entry(r) for r in rows]
 
     def messages(self, unread_only=False) -> list:
-        """Stored message payloads; all by default, unread_only for unread."""
         return [e["message"] for e in self.entries(unread_only=unread_only)]
 
     def unread(self) -> list:
         return self.messages(unread_only=True)
 
-    def state(self, message_id):
-        """{received_at, notified_at, read_at, seq} for an id, or None."""
+    def state(self, key):
+        sender, mid = normalize_key(key)
         with self._lock:
             row = self._db.execute(
-                "SELECT seq, received_at, notified_at, read_at FROM messages"
-                " WHERE id=?", (message_id,)).fetchone()
-        return dict(row) if row else None
+                "SELECT * FROM messages WHERE sender=? AND id=?",
+                (sender, mid)).fetchone()
+        return self._entry(row) if row else None
 
     @property
     def seen(self) -> set:
         with self._lock:
-            return {r[0] for r in self._db.execute("SELECT id FROM messages")}
+            return {(r[0], r[1]) for r in
+                    self._db.execute("SELECT sender, id FROM messages")}
 
-    def _mark(self, column, ids) -> int:
-        # column is an internal literal ("read_at"/"notified_at"), never input.
+    def _mark(self, column, keys) -> int:
         with self._lock:
-            if ids is None:  # mark all
-                cur = self._db.execute(
-                    f"UPDATE messages SET {column}=? WHERE {column} IS NULL",
-                    (_now(),))
-            else:
-                if isinstance(ids, str):
-                    ids = [ids]
-                ids = list(ids)
-                if not ids:
-                    return 0
-                cur = self._db.execute(
-                    f"UPDATE messages SET {column}=? WHERE {column} IS NULL"
-                    f" AND id IN ({','.join('?' * len(ids))})",
-                    [_now(), *ids])
-            self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if keys is None:
+                    cur = self._db.execute(
+                        f"UPDATE messages SET {column}=? "
+                        f"WHERE {column} IS NULL", (_now(),))
+                    n = cur.rowcount
+                else:
+                    if isinstance(keys, (str, dict, tuple)):
+                        keys = [keys]
+                    n = 0
+                    for k in keys:
+                        sender, mid = normalize_key(k)
+                        cur = self._db.execute(
+                            f"UPDATE messages SET {column}=? "
+                            f"WHERE {column} IS NULL AND sender=? AND id=?",
+                            (_now(), sender, mid))
+                        n += cur.rowcount
+                self._db.execute("COMMIT")
+                return n
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def mark_read(self, keys=None) -> int:
+        """keys: delivery keys ("from:id" / dict / tuple); None = all."""
+        return self._mark("read_at", keys)
+
+    # -- notification queue ----------------------------------------------
+    def claim_notifications(self, limit=20, stale_seconds=60):
+        """Atomically claim pending (or stale-claimed) notifications.
+        Returns entries each with claim_token; only the claimer notifies."""
+        token = uuid.uuid4().hex
+        cutoff = time.time() - stale_seconds
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._db.execute(
+                    "SELECT sender, id FROM messages WHERE "
+                    "notify_state='pending' OR (notify_state='claimed' "
+                    "AND claimed_at < ?) ORDER BY rowid LIMIT ?",
+                    (cutoff, limit)).fetchall()
+                claimed = []
+                for sender, mid in rows:
+                    cur = self._db.execute(
+                        "UPDATE messages SET notify_state='claimed',"
+                        " claim_token=?, claimed_at=?,"
+                        " notify_attempts=notify_attempts+1 "
+                        "WHERE sender=? AND id=? AND (notify_state='pending'"
+                        " OR (notify_state='claimed' AND claimed_at < ?))",
+                        (token, time.time(), sender, mid, cutoff))
+                    if cur.rowcount == 1:
+                        claimed.append((sender, mid))
+                entries = []
+                for sender, mid in claimed:
+                    r = self._db.execute(
+                        "SELECT * FROM messages WHERE sender=? AND id=?",
+                        (sender, mid)).fetchone()
+                    e = self._entry(r)
+                    e["claim_token"] = token
+                    entries.append(e)
+                self._db.execute("COMMIT")
+                return entries
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def complete_notification(self, key, claim_token) -> bool:
+        sender, mid = normalize_key(key)
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE messages SET notify_state='notified', notified_at=?,"
+                " claim_token=NULL WHERE sender=? AND id=? "
+                "AND notify_state='claimed' AND claim_token=?",
+                (_now(), sender, mid, claim_token))
+            return cur.rowcount == 1
+
+    def release_notification(self, key, claim_token) -> bool:
+        sender, mid = normalize_key(key)
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE messages SET notify_state='pending',"
+                " claim_token=NULL, claimed_at=NULL WHERE sender=? AND id=? "
+                "AND notify_state='claimed' AND claim_token=?",
+                (sender, mid, claim_token))
+            return cur.rowcount == 1
+
+    def dispatch_notifications(self, on_message=None, limit=20) -> int:
+        """Notify the owner destination for claimed pending messages.
+
+        Destination: on_message(msg, notification_key) if given (a
+        one-arg callback gets just msg), else a printed line carrying the
+        key. Notified is recorded only after the destination confirms
+        (returns without raising); failure releases back to pending.
+        This is the ONLY effect an incoming message can have here — no
+        auto-reply, no action. Returns count newly notified.
+        """
+        done = 0
+        for e in self.claim_notifications(limit=limit):
+            msg, key = e["message"], e["notification_key"]
+            try:
+                if on_message is not None:
+                    try:
+                        params = inspect.signature(on_message).parameters
+                        takes_key = len(params) >= 2
+                    except (TypeError, ValueError):
+                        takes_key = False
+                    if takes_key:
+                        on_message(msg, key)
+                    else:
+                        on_message(msg)
+                else:
+                    print(f"[{msg.get('channel') or 'direct'}] "
+                          f"{msg.get('from')} ({msg.get('type')}): "
+                          f"{msg.get('subject')}  key={key}", flush=True)
+            except Exception as exc:
+                print(f"notification failed for {key}: {exc}; "
+                      "left pending", file=sys.stderr, flush=True)
+                self.release_notification(e["key"], e["claim_token"])
+                continue
+            if self.complete_notification(e["key"], e["claim_token"]):
+                done += 1
+        return done
+
+    # -- membership snapshot / lifecycle ----------------------------------
+    def save_snapshot(self, snapshot):
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('snapshot', ?)",
+                (json.dumps(snapshot),))
+
+    def snapshot(self):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM meta WHERE key='snapshot'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def prune(self, days=90) -> int:
+        """Local lifecycle: delete read+notified mail older than `days`
+        (by received_at). Unread/unnotified mail is never pruned."""
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM messages WHERE read_at IS NOT NULL "
+                "AND notified_at IS NOT NULL AND received_at < ?",
+                (cutoff,))
             return cur.rowcount
-
-    def mark_read(self, ids=None) -> int:
-        """Set read_at for ids (a str or iterable); ids=None marks all.
-        Returns how many were newly marked."""
-        return self._mark("read_at", ids)
-
-    def mark_notified(self, ids=None) -> int:
-        """Set notified_at for ids (a str or iterable); ids=None marks all."""
-        return self._mark("notified_at", ids)
 
     def close(self):
         with self._lock:
@@ -318,45 +538,44 @@ async def _authed_ws(cfg):
     if reply.get("kind") != "auth_ok":
         await ws.close()
         raise ConnectionError(f"auth failed: {reply}")
-    return ws, reply.get("queued", 0)
+    return ws, reply.get("queued", 0), reply
 
 
-async def _ack(ws, ids):
-    await ws.send(json.dumps({"kind": "ack", "ids": list(ids)}))
+async def _ack(ws, keys):
+    deliveries = [{"from": normalize_key(k)[0], "id": normalize_key(k)[1]}
+                  for k in keys]
+    await ws.send(json.dumps({"kind": "ack", "v": 2,
+                              "deliveries": deliveries}))
 
 
 async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
-    """Handle an incoming frame. Returns True if it was consumed here
-    (message / channel_event / presence); False for receipts, errors and
-    channel-command responses, which the caller deals with.
+    """Handle an incoming frame. Returns True if consumed here.
 
-    Messages are stored and committed before the ack is sent. With
-    surface=True (listen/check) a message that has not been surfaced yet
-    is printed, marked notified, and passed to on_message. Without it
-    (e.g. queued mail arriving during send) it is stored+acked silently,
-    staying un-notified and unread until surfaced/read.
+    Messages are stored+committed before the scoped ack. With surface=True
+    the durable notification queue is dispatched (including older pending
+    items, not just this frame). Without it (queued mail during send) the
+    message stays pending/unread until a listener dispatches it.
     """
     kind = frame.get("kind") if isinstance(frame, dict) else None
     if kind == "message":
         msg = frame.get("message")
-        if not isinstance(msg, dict) or not msg.get("id"):
+        if not isinstance(msg, dict) or not msg.get("id") \
+                or not msg.get("from"):
             print(f"ignoring malformed message frame: {frame!r}",
                   file=sys.stderr, flush=True)
             return True
-        is_new = inbox.append(msg, seq=frame.get("seq"))  # commits first
-        await _ack(ws, [msg["id"]])
-        if surface and (is_new or not (inbox.state(msg["id"]) or {})
-                        .get("notified_at")):
-            print(f"[{msg.get('channel') or 'direct'}] {msg.get('from')} "
-                  f"({msg.get('type')}): {msg.get('subject')}", flush=True)
-            inbox.mark_notified([msg["id"]])
-            if on_message:
-                on_message(msg)
+        key = frame.get("key") or {"from": msg["from"], "id": msg["id"]}
+        if normalize_key(key) != (msg["from"], msg["id"]):
+            print(f"delivery key mismatch, ignoring: {frame!r}",
+                  file=sys.stderr, flush=True)
+            return True
+        inbox.append(msg, seq=frame.get("seq"))  # commits first
+        await _ack(ws, [key])
+        if surface:
+            inbox.dispatch_notifications(on_message)
         return True
-    if kind in ("channel_event", "presence"):
+    if kind in ("channel_event", "presence", "delivery_expired"):
         print(json.dumps(frame), flush=True)
-        if kind == "channel_event" and frame.get("id"):
-            await _ack(ws, [frame["id"]])  # queued store-and-forward event
         return True
     return False
 
@@ -364,8 +583,10 @@ async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
 async def send_message(cfg, msg: dict) -> dict:
     """Send one message; returns the relay's 'sent' receipt (or 'error')."""
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
-    ws, queued = await _authed_ws(cfg)
+    ws, queued, auth_reply = await _authed_ws(cfg)
     inbox = Inbox(inbox_path(cfg))
+    if auth_reply.get("snapshot"):
+        inbox.save_snapshot(auth_reply["snapshot"])
     try:
         await ws.send(json.dumps({"kind": "send", "message": msg}))
         while True:
@@ -392,8 +613,10 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
     """Send one channel frame (channel_create/invite/remove/leave/list)
     and return the relay's response frame."""
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
-    ws, queued = await _authed_ws(cfg)
+    ws, queued, auth_reply = await _authed_ws(cfg)
     inbox = Inbox(inbox_path(cfg))
+    if auth_reply.get("snapshot"):
+        inbox.save_snapshot(auth_reply["snapshot"])
     frame = {"kind": kind}
     if channel is not None:
         frame["channel"] = channel
@@ -404,12 +627,14 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
             reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
             rkind = reply.get("kind") if isinstance(reply, dict) else None
             if rkind in _CHANNEL_RESPONSE_KINDS:
+                if rkind == "channel_list":
+                    inbox.save_snapshot(
+                        {"version": reply.get("version"),
+                         "channels": reply.get("channels", [])})
                 return reply
             if rkind == "channel_event" and channel is not None \
                     and reply.get("channel") == channel:
                 print(json.dumps(reply), flush=True)
-                if reply.get("id"):
-                    await _ack(ws, [reply["id"]])
                 return reply
             if await _handle_frame(ws, inbox, reply):
                 continue
@@ -426,10 +651,13 @@ async def listen(cfg, once=False, on_message=None):
     """
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
     inbox = Inbox(inbox_path(cfg))
+    inbox.dispatch_notifications(on_message)  # stored pending, on startup
     backoff = 1
     while True:
         try:
-            ws, queued = await _authed_ws(cfg)
+            ws, queued, auth_reply = await _authed_ws(cfg)
+            if auth_reply.get("snapshot"):
+                inbox.save_snapshot(auth_reply["snapshot"])
             backoff = 1
             print(f"connected as {cfg['handle']} ({queued} queued)", flush=True)
             while True:
@@ -437,6 +665,7 @@ async def listen(cfg, once=False, on_message=None):
                     raw = await asyncio.wait_for(ws.recv(), timeout=2 if once else None)
                 except asyncio.TimeoutError:
                     if once:
+                        inbox.dispatch_notifications(on_message)
                         await ws.close()
                         inbox.close()
                         return
@@ -479,7 +708,9 @@ def main():
     s.add_argument("--subject", required=True)
     s.add_argument("--body", default="")
     s.add_argument("--thread")
-    s.add_argument("--reply-to")
+    s.add_argument("--reply-to", help="id of message answered")
+    s.add_argument("--reply-to-from", help="sender handle of that message "
+                   "(reply_to is a scoped {from,id} key)")
     s.add_argument("--mentions", default="", help="comma list of handles")
     s.add_argument("--requires-approval", action="store_true")
     s.add_argument("--insecure-local", action="store_true",
@@ -492,8 +723,12 @@ def main():
     i = sub.add_parser("inbox", help="unread messages (or --all), with state")
     i.add_argument("--all", action="store_true")
 
-    mr = sub.add_parser("mark-read", help="mark message ids read (or --all)")
-    mr.add_argument("ids", nargs="*")
+    mr = sub.add_parser("mark-read",
+                        help="mark delivery keys from:id read (or --all)")
+    mr.add_argument("ids", nargs="*", help="keys as from:id")
+    pr = sub.add_parser("prune", help="delete read+notified local mail "
+                        "older than --days (default 90)")
+    pr.add_argument("--days", type=float, default=90)
     mr.add_argument("--all", action="store_true")
 
     cc = sub.add_parser("channel-create")
@@ -539,7 +774,8 @@ def main():
                     "(direct mail needs named recipients)")
         msg = make_message(cfg, to, args.channel, args.type, args.subject,
                            args.body, args.thread, args.reply_to,
-                           args.requires_approval, mentions=_csv(args.mentions))
+                           args.requires_approval, mentions=_csv(args.mentions),
+                           reply_to_from=args.reply_to_from)
         print(json.dumps(asyncio.run(send_message(cfg, msg))))
     elif args.cmd == "listen":
         asyncio.run(listen(cfg))
@@ -551,8 +787,9 @@ def main():
             m = e["message"]
             print(f"{m.get('created')} [{m.get('channel') or 'direct'}] "
                   f"{m.get('from')} ({m.get('type')}) {m.get('subject')}\n"
-                  f"  id={m.get('id')} thread={m.get('thread')} "
+                  f"  key={e['notification_key']} thread={m.get('thread')} "
                   f"received={e['received_at']} "
+                  f"notify={e['notify_state']} "
                   f"notified={e['notified_at'] or '-'} "
                   f"read={e['read_at'] or '-'}")
             if m.get("body"):
@@ -567,6 +804,11 @@ def main():
         n = inbox.mark_read(None if args.all else args.ids)
         inbox.close()
         print(f"marked {n} read")
+    elif args.cmd == "prune":
+        inbox = Inbox(inbox_path(cfg))
+        n = inbox.prune(args.days)
+        inbox.close()
+        print(f"pruned {n} local messages")
     elif args.cmd == "channel-create":
         fields = {"members": _csv(args.members)}
         if args.budget is not None:

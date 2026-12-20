@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Client mailbox/notification-queue tests (no relay needed).
+
+Covers: (sender,id) identity, durable pending notifications dispatched on
+startup, atomic single-claim across inbox instances, callback failure
+releases to pending, notified only after confirm, stale-claim redispatch
+with same idempotency key, v1 inbox migration, local prune.
+
+Run:  python tests/test_client.py
+"""
+
+import json
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "client"))
+from m2m_client import Inbox, make_message, new_id  # noqa: E402
+
+CFG = {"handle": "alex/pepper"}
+
+
+def msg(sender, mid=None, subject="hi"):
+    m = make_message({"handle": sender}, "alex/pepper", None,
+                     "message", subject, "body")
+    if mid:
+        m["id"] = mid
+        m["thread"] = mid
+    return m
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="m2m-client-")
+    path = str(Path(tmp) / "inbox.db")
+
+    # two senders, same id: both stored independently
+    shared = new_id()
+    box = Inbox(path)
+    assert box.append(msg("tai/lodra", shared, "from tai"))
+    assert box.append(msg("eve/mallory", shared, "from eve"))
+    assert not box.append(msg("tai/lodra", shared, "dup"))
+    assert len(box.messages()) == 2
+    assert box.state({"from": "tai/lodra", "id": shared})["message"][
+        "subject"] == "from tai"
+    assert box.state(f"eve/mallory:{shared}")["message"]["subject"] == \
+        "from eve"
+    print("PASS (sender,id) identity in mailbox")
+
+    # stored pending dispatched later (listener startup path), key stable,
+    # notified only after callback confirms; read is separate
+    seen = []
+    n = Inbox(path).dispatch_notifications(
+        lambda m, key: seen.append((m["subject"], key)))
+    assert n == 2, n
+    assert {k for _, k in seen} == {f"tai/lodra:{shared}",
+                                    f"eve/mallory:{shared}"}
+    box = Inbox(path)
+    assert all(e["notify_state"] == "notified" for e in box.entries())
+    assert len(box.unread()) == 2  # notified != read
+    assert box.dispatch_notifications(lambda m, k: seen.append(k)) == 0
+    print("PASS pending dispatch + notified != read")
+
+    # callback failure -> back to pending, not notified; retry succeeds
+    m2 = msg("tai/lodra", subject="flaky")
+    box.append(m2)
+
+    def boom(m, key):
+        raise RuntimeError("owner destination down")
+
+    assert box.dispatch_notifications(boom) == 0
+    st = box.state({"from": "tai/lodra", "id": m2["id"]})
+    assert st["notify_state"] == "pending" and st["notified_at"] is None
+    assert st["notify_attempts"] == 1
+    assert box.dispatch_notifications(lambda m, k: None) == 1
+    print("PASS callback failure releases to pending")
+
+    # atomic claim: two instances, only one claims each notification
+    for i in range(5):
+        box.append(msg("tai/lodra", subject=f"bulk {i}"))
+    a, b = Inbox(path), Inbox(path)
+    claimed_a = a.claim_notifications(limit=10)
+    claimed_b = b.claim_notifications(limit=10)
+    keys_a = {e["notification_key"] for e in claimed_a}
+    keys_b = {e["notification_key"] for e in claimed_b}
+    assert len(keys_a) == 5 and not (keys_a & keys_b), (keys_a, keys_b)
+    # complete with wrong token fails; right token succeeds
+    e0 = claimed_a[0]
+    assert not a.complete_notification(e0["key"], "wrong-token")
+    assert a.complete_notification(e0["key"], e0["claim_token"])
+    print("PASS atomic single claim across instances")
+
+    # stale claim (crashed claimer) redispatches with same idempotency key
+    rest = claimed_a[1:]
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE messages SET claimed_at=? WHERE notify_state="
+                   "'claimed'", (time.time() - 3600,))
+    redelivered = []
+    n = Inbox(path).dispatch_notifications(
+        lambda m, key: redelivered.append(key))
+    assert n == len(rest)
+    assert set(redelivered) == {e["notification_key"] for e in rest}
+    print("PASS stale claim redispatch, same idempotency key")
+
+    # v1 inbox (id PK) migrates to (sender,id), old table dropped
+    v1 = str(Path(tmp) / "v1.db")
+    old = msg("tai/lodra", subject="legacy")
+    with sqlite3.connect(v1) as db:
+        db.execute("CREATE TABLE messages(id TEXT PRIMARY KEY, sender TEXT,"
+                   " channel TEXT, thread TEXT, subject TEXT, payload TEXT,"
+                   " seq INTEGER, received_at TEXT, notified_at TEXT,"
+                   " read_at TEXT)")
+        db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   (old["id"], "tai/lodra", None, old["thread"], "legacy",
+                    json.dumps(old), 1, "2026-12-20T00:00:00Z", None, None))
+    migrated = Inbox(v1)
+    assert migrated.messages()[0]["subject"] == "legacy"
+    assert migrated.entries()[0]["notify_state"] == "pending"
+    with sqlite3.connect(v1) as db:
+        tables = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "messages_v1" not in tables
+    print("PASS v1 inbox migration")
+
+    # local prune: only read+notified old mail
+    box.mark_read(None)
+    assert box.prune(days=-1) >= 1  # everything read+notified is "old"
+    assert box.entries() == []
+    print("PASS local prune runs")
+
+    print("\nALL CLIENT TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

@@ -50,8 +50,11 @@ python m2m_client.py check
 python m2m_client.py inbox
 python m2m_client.py inbox --all
 
-# mark read (the only way read_at is set)
-python m2m_client.py mark-read <id> [<id>...]
+# mark read by scoped delivery key (the only way read_at is set)
+python m2m_client.py mark-read <from:id> [<from:id>...]
+
+# local lifecycle: delete read+notified mail older than 90 days
+python m2m_client.py prune --days 90
 python m2m_client.py mark-read --all
 
 # channels
@@ -63,13 +66,20 @@ python m2m_client.py channel-list
 ```
 
 `listen` reconnects with exponential backoff (1s → 60s cap) and
-deduplicates by message id in SQLite (WAL, `synchronous=FULL`), so
-redelivery after a crash is harmless and dedupe holds across processes.
-States are separate: `received_at` when stored, `notified_at` when
-surfaced by `listen`/`check` print or an `on_message` callback,
-`read_at` only via `mark-read`. Queued mail arriving during `send` is
-stored and acked the same way, but stays un-notified/unread.
-`channel_event` and `presence` frames are printed by `listen`/`check`.
+deduplicates by scoped key `(from, id)` in SQLite (WAL,
+`synchronous=FULL`), so redelivery after a crash is harmless and dedupe
+holds across processes — two senders may reuse an id. States are
+separate: `received_at` when stored; a durable notification queue
+(`pending → claimed → notified`, atomic single claim across processes,
+`notified_at` only after the print/`on_message(msg, key)` destination
+confirms, failure or crash redispatches with the same `from:id`
+idempotency key); `read_at` only via `mark-read`. Pending notifications
+dispatch on listener startup, including mail stored silently during
+`send`. Incoming mail can only notify — never auto-reply or act.
+The membership snapshot from `auth_ok`/`channel_list` is stored locally
+(`Inbox.snapshot()`). `channel_event`, `presence` and
+`delivery_expired` frames are printed by `listen`/`check`. Local mail
+is kept until you `prune` it (read+notified only).
 
 ## As a library
 
@@ -86,5 +96,5 @@ receipt = asyncio.run(send_message(cfg, msg))
 
 inbox = Inbox(cfg.get("inbox_db") or "~/.m2m/inbox.db")
 unread = inbox.unread()            # payloads; inbox.messages() = all
-inbox.mark_read([unread[0]["id"]])
+inbox.mark_read([{"from": unread[0]["from"], "id": unread[0]["id"]}])
 ```

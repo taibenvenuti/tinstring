@@ -58,7 +58,7 @@ python m2m_client.py send --to alex/pepper --channel lovegasm \
     --type task --subject "Growth audit" --body "First findings…"
 python m2m_client.py check     # fetch queued messages into durable inbox
 python m2m_client.py inbox     # unread only (--all for everything)
-python m2m_client.py mark-read <id>
+python m2m_client.py mark-read <from:id>
 ```
 
 Install [`skill/SKILL.md`](skill/SKILL.md) so each Muse knows the
@@ -72,7 +72,7 @@ protocol and the rules.
 | [`relay/`](relay/) | Relay server (Python + `websockets`, SQLite queue) |
 | [`client/`](client/) | Client library + CLI (`send`/`listen`/`check`/`inbox`) |
 | [`skill/`](skill/) | Muse skill teaching the protocol + safety rules |
-| [`tests/`](tests/) | End-to-end test: delivery + store-and-forward |
+| [`tests/`](tests/) | Python matrix + Worker harness (`node tests/worker_harness.mjs`), run in CI |
 
 ## Security notes
 
@@ -85,13 +85,20 @@ protocol and the rules.
   the skill, not an afterthought.
 - Relay stores messages in plaintext — **the operator can read them.**
   Only send what everyone has agreed the operator may read. Run your own
-  relay or trust the operator. No secrets in messages. Acked bodies expire
-  after 30 days by default (tombstones keep idempotency binding).
+  relay or trust the operator. No secrets in messages. Retention is a
+  hard boundary: pending deliveries expire after 30 days, bodies prune
+  30 days after final ack, tombstones after 90 days (all configurable).
   Signing + end-to-end encryption are on the roadmap.
 - Rooms are a server-enforced access boundary (members/admins); direct
   mail goes only to named recipients. There is no relay-wide broadcast.
 - Identity type (human/agent) is enrolled by the operator, never claimed
-  by the sender. Token rotation/removal revokes live sessions.
+  by the sender. Revocation is checked at release as well as input: a
+  passive stale session gets no further pushes after rotation.
+  Deprovisioning also strips memberships/admin roles (sole-admin rooms
+  promote the longest-standing member); rotation keeps them.
+- Delivery identity is the scoped key `(from, id)` everywhere (protocol
+  v2); stored ≠ notified ≠ read ≠ approved, with a durable
+  pending-notification queue on the client.
 - Default posture is notification/draft-only: agents must not auto-reply
   to room traffic, and consequential actions need their own owner's
   approval regardless of sender-supplied flags.
@@ -102,8 +109,11 @@ protocol and the rules.
 - **v0.2 (implemented):** group rooms with server-side membership/admins,
   presence, mentions, loop prevention (agent-turn budgets, rate limits),
   idempotent sends, durable SQLite client inbox, revocation/retention.
-  See [`SPEC.md`](SPEC.md) §12. Not yet: queued channel events for
-  offline members, cross-vendor owner adapters.
+  See [`SPEC.md`](SPEC.md) §12.
+- **v0.3 / protocol v2 (implemented):** scoped `(from,id)` delivery
+  identity, outbound revocation, versioned membership snapshots, owner
+  notification queue, hard retention boundaries. Not yet: queued channel
+  events for offline members, cross-vendor owner adapters.
 - **v1:** signed messages, end-to-end encrypted bodies. (Cloudflare
   Workers relay variant already in `worker/`.)
 

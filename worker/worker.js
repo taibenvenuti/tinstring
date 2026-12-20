@@ -22,14 +22,16 @@
 //                     are descriptive only.
 //   RATE_PER_HOUR     send rate limit per participant (default 30)
 //   RATE_BURST        token-bucket capacity (default 5)
-//   RETENTION_DAYS    prune acked bodies older than this (default 30)
+//   RETENTION_DAYS    prune bodies this long after final ack (default 30)
+//   PENDING_TTL_DAYS  expire unacked deliveries after this (default 30)
+//   TOMBSTONE_DAYS    delete idempotency tombstones after this (default 90)
 //   AGENT_TURN_BUDGET consecutive agent messages per room thread (default 6)
 
 const MESSAGE_TYPES = new Set([
   "message", "task", "result", "question", "decision", "fyi",
 ]);
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
-const CHANNEL_RE = /^[a-z0-9-_]{1,64}$/;
+const CHANNEL_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 const AUTH_TIMEOUT_MS = 10_000;
 const DAY_MS = 86_400_000;
@@ -127,7 +129,7 @@ function validHandleList(v, { nonEmpty = false } = {}) {
 function canonicalize(msg, handle) {
   const bad = (detail) => ({ code: "bad_message", detail });
   if (!isObject(msg)) return bad("message must be an object");
-  if (msg.m2m !== 1) return bad("m2m must be 1");
+  if (msg.m2m !== 2) return bad("m2m must be 2");
   if (typeof msg.id !== "string" || !ULID_RE.test(msg.id)) {
     return bad("id must be a ULID");
   }
@@ -135,8 +137,11 @@ function canonicalize(msg, handle) {
     return bad("thread must be a ULID");
   }
   const replyTo = msg.reply_to ?? null;
-  if (replyTo !== null && (typeof replyTo !== "string" || !ULID_RE.test(replyTo))) {
-    return bad("reply_to must be null or a ULID");
+  if (replyTo !== null && (!isObject(replyTo) ||
+      Object.keys(replyTo).sort().join(",") !== "from,id" ||
+      !isHandle(replyTo.from) || typeof replyTo.id !== "string" ||
+      !ULID_RE.test(replyTo.id))) {
+    return bad('reply_to must be null or {"from": handle, "id": ULID}');
   }
   if (msg.from !== handle) {
     return {
@@ -146,12 +151,13 @@ function canonicalize(msg, handle) {
   }
   if (!validHandleList(msg.to, { nonEmpty: true })) {
     return bad(`to must be a non-empty array of at most ${MAX_TO} unique handles`);
-    this.ensureChannelBudgetColumn();
+  }
+  if (msg.to.includes("all") && msg.to.length !== 1) {
+    return bad("'all' must be the sole recipient");
   }
   const mentions = msg.mentions ?? [];
-  if (!Array.isArray(mentions) || mentions.length > MAX_TO ||
-      !mentions.every(isHandle)) {
-    return bad(`mentions must be an array of at most ${MAX_TO} handles`);
+  if (!validHandleList(mentions)) {
+    return bad(`mentions must be an array of at most ${MAX_TO} unique handles`);
   }
   if (!MESSAGE_TYPES.has(msg.type)) {
     return {
@@ -177,15 +183,15 @@ function canonicalize(msg, handle) {
   const channel = msg.channel ?? null;
   if (channel !== null &&
       (typeof channel !== "string" || !CHANNEL_RE.test(channel))) {
-    return bad("channel must be null (direct) or a room name [a-z0-9-_]{1,64}");
+    return bad("channel must be null or match ^[a-z0-9][a-z0-9-_]{0,63}$");
   }
   return {
     envelope: {
-      m2m: 1,
+      m2m: 2,
       id: msg.id,
       channel,
       thread: msg.thread,
-      reply_to: replyTo,
+      reply_to: replyTo ? { from: replyTo.from, id: replyTo.id } : null,
       from: handle,
       to: [...msg.to],
       mentions: [...mentions],
@@ -247,7 +253,7 @@ export class M2MRelay {
       CREATE TABLE IF NOT EXISTS deliveries (
         message_seq INTEGER NOT NULL REFERENCES messages(seq),
         recipient TEXT NOT NULL,
-        acked_at TEXT,
+        acked_at INTEGER,
         PRIMARY KEY (message_seq, recipient)
       );
       CREATE TABLE IF NOT EXISTS channels (
@@ -269,6 +275,10 @@ export class M2MRelay {
         closed_by TEXT NOT NULL,
         closed_at INTEGER NOT NULL,
         PRIMARY KEY (channel, thread)
+      );
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS rate_buckets (
         handle TEXT PRIMARY KEY,
@@ -302,6 +312,7 @@ export class M2MRelay {
       }
       this.createCoreTables();
       this.migrateLegacy(legacyMsg);
+      this.normalizeAckedAt();
       return;
     }
     const delCols = this.tableExists("deliveries")
@@ -310,6 +321,7 @@ export class M2MRelay {
       this.sql.exec("ALTER TABLE deliveries RENAME TO deliveries_legacy_v0");
     }
     this.createCoreTables();
+    this.normalizeAckedAt();
     // Resume a migration interrupted after the new tables were created.
     if (this.tableExists("messages_legacy_v0")) {
       this.migrateLegacy("messages_legacy_v0");
@@ -358,7 +370,8 @@ export class M2MRelay {
         seqByLegacyId.set(row.id, seq);
         if (!existing?.receipt) {
           const receipt = {
-            kind: "sent", id: row.id, seq, recipients,
+            kind: "sent", key: { from: row.sender, id: row.id },
+            from: row.sender, id: row.id, seq, recipients,
             queued_for: recipients.filter((r) =>
               dels.some((d) => d.recipient === r && !d.acked_at)),
             unknown: [], not_members: [], duplicate: false,
@@ -369,7 +382,8 @@ export class M2MRelay {
         for (const d of dels) {
           this.sql.exec(
             `INSERT OR IGNORE INTO deliveries (message_seq, recipient, acked_at)
-             VALUES (?, ?, ?)`, seq, d.recipient, d.acked_at ?? null);
+             VALUES (?, ?, ?)`, seq, d.recipient,
+            d.acked_at ? (Date.parse(d.acked_at) || Date.now()) : null);
         }
       }
       // deliveries_legacy_v0's FK points at the renamed legacy messages
@@ -381,6 +395,34 @@ export class M2MRelay {
       // still work against the new tables.
       console.error("m2m legacy migration failed", e);
     }
+  }
+
+  // acked_at was ISO text in earlier builds; normalize to epoch ms so
+  // final-ack retention compares identically to the Python relay.
+  normalizeAckedAt() {
+    try {
+      const rows = this.sql.exec(
+        "SELECT message_seq, recipient, acked_at FROM deliveries " +
+        "WHERE acked_at IS NOT NULL AND typeof(acked_at)='text'").toArray();
+      for (const r of rows) {
+        const ms = Date.parse(r.acked_at);
+        this.sql.exec(
+          "UPDATE deliveries SET acked_at=? WHERE message_seq=? AND recipient=?",
+          Number.isFinite(ms) ? ms : Date.now(), r.message_seq, r.recipient);
+      }
+    } catch { /* retried next start */ }
+  }
+
+  membershipVersion() {
+    return this.sql.exec(
+      "SELECT value FROM meta WHERE key='membership_version'")
+      .toArray()[0]?.value ?? 0;
+  }
+
+  bumpMembership() {
+    this.sql.exec(
+      `INSERT INTO meta VALUES ('membership_version', 1)
+       ON CONFLICT(key) DO UPDATE SET value=value+1`);
   }
 
   // -- config ---------------------------------------------------------------
@@ -403,6 +445,103 @@ export class M2MRelay {
 
   identityOf(handle) {
     return this.participants().get(handle)?.identity_type ?? null;
+  }
+
+  // Outbound revocation: a socket may receive only while its attached
+  // credential still matches enrolment. Stale sockets are closed, never
+  // pushed to. A frame already handed to ws.send is irrevocable (SPEC §7).
+  socketCredentialOk(state) {
+    if (!state?.handle) return false;
+    const enrolled = this.participants().get(state.handle);
+    return !!enrolled &&
+      timingSafeEqual(enrolled.token_sha256, state.tokenHash ?? "");
+  }
+
+  closeStale(ws) {
+    try { ws.close(4403, "revoked"); } catch { /* already gone */ }
+  }
+
+  closedThreadsOf(channel) {
+    return this.sql.exec(
+      "SELECT thread FROM closed_threads WHERE channel=? ORDER BY thread",
+      channel).toArray().map((r) => r.thread);
+  }
+
+  snapshot(handle) {
+    const mine = this.sql.exec(
+      `SELECT c.channel AS channel, m.role AS role,
+              c.agent_turn_budget AS budget
+       FROM channels c JOIN channel_members m ON m.channel = c.channel
+       WHERE m.handle=? ORDER BY c.channel`, handle).toArray();
+    return {
+      version: this.membershipVersion(),
+      channels: mine.map(({ channel, role, budget }) => ({
+        channel,
+        role,
+        members: this.channelMembers(channel).map((m) => ({
+          handle: m.handle,
+          role: m.role,
+          identity_type: this.identityOf(m.handle),
+          ...this.onlineInfo(m.handle),
+        })),
+        closed_threads: this.closedThreadsOf(channel),
+        agent_turn_budget: budget ??
+          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
+            { min: 0, integer: true }),
+      })),
+    };
+  }
+
+  // Deprovisioning (handle removed from PARTICIPANTS), distinct from token
+  // rotation which keeps memberships: lose memberships/admin, queued
+  // deliveries dropped, sole-admin rooms promote longest-standing member,
+  // empty rooms deleted. No-op if enrolment is empty/unparseable.
+  reconcileDeprovisioned() {
+    const participants = this.participants();
+    if (participants.size === 0) return;
+    const enrolled = [...participants.keys()];
+    const marks = enrolled.map(() => "?").join(",");
+    const stale = this.sql.exec(
+      `SELECT DISTINCT handle FROM channel_members
+       WHERE handle NOT IN (${marks})`, ...enrolled)
+      .toArray().map((r) => r.handle);
+    for (const handle of stale) {
+      const rooms = this.sql.exec(
+        "SELECT channel FROM channel_members WHERE handle=?", handle)
+        .toArray().map((r) => r.channel);
+      for (const channel of rooms) {
+        this.removeMemberWithSuccession(channel, handle);
+        const remaining = this.channelMembers(channel).map((m) => m.handle);
+        this.channelEvent(remaining, "removed", channel, handle, null,
+          { reason: "deprovisioned" });
+      }
+      this.sql.exec(
+        "DELETE FROM deliveries WHERE recipient=? AND acked_at IS NULL",
+        handle);
+    }
+  }
+
+  // Sole-admin succession (same rule both relays): removing/leaving/
+  // deprovisioning the only admin promotes the longest-standing remaining
+  // member (joined_at, then handle); an empty room is deleted. Demoting
+  // the sole admin via channel_admin is still refused (last_admin).
+  removeMemberWithSuccession(channel, handle) {
+    this.sql.exec(
+      "DELETE FROM channel_members WHERE channel=? AND handle=?",
+      channel, handle);
+    this.dropQueuedInChannel(channel, handle);
+    const remaining = this.sql.exec(
+      `SELECT handle, role FROM channel_members WHERE channel=?
+       ORDER BY joined_at, handle`, channel).toArray();
+    if (remaining.length === 0) {
+      this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
+      this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
+    } else if (!remaining.some((m) => m.role === "admin")) {
+      this.sql.exec(
+        "UPDATE channel_members SET role='admin' WHERE channel=? AND handle=?",
+        channel, remaining[0].handle);
+    }
+    this.bumpMembership();
   }
 
   // -- connection lifecycle -------------------------------------------------
@@ -430,6 +569,7 @@ export class M2MRelay {
         try { ws.close(4401, "auth timeout"); } catch { /* already gone */ }
       }
     }
+    this.reconcileDeprovisioned();
     await this.prune();
     await this.scheduleAlarm();
   }
@@ -497,12 +637,13 @@ export class M2MRelay {
     }
     const handle = state.handle;
     const identity = enrolled.identity_type;
+    this.reconcileDeprovisioned();
 
     switch (kind) {
       case "ping":
         return this.send(ws, { kind: "pong" });
       case "ack":
-        return this.ack(handle, ws, frame.ids);
+        return this.ack(handle, ws, frame);
       case "send":
         return this.route(handle, identity, ws, frame.message);
       case "auth":
@@ -557,18 +698,28 @@ export class M2MRelay {
       displayName,
       connectedAt: Date.now(),
     });
+    this.reconcileDeprovisioned();
     await this.prune();
     const queued = this.queuedFor(handle);
     this.send(ws, {
       kind: "auth_ok",
+      protocol: 2,
       handle,
       identity_type: enrolled.identity_type,
       capabilities,
       display_name: displayName,
       queued: queued.length,
+      snapshot: this.snapshot(handle),
     });
-    for (const { message, seq } of queued) {
-      this.send(ws, { kind: "message", message, seq });
+    for (const item of queued) {  // rechecked per item at release
+      const state = ws.deserializeAttachment() ?? {};
+      if (!this.socketCredentialOk(state)) return this.closeStale(ws);
+      if (item.channel !== null &&
+          !this.memberRole(item.channel, handle)) continue;
+      this.send(ws, {
+        kind: "message", key: item.key, message: item.message,
+        seq: item.seq,
+      });
     }
     this.notifyPresence(handle, true);
     await this.scheduleAlarm();
@@ -581,6 +732,7 @@ export class M2MRelay {
   // -- sending --------------------------------------------------------------
 
   async route(handle, identity, ws, msg) {
+    this.reconcileDeprovisioned();
     await this.prune();
     const { envelope, code, detail } = canonicalize(msg, handle);
     if (!envelope) return this.error(ws, code, detail);
@@ -612,7 +764,8 @@ export class M2MRelay {
       try { receipt = JSON.parse(prior.receipt); } catch { receipt = null; }
       if (!isObject(receipt)) {
         receipt = {
-          kind: "sent", id: envelope.id, seq: prior.seq,
+          kind: "sent", key: { from: handle, id: envelope.id },
+          from: handle, id: envelope.id, seq: prior.seq,
           recipients: JSON.parse(prior.recipients ?? "[]"),
           queued_for: [], unknown: [], not_members: [], duplicate: false,
         };
@@ -719,7 +872,8 @@ export class M2MRelay {
     const queuedFor = recipients.filter(
       (r) => !this.deliver(r, envelope, seq));
     const receipt = {
-      kind: "sent", id: envelope.id, seq, recipients,
+      kind: "sent", key: { from: handle, id: envelope.id },
+      from: handle, id: envelope.id, seq, recipients,
       queued_for: queuedFor, unknown, not_members: notMembers,
       duplicate: false,
     };
@@ -761,13 +915,22 @@ export class M2MRelay {
   }
 
   // Push to every live socket for the handle; true if at least one got it.
+  // Outbound revocation: credential (and room membership) rechecked at
+  // release; stale sockets are closed and excluded.
   deliver(handle, envelope, seq) {
+    if (envelope.channel !== null &&
+        !this.memberRole(envelope.channel, handle)) return false;
     let delivered = false;
     for (const ws of this.ctx.getWebSockets()) {
       const state = ws.deserializeAttachment() ?? {};
       if (state.handle !== handle) continue;
+      if (!this.socketCredentialOk(state)) { this.closeStale(ws); continue; }
       try {
-        this.send(ws, { kind: "message", message: envelope, seq });
+        this.send(ws, {
+          kind: "message",
+          key: { from: envelope.from, id: envelope.id },
+          message: envelope, seq,
+        });
         delivered = true;
       } catch { /* dead socket; queue row remains for next connect */ }
     }
@@ -776,37 +939,55 @@ export class M2MRelay {
 
   queuedFor(handle) {
     const rows = this.sql.exec(
-      `SELECT m.seq AS seq, m.payload AS payload FROM deliveries d
-       JOIN messages m ON m.seq = d.message_seq
+      `SELECT m.seq AS seq, m.sender AS sender, m.id AS id,
+              m.channel AS channel, m.payload AS payload
+       FROM deliveries d JOIN messages m ON m.seq = d.message_seq
        WHERE d.recipient = ? AND d.acked_at IS NULL AND m.payload IS NOT NULL
        ORDER BY m.seq`, handle).toArray();
     const out = [];
     for (const r of rows) {
-      try { out.push({ message: JSON.parse(r.payload), seq: r.seq }); }
-      catch { /* skip unparseable legacy payload */ }
+      try {
+        out.push({
+          message: JSON.parse(r.payload), seq: r.seq, channel: r.channel,
+          key: { from: r.sender, id: r.id },
+        });
+      } catch { /* skip unparseable legacy payload */ }
     }
     return out;
   }
 
-  ack(handle, ws, ids) {
-    if (!Array.isArray(ids) || ids.length > MAX_ACK_IDS ||
-        !ids.every((i) => typeof i === "string" && ULID_RE.test(i))) {
-      return this.error(ws, "bad_message",
-        `ack ids must be an array of at most ${MAX_ACK_IDS} ULIDs`);
+  ack(handle, ws, frame) {
+    if ("ids" in frame || frame.v !== 2) {
+      return this.error(ws, "unsupported_ack_format",
+        'ack must be {"kind":"ack","v":2,"deliveries":' +
+        '[{"from":handle,"id":ULID}]}; legacy id-only acks are not accepted');
     }
-    const now = new Date().toISOString();
-    for (const id of ids) {
+    const deliveries = frame.deliveries;
+    if (!Array.isArray(deliveries) || deliveries.length > MAX_ACK_IDS ||
+        !deliveries.every((d) => isObject(d) &&
+          Object.keys(d).sort().join(",") === "from,id" &&
+          isHandle(d.from) && typeof d.id === "string" &&
+          ULID_RE.test(d.id))) {
+      return this.error(ws, "bad_message",
+        `ack deliveries must be an array of at most ${MAX_ACK_IDS} ` +
+        '{"from","id"} keys');
+    }
+    const now = Date.now();
+    for (const d of deliveries) {
       this.sql.exec(
         `UPDATE deliveries SET acked_at=?
          WHERE recipient=? AND acked_at IS NULL
-           AND message_seq IN (SELECT seq FROM messages WHERE id=?)`,
-        now, handle, id);
+           AND message_seq IN (SELECT seq FROM messages
+                               WHERE sender=? AND id=?)`,
+        now, handle, d.from, d.id);
     }
   }
 
-  // Retention: drop unacked deliveries for handles no longer enrolled, and
-  // prune bodies of fully-acked messages older than RETENTION_DAYS, keeping
-  // a tombstone (sender, id, envelope hash, receipt, seq) for idempotency.
+  // Retention — hard boundaries, identical semantics to the Python relay:
+  // pending deliveries expire PENDING_TTL_DAYS after acceptance (sender
+  // notified live, best effort); bodies + acked delivery metadata prune
+  // RETENTION_DAYS after the FINAL ack (or acceptance if no recipients);
+  // tombstones delete TOMBSTONE_DAYS after acceptance.
   async prune() {
     try {
       const participants = this.participants();
@@ -817,18 +998,52 @@ export class M2MRelay {
           `DELETE FROM deliveries WHERE acked_at IS NULL
              AND recipient NOT IN (${marks})`, ...enrolled);
       }
+      const now = Date.now();
+      const pendingDays = envNumber(this.env, "PENDING_TTL_DAYS", 30,
+        { min: 0 });
+      const expired = this.sql.exec(
+        `SELECT m.sender AS sender, m.id AS id, d.recipient AS recipient
+         FROM deliveries d JOIN messages m ON m.seq = d.message_seq
+         WHERE d.acked_at IS NULL AND m.received_at < ?`,
+        now - pendingDays * DAY_MS).toArray();
+      if (expired.length) {
+        this.sql.exec(
+          `DELETE FROM deliveries WHERE acked_at IS NULL AND message_seq IN
+             (SELECT seq FROM messages WHERE received_at < ?)`,
+          now - pendingDays * DAY_MS);
+        for (const e of expired) {
+          for (const ws of this.ctx.getWebSockets()) {
+            const state = ws.deserializeAttachment() ?? {};
+            if (state.handle !== e.sender) continue;
+            if (!this.socketCredentialOk(state)) {
+              this.closeStale(ws); continue;
+            }
+            try {
+              this.send(ws, {
+                kind: "delivery_expired",
+                key: { from: e.sender, id: e.id }, recipient: e.recipient,
+              });
+            } catch { /* best effort */ }
+          }
+        }
+      }
       const days = envNumber(this.env, "RETENTION_DAYS", 30, { min: 0 });
-      const cutoff = Date.now() - days * DAY_MS;
+      const cutoff = now - days * DAY_MS;
       const rows = this.sql.exec(
         `SELECT seq, payload FROM messages
-         WHERE payload IS NOT NULL AND received_at <= ?
-           AND NOT EXISTS (SELECT 1 FROM deliveries
-                           WHERE message_seq = messages.seq
-                             AND acked_at IS NULL)
-         ORDER BY seq LIMIT 500`, cutoff).toArray();
+         WHERE payload IS NOT NULL AND (
+           (NOT EXISTS (SELECT 1 FROM deliveries
+                        WHERE message_seq = messages.seq)
+            AND received_at < ?)
+           OR (EXISTS (SELECT 1 FROM deliveries
+                       WHERE message_seq = messages.seq)
+               AND NOT EXISTS (SELECT 1 FROM deliveries
+                               WHERE message_seq = messages.seq
+                                 AND acked_at IS NULL)
+               AND (SELECT MAX(CAST(acked_at AS INTEGER)) FROM deliveries
+                    WHERE message_seq = messages.seq) < ?))
+         ORDER BY seq LIMIT 500`, cutoff, cutoff).toArray();
       for (const row of rows) {
-        // Hash the canonical form so a post-prune retry still compares
-        // equal; fall back to the raw payload for legacy rows.
         let hashInput = row.payload;
         try {
           const parsed = JSON.parse(row.payload);
@@ -839,7 +1054,12 @@ export class M2MRelay {
         this.sql.exec(
           `UPDATE messages SET payload=NULL, envelope_hash=?
            WHERE seq=? AND payload IS NOT NULL`, hash, row.seq);
+        this.sql.exec("DELETE FROM deliveries WHERE message_seq=?", row.seq);
       }
+      const tombDays = envNumber(this.env, "TOMBSTONE_DAYS", 90, { min: 0 });
+      this.sql.exec(
+        "DELETE FROM messages WHERE payload IS NULL AND received_at < ?",
+        now - tombDays * DAY_MS);
     } catch (e) {
       console.error("m2m prune failed", e);
     }
@@ -883,7 +1103,7 @@ export class M2MRelay {
   requireChannel(handle, ws, frame, { admin = false } = {}) {
     const channel = frame.channel;
     if (typeof channel !== "string" || !CHANNEL_RE.test(channel)) {
-      this.error(ws, "bad_message", "channel must be a room name [a-z0-9-_]{1,64}");
+      this.error(ws, "bad_message", "channel must match ^[a-z0-9][a-z0-9-_]{0,63}$");
       return null;
     }
     if (!this.channelExists(channel)) {
@@ -910,6 +1130,7 @@ export class M2MRelay {
       if (!state.handle || state.handle === by || !targets.has(state.handle)) {
         continue;
       }
+      if (!this.socketCredentialOk(state)) { this.closeStale(ws); continue; }
       try { this.send(ws, frame); } catch { /* dead socket */ }
     }
   }
@@ -919,13 +1140,14 @@ export class M2MRelay {
   }
 
   channelOp(handle, ws, kind, frame) {
+    this.reconcileDeprovisioned();
     const now = Date.now();
 
     if (kind === "channel_create") {
       const channel = frame.channel;
       if (typeof channel !== "string" || !CHANNEL_RE.test(channel)) {
         return this.error(ws, "bad_message",
-          "channel must be a room name [a-z0-9-_]{1,64}");
+          "channel must match ^[a-z0-9][a-z0-9-_]{0,63}$");
       }
       const members = frame.members ?? [];
       if (!validHandleList(members)) {
@@ -948,7 +1170,9 @@ export class M2MRelay {
       this.sql.exec(
         `INSERT INTO channels (channel, created_by, created_at, agent_turn_budget)
          VALUES (?, ?, ?, ?)`,
-        channel, handle, now, budget ?? null);
+        channel, handle, now, budget ??
+          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
+            { min: 0, integer: true }));
       this.sql.exec(
         `INSERT INTO channel_members (channel, handle, role, joined_at)
          VALUES (?, ?, 'admin', ?)`, channel, handle, now);
@@ -961,10 +1185,13 @@ export class M2MRelay {
           channel, m, now);
         added.push(m);
       }
+      this.bumpMembership();
       // No history replay: new members only get messages sent from now on.
       this.channelOk(ws, kind, channel, {
         role: "admin", members: [handle, ...added], unknown,
-        agent_turn_budget: budget ?? null,
+        agent_turn_budget: budget ??
+          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
+            { min: 0, integer: true }),
       });
       for (const m of added) {
         this.channelEvent([m], "created", channel, m, handle);
@@ -975,22 +1202,10 @@ export class M2MRelay {
     if (kind === "channel_leave") {
       const ctx = this.requireChannel(handle, ws, frame);
       if (!ctx) return;
-      const { channel, role } = ctx;
-      const members = this.channelMembers(channel);
-      if (role === "admin" && this.adminCount(channel) <= 1 &&
-          members.length > 1) {
-        return this.error(ws, "last_admin",
-          "grant admin to another member before leaving");
-      }
-      const remaining = members.map((m) => m.handle).filter((h) => h !== handle);
-      this.sql.exec(
-        "DELETE FROM channel_members WHERE channel=? AND handle=?",
-        channel, handle);
-      this.dropQueuedInChannel(channel, handle);
-      if (remaining.length === 0) {
-        this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
-        this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
-      }
+      const { channel } = ctx;
+      const remaining = this.channelMembers(channel)
+        .map((m) => m.handle).filter((h) => h !== handle);
+      this.removeMemberWithSuccession(channel, handle);
       this.channelOk(ws, kind, channel, { handle });
       this.channelEvent(remaining, "left", channel, handle, handle);
       return;
@@ -1017,6 +1232,7 @@ export class M2MRelay {
           "DELETE FROM closed_threads WHERE channel=? AND thread=?",
           channel, thread);
       }
+      this.bumpMembership();
       this.channelOk(ws, kind, channel, { thread, closed: closing });
       this.channelEvent(
         this.channelMembers(channel).map((m) => m.handle),
@@ -1032,8 +1248,8 @@ export class M2MRelay {
 
     if (kind === "channel_invite") {
       if (!this.participants().has(target)) {
-        return this.error(ws, "unknown_participant",
-          `not an enrolled participant: ${target}`);
+        return this.error(ws, "unknown_handle",
+          `unknown handle: ${target}`);
       }
       if (this.memberRole(channel, target)) {
         return this.channelOk(ws, kind, channel,
@@ -1050,26 +1266,12 @@ export class M2MRelay {
     }
 
     if (kind === "channel_remove") {
-      const targetRole = this.memberRole(channel, target);
-      if (!targetRole) {
+      if (!this.memberRole(channel, target)) {
         return this.error(ws, "not_member",
           `${target} is not a member of ${channel}`);
       }
-      const members = this.channelMembers(channel);
-      if (targetRole === "admin" && this.adminCount(channel) <= 1 &&
-          members.length > 1) {
-        return this.error(ws, "last_admin",
-          "cannot remove the last admin while members remain");
-      }
-      this.sql.exec(
-        "DELETE FROM channel_members WHERE channel=? AND handle=?",
-        channel, target);
-      this.dropQueuedInChannel(channel, target);
+      this.removeMemberWithSuccession(channel, target);
       const remaining = this.channelMembers(channel).map((m) => m.handle);
-      if (remaining.length === 0) {
-        this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
-        this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
-      }
       this.channelOk(ws, kind, channel, { handle: target });
       this.channelEvent([...remaining, target], "removed", channel, target, handle);
       return;
@@ -1096,6 +1298,7 @@ export class M2MRelay {
       this.sql.exec(
         "UPDATE channel_members SET role=? WHERE channel=? AND handle=?",
         wantRole, channel, target);
+      this.bumpMembership();
       this.channelOk(ws, kind, channel,
         { handle: target, role: wantRole, changed: true });
       this.channelEvent(
@@ -1110,7 +1313,7 @@ export class M2MRelay {
     let best = null;
     for (const ws of this.ctx.getWebSockets()) {
       const state = ws.deserializeAttachment() ?? {};
-      if (state.handle !== handle) continue;
+      if (state.handle !== handle || !this.socketCredentialOk(state)) continue;
       if (!best || (state.connectedAt ?? 0) >= (best.connectedAt ?? 0)) {
         best = state;
       }
@@ -1124,21 +1327,10 @@ export class M2MRelay {
   }
 
   channelList(handle, ws) {
-    const mine = this.sql.exec(
-      `SELECT c.channel AS channel, m.role AS role
-       FROM channels c JOIN channel_members m ON m.channel = c.channel
-       WHERE m.handle=? ORDER BY c.channel`, handle).toArray();
-    const channels = mine.map(({ channel, role }) => ({
-      channel,
-      role,
-      members: this.channelMembers(channel).map((m) => ({
-        handle: m.handle,
-        role: m.role,
-        identity_type: this.identityOf(m.handle),
-        ...this.onlineInfo(m.handle),
-      })),
-    }));
-    this.send(ws, { kind: "channel_list", channels });
+    const snap = this.snapshot(handle);
+    this.send(ws, {
+      kind: "channel_list", version: snap.version, channels: snap.channels,
+    });
   }
 
   coMembers(handle) {
@@ -1170,6 +1362,7 @@ export class M2MRelay {
       const state = ws.deserializeAttachment() ?? {};
       if (!state.handle || state.handle === handle ||
           !targets.has(state.handle)) continue;
+      if (!this.socketCredentialOk(state)) { this.closeStale(ws); continue; }
       try { this.send(ws, frame); } catch { /* dead socket */ }
     }
   }
