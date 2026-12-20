@@ -443,4 +443,99 @@ pass("identical retry after restart");
   pass("final-ack prune + tombstone expiry");
 }
 
+// adapter RPC (service-binding entrypoint surface, DO methods directly)
+{
+  const db2 = new DatabaseSync(":memory:");
+  const ctx2 = mockCtx(db2);
+  const env2 = makeEnv();
+  const relay2 = new M2MRelay(ctx2, env2);
+  const a = await connect(relay2, ctx2, "tai/lodra");
+  await relay2.webSocketMessage(a.ws, JSON.stringify(
+    { kind: "channel_create", channel: "agents-room",
+      members: ["alex/pepper"] }));
+  a.ws.take("channel_ok");
+
+  // ping: enrolled vs not
+  assert.equal((await relay2.adapterPing("alex/pepper")).ok, true);
+  assert.equal((await relay2.adapterPing("nobody/here")).error.code,
+    "not_enrolled");
+  pass("adapter ping enrolment");
+
+  // room message to alex; inbox fetch does not consume
+  const m1 = message("tai/lodra", ["alex/pepper"], "hello alex",
+    { channel: "agents-room" });
+  m1.body = "first";
+  const sent1 = await send(relay2, a.ws, m1);
+  assert.equal(sent1.kind, "sent");
+  let inbox = await relay2.adapterInbox("alex/pepper");
+  assert.equal(inbox.ok, true);
+  assert.equal(inbox.messages.length, 1);
+  assert.deepEqual(inbox.messages[0].key,
+    { from: "tai/lodra", id: m1.id });
+  assert.equal(inbox.messages[0].message.body, "first");
+  inbox = await relay2.adapterInbox("alex/pepper");
+  assert.equal(inbox.messages.length, 1);  // re-fetch, not consumed
+  pass("adapter inbox fetch does not consume");
+
+  // lookup: recipient sees metadata, third party does not
+  const look = await relay2.adapterLookup("alex/pepper",
+    { from: "tai/lodra", id: m1.id });
+  assert.equal(look.found, true);
+  assert.equal(look.message.channel, "agents-room");
+  assert.equal(look.message.subject, "hello alex");
+  const lookEve = await relay2.adapterLookup("eve/mallory",
+    { from: "tai/lodra", id: m1.id });
+  assert.equal(lookEve.found, false);
+  pass("adapter lookup recipient-only");
+
+  // ack transitions once, then inbox empty; lookup still finds it
+  let ack = await relay2.adapterAck("alex/pepper",
+    [{ from: "tai/lodra", id: m1.id }]);
+  assert.equal(ack.acked, 1);
+  ack = await relay2.adapterAck("alex/pepper",
+    [{ from: "tai/lodra", id: m1.id }]);
+  assert.equal(ack.acked, 0);
+  assert.equal((await relay2.adapterInbox("alex/pepper")).messages.length, 0);
+  assert.equal((await relay2.adapterLookup("alex/pepper",
+    { from: "tai/lodra", id: m1.id })).found, true);
+  pass("adapter ack exactly-once transition");
+
+  // send as participant into room, with reply_to; delivered to tai queue
+  const reply = message("alex/pepper", ["tai/lodra"], "Re: hello alex",
+    { channel: "agents-room", thread: m1.thread,
+      reply_to: { from: "tai/lodra", id: m1.id } });
+  reply.body = "reply body";
+  const rs = await relay2.adapterSend("alex/pepper", reply);
+  assert.equal(rs.ok, true);
+  assert.deepEqual(rs.receipt.recipients, ["tai/lodra"]);
+  const taiInbox = await relay2.adapterInbox("tai/lodra");
+  assert.equal(taiInbox.messages.length, 1);
+  assert.deepEqual(taiInbox.messages[0].message.reply_to,
+    { from: "tai/lodra", id: m1.id });
+  pass("adapter send into room with reply_to");
+
+  // membership + enrolment enforced at write boundary
+  const eveMsg = message("eve/mallory", ["tai/lodra"], "intruder",
+    { channel: "agents-room" });
+  const eveSend = await relay2.adapterSend("eve/mallory", eveMsg);
+  assert.equal(eveSend.ok, false);
+  assert.equal(eveSend.error.code, "not_member");
+  const ghost = await relay2.adapterSend("nobody/here",
+    message("nobody/here", ["tai/lodra"], "ghost"));
+  assert.equal(ghost.error.code, "not_enrolled");
+  const forged = await relay2.adapterSend("alex/pepper",
+    message("tai/lodra", ["alex/pepper"], "forged from"));
+  assert.equal(forged.ok, false);
+  assert.equal(forged.error.code, "from_mismatch");
+  pass("adapter send membership/enrolment/from enforced");
+
+  // revocation: deprovision alex, adapter access dies immediately
+  env2.PARTICIPANTS = participantsEnv(
+    { "tai/lodra": "tok-a", "eve/mallory": "tok-c" });
+  assert.equal((await relay2.adapterPing("alex/pepper")).error.code,
+    "not_enrolled");
+  assert.equal((await relay2.adapterInbox("alex/pepper")).ok, false);
+  pass("adapter revocation on deprovision");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

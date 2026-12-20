@@ -3,3 +3,8 @@ __pycache__/
 *.db
 participants.json
 inbox.jsonl
+
+node_modules/
+.wrangler-bundle/
+.wrangler-auth-bundle/
+__pycache__/

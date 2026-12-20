@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Deploy the m2d2a auth or MCP Worker via the Cloudflare connector.
+
+All deployment-specific values come from the environment; nothing
+owner-specific lives in this file, and no secret is ever passed here
+(GOOGLE_CLIENT_SECRET stays in Cloudflare, preserved via keep_bindings).
+
+Usage:
+  # bundle first (minified):
+  npx wrangler deploy --dry-run --minify --outdir .wrangler-bundle
+  npx wrangler deploy --dry-run --minify --config wrangler.auth.toml \
+      --outdir .wrangler-auth-bundle
+  # then:
+  AUTH_HOST=auth.example.com MCP_HOST=mcp.example.com CF_ZONE_ID=... \
+  OAUTH_KV_ID=... GOOGLE_CLIENT_ID=... GOOGLE_OWNER_EMAIL=you@gmail.com \
+  OWNER_SUBJECT=1234567890 PARTICIPANT_HANDLE=you/your-agent \
+      python3 deploy.py auth
+  AUTH_HOST=... MCP_HOST=... CF_ZONE_ID=... OAUTH_KV_ID=... \
+  AUDIT_KV_ID=... OWNER_SUBJECT=... PARTICIPANT_HANDLE=you/your-agent \
+  GRANT_ROOM=your-room GRANT_COUNTERPARTY=you/other-agent \
+  GRANT_EXPIRES_AT=2027-01-01T00:00:00Z \
+      python3 deploy.py mcp
+
+Optional env: AUTH_WORKER (m2d2a-auth), MCP_WORKER (m2d2a-mcp),
+RELAY_WORKER (m2m-relay), GRANT_MAX_REPLIES_PER_DAY (10),
+FIXTURE_REVISION (synthetic-v1).
+"""
+import base64, gzip, json, os, subprocess, sys
+
+def need(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        sys.exit(f"missing required env var {name}")
+    return value
+
+def opt(name, default):
+    return os.environ.get(name, "").strip() or default
+
+AUTH_HOST = need("AUTH_HOST")
+MCP_HOST = need("MCP_HOST")
+ZONE = need("CF_ZONE_ID")
+ISSUER = f"https://{AUTH_HOST}"
+RESOURCE = f"https://{MCP_HOST}/mcp"
+
+def workers():
+    return {
+        "auth": lambda: dict(
+            name=opt("AUTH_WORKER", "m2d2a-auth"),
+            bundle=".wrangler-auth-bundle/authority.js",
+            module="authority.js",
+            hostname=AUTH_HOST,
+            bindings=[
+                {"type": "kv_namespace", "name": "OAUTH_KV",
+                 "namespace_id": need("OAUTH_KV_ID")},
+                {"type": "plain_text", "name": "OAUTH_ISSUER", "text": ISSUER},
+                {"type": "plain_text", "name": "MCP_RESOURCE", "text": RESOURCE},
+                {"type": "plain_text", "name": "GOOGLE_CLIENT_ID",
+                 "text": need("GOOGLE_CLIENT_ID")},
+                {"type": "plain_text", "name": "GOOGLE_OWNER_EMAIL",
+                 "text": need("GOOGLE_OWNER_EMAIL")},
+                {"type": "plain_text", "name": "OWNER_SUBJECT",
+                 "text": os.environ.get("OWNER_SUBJECT", "").strip()},
+                {"type": "plain_text", "name": "PARTICIPANT_HANDLE",
+                 "text": need("PARTICIPANT_HANDLE")},
+            ],
+        ),
+        "mcp": lambda: dict(
+            name=opt("MCP_WORKER", "m2d2a-mcp"),
+            bundle=".wrangler-bundle/worker.js",
+            module="worker.js",
+            hostname=MCP_HOST,
+            bindings=[
+                {"type": "service", "name": "OAUTH_AUTHORITY",
+                 "service": opt("AUTH_WORKER", "m2d2a-auth")},
+                {"type": "service", "name": "RELAY",
+                 "service": opt("RELAY_WORKER", "m2m-relay"),
+                 "entrypoint": "RelayAdapter"},
+                {"type": "kv_namespace", "name": "AUDIT_KV",
+                 "namespace_id": need("AUDIT_KV_ID")},
+                {"type": "plain_text", "name": "MCP_RESOURCE", "text": RESOURCE},
+                {"type": "plain_text", "name": "OAUTH_ISSUER", "text": ISSUER},
+                {"type": "plain_text", "name": "OWNER_SUBJECT",
+                 "text": need("OWNER_SUBJECT")},
+                {"type": "plain_text", "name": "FIXTURE_REVISION",
+                 "text": opt("FIXTURE_REVISION", "synthetic-v1")},
+                {"type": "plain_text", "name": "PARTICIPANT_HANDLE",
+                 "text": need("PARTICIPANT_HANDLE")},
+                {"type": "plain_text", "name": "GRANT_ROOM",
+                 "text": need("GRANT_ROOM")},
+                {"type": "plain_text", "name": "GRANT_COUNTERPARTY",
+                 "text": need("GRANT_COUNTERPARTY")},
+                {"type": "plain_text", "name": "GRANT_MAX_REPLIES_PER_DAY",
+                 "text": opt("GRANT_MAX_REPLIES_PER_DAY", "10")},
+                {"type": "plain_text", "name": "GRANT_EXPIRES_AT",
+                 "text": need("GRANT_EXPIRES_AT")},
+            ],
+        ),
+    }
+
+def execute(code):
+    r = subprocess.run(
+        ["/opt/hatch/bin/cloudflare", "execute", "--arguments-json",
+         json.dumps({"code": code})], capture_output=True, text=True)
+    print(r.stdout[-3000:])
+    if r.returncode != 0:
+        print(r.stderr[-2000:], file=sys.stderr)
+        sys.exit(r.returncode)
+    return r.stdout
+
+w = workers()[sys.argv[1]]()
+raw = open(w["bundle"], "rb").read()
+b64 = base64.b64encode(gzip.compress(raw, 9)).decode()
+metadata = {
+    "main_module": w["module"],
+    "compatibility_date": "2026-12-20",
+    "compatibility_flags": ["nodejs_compat"],
+    "bindings": w["bindings"],
+    "keep_bindings": ["secret_text"],
+    "observability": {"enabled": False},
+}
+print(f"{w['name']}: {len(raw)} bytes -> {len(b64)} b64 chars")
+
+# Small bundles upload in one call. Large ones stage through temporary
+# chunk keys in the OAuth KV (deleted in the final call), because one
+# execute call cannot carry the whole bundle.
+CHUNK = 80000
+if len(b64) <= CHUNK:
+    chunks = []
+    unpack = f'const b64 = "{b64}";'
+else:
+    chunks = [b64[i:i + CHUNK] for i in range(0, len(b64), CHUNK)]
+    kv = need("OAUTH_KV_ID")
+    for i, c in enumerate(chunks):
+        execute(f"""
+async () => {{
+  const r = await cloudflare.request({{method: "PUT",
+    path: `/accounts/${{accountId}}/storage/kv/namespaces/{kv}/values/__deploy_chunk_{i}`,
+    body: "{c}", contentType: "text/plain"}});
+  return {{chunk: {i}, ok: r.success}};
+}}""")
+    keys = json.dumps([f"__deploy_chunk_{i}" for i in range(len(chunks))])
+    unpack = f"""
+  const keys = {keys};
+  let b64 = "";
+  for (const k of keys) {{
+    const r = await cloudflare.request({{method: "GET",
+      path: `/accounts/${{accountId}}/storage/kv/namespaces/{kv}/values/${{k}}`}});
+    b64 += typeof r === "string" ? r : new TextDecoder().decode(r);
+  }}"""
+
+cleanup = ""
+if chunks:
+    cleanup = f"""
+  for (const k of keys) await cloudflare.request({{method: "DELETE",
+    path: `/accounts/${{accountId}}/storage/kv/namespaces/{kv}/values/${{k}}`}});
+  const left = await cloudflare.request({{method: "GET",
+    path: `/accounts/${{accountId}}/storage/kv/namespaces/{kv}/keys`}});
+  result.kv_keys_left = left.result.length;"""
+
+execute(f"""
+async () => {{
+  {unpack}
+  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const stream = new Blob([bin]).stream()
+    .pipeThrough(new DecompressionStream("gzip"));
+  const js = await new Response(stream).text();
+  const metadata = {json.dumps(metadata)};
+  const form = new FormData();
+  form.append("metadata", new Blob([JSON.stringify(metadata)],
+    {{type: "application/json"}}));
+  form.append("{w['module']}",
+    new Blob([js], {{type: "application/javascript+module"}}),
+    "{w['module']}");
+  const up = await cloudflare.request({{method: "PUT",
+    path: `/accounts/${{accountId}}/workers/scripts/{w['name']}`,
+    body: form}});
+  const sub = await cloudflare.request({{method: "POST",
+    path: `/accounts/${{accountId}}/workers/scripts/{w['name']}/subdomain`,
+    body: {{enabled: false, previews_enabled: false}}}});
+  const dom = await cloudflare.request({{method: "PUT",
+    path: `/accounts/${{accountId}}/workers/domains`,
+    body: {{zone_id: "{ZONE}", hostname: "{w['hostname']}",
+            service: "{w['name']}", environment: "production"}}}});
+  const settings = await cloudflare.request({{method: "GET",
+    path: `/accounts/${{accountId}}/workers/scripts/{w['name']}/settings`}});
+  const result = {{uploaded: up.result.id, js_bytes: js.length,
+    subdomain: sub.result, domain: dom.result.hostname,
+    bindings: (settings.result.bindings || []).map(
+      b => b.type + ":" + b.name + (b.entrypoint ? "/" + b.entrypoint : ""))}};
+  {cleanup}
+  return result;
+}}""")

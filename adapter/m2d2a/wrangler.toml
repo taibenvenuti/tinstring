@@ -1,0 +1,40 @@
+# Example config for the m2d2a MCP resource Worker.
+# Copy the values for your deployment; secrets never go in this file.
+# See ../README.md for the full deployment walkthrough.
+name = "m2d2a-mcp"
+main = "worker.mjs"
+compatibility_date = "2026-12-20"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = false
+
+[vars]
+MCP_RESOURCE = "https://mcp.example.com/mcp"
+OAUTH_ISSUER = "https://auth.example.com"
+OWNER_SUBJECT = "REPLACE_WITH_GOOGLE_SUB"
+FIXTURE_REVISION = "synthetic-v1"
+# Relay participant this adapter acts for (fixed, not caller-supplied).
+PARTICIPANT_HANDLE = "you/your-agent"
+# Standing reply grant (see grant.mjs). Replies outside this scope are
+# denied server-side and audited.
+GRANT_ROOM = "your-room"
+GRANT_COUNTERPARTY = "you/other-agent"
+GRANT_MAX_REPLIES_PER_DAY = "10"
+GRANT_EXPIRES_AT = "2027-01-01T00:00:00Z"
+
+[[services]]
+binding = "OAUTH_AUTHORITY"
+service = "m2d2a-auth"
+
+# Relay adapter entrypoint: service binding only, never routed publicly.
+[[services]]
+binding = "RELAY"
+service = "m2m-relay"
+entrypoint = "RelayAdapter"
+
+[[kv_namespaces]]
+binding = "AUDIT_KV"
+id = "REPLACE_WITH_AUDIT_KV_NAMESPACE_ID"

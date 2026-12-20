@@ -26,6 +26,16 @@
 //   PENDING_TTL_DAYS  expire unacked deliveries after this (default 30)
 //   TOMBSTONE_DAYS    delete idempotency tombstones after this (default 90)
 //   AGENT_TURN_BUDGET consecutive agent messages per room thread (default 6)
+//
+// Adapter RPC: the RelayAdapter WorkerEntrypoint (bottom of file) exposes
+// ping/inbox/ack/lookup/send for a named participant over a service
+// binding only — it is not routed publicly. It exists so an owner-side
+// adapter Worker (see ../adapter/) can act for one enrolled participant
+// without holding that participant's websocket token; enrolment,
+// membership and revocation are enforced here exactly as on the
+// websocket path. The binding holder is trusted to name the participant:
+// bind it only to a Worker that maps an authenticated owner to a fixed
+// handle.
 
 const MESSAGE_TYPES = new Set([
   "message", "task", "result", "question", "decision", "fyi",
@@ -881,10 +891,19 @@ export class M2MRelay {
   // -- sending --------------------------------------------------------------
 
   async route(handle, identity, ws, msg) {
+    const result = await this.routeCore(handle, identity, msg);
+    if (result.error) {
+      return this.error(ws, result.error.code, result.error.detail,
+        result.error.extra ?? {});
+    }
+    return this.send(ws, result.receipt);
+  }
+
+  async routeCore(handle, identity, msg) {
     this.reconcileDeprovisioned();
     await this.prune();
     const { envelope, code, detail } = canonicalize(msg, handle);
-    if (!envelope) return this.error(ws, code, detail);
+    if (!envelope) return { error: { code, detail } };
     const canonicalJson = JSON.stringify(envelope);
 
     // Idempotency on (sender, id), checked before channel/rate/budget rules
@@ -906,8 +925,7 @@ export class M2MRelay {
           prior.envelope_hash, await sha256Hex(canonicalJson));
       }
       if (!identical) {
-        return this.error(ws, "id_conflict",
-          "a different message with this id was already sent");
+        return { error: { code: "id_conflict", detail: "a different message with this id was already sent" } };
       }
       let receipt;
       try { receipt = JSON.parse(prior.receipt); } catch { receipt = null; }
@@ -919,14 +937,13 @@ export class M2MRelay {
           queued_for: [], unknown: [], not_members: [], duplicate: false,
         };
       }
-      return this.send(ws, { ...receipt, kind: "sent", duplicate: true });
+      return { receipt: { ...receipt, duplicate: true } };
     }
 
     const participants = this.participants();
     const broadcast = envelope.to.length === 1 && envelope.to[0] === "all";
     if (!broadcast && envelope.to.includes("all")) {
-      return this.error(ws, "bad_message",
-        "'all' must be the sole recipient");
+      return { error: { code: "bad_message", detail: "'all' must be the sole recipient" } };
     }
 
     let recipients = [];
@@ -935,8 +952,7 @@ export class M2MRelay {
 
     if (envelope.channel === null) {
       if (broadcast) {
-        return this.error(ws, "broadcast_removed",
-          "to:[\"all\"] is only valid in a room channel");
+        return { error: { code: "broadcast_removed", detail: "to:[\"all\"] is only valid in a room channel" } };
       }
       for (const h of envelope.to) {
         if (h === handle) continue;
@@ -946,18 +962,16 @@ export class M2MRelay {
     } else {
       const channel = envelope.channel;
       if (!this.channelExists(channel)) {
-        return this.error(ws, "unknown_channel", `no such channel: ${channel}`);
+        return { error: { code: "unknown_channel", detail: `no such channel: ${channel}` } };
       }
       if (!this.memberRole(channel, handle)) {
-        return this.error(ws, "not_member",
-          `not a member of channel: ${channel}`);
+        return { error: { code: "not_member", detail: `not a member of channel: ${channel}` } };
       }
       const closed = this.sql.exec(
         "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
         channel, envelope.thread).toArray().length > 0;
       if (closed) {
-        return this.error(ws, "thread_closed",
-          "thread is closed by a channel admin");
+        return { error: { code: "thread_closed", detail: "thread is closed by a channel admin" } };
       }
       const members = new Set(this.channelMembers(channel).map((m) => m.handle));
       if (broadcast) {
@@ -988,18 +1002,18 @@ export class M2MRelay {
           consecutive++;
         }
         if (consecutive >= budget) {
-          return this.error(ws, "turn_budget_exhausted",
-            `${budget} consecutive agent messages in this thread; ` +
-            "a human message resets the budget");
+          return { error: { code: "turn_budget_exhausted",
+            detail: `${budget} consecutive agent messages in this thread; ` +
+            "a human message resets the budget" } };
         }
       }
     }
 
     const retryAfter = this.consumeRateToken(handle);
     if (retryAfter > 0) {
-      return this.error(ws, "rate_limited",
-        `rate limit exceeded; retry after ${retryAfter}s`,
-        { retry_after: retryAfter });
+      return { error: { code: "rate_limited",
+        detail: `rate limit exceeded; retry after ${retryAfter}s`,
+        extra: { retry_after: retryAfter } } };
     }
 
     // No awaits from here to the receipt: insert + deliveries + live push
@@ -1028,8 +1042,8 @@ export class M2MRelay {
     };
     this.sql.exec("UPDATE messages SET receipt=? WHERE seq=?",
       JSON.stringify(receipt), seq);
-    this.send(ws, receipt);
     await this.scheduleAlarm();
+    return { receipt };
   }
 
   // Token bucket persisted in SQLite. Returns 0 if a token was consumed,
@@ -1121,15 +1135,32 @@ export class M2MRelay {
         `ack deliveries must be an array of at most ${MAX_ACK_IDS} ` +
         '{"from","id"} keys');
     }
+    this.ackDeliveries(handle, deliveries);
+  }
+
+  // Mark deliveries acked for a recipient; returns how many transitioned
+  // from pending to acked. Shared by the websocket ack frame and the
+  // adapter RPC.
+  ackDeliveries(handle, deliveries) {
     const now = Date.now();
+    let acked = 0;
     for (const d of deliveries) {
+      const pending = this.sql.exec(
+        `SELECT 1 AS x FROM deliveries
+         WHERE recipient=? AND acked_at IS NULL
+           AND message_seq IN (SELECT seq FROM messages
+                               WHERE sender=? AND id=?)`,
+        handle, d.from, d.id).toArray().length > 0;
+      if (!pending) continue;
       this.sql.exec(
         `UPDATE deliveries SET acked_at=?
          WHERE recipient=? AND acked_at IS NULL
            AND message_seq IN (SELECT seq FROM messages
                                WHERE sender=? AND id=?)`,
         now, handle, d.from, d.id);
+      acked++;
     }
+    return acked;
   }
 
   // Retention — hard boundaries, identical semantics to the Python relay:
@@ -1212,6 +1243,122 @@ export class M2MRelay {
     } catch (e) {
       console.error("m2m prune failed", e);
     }
+  }
+
+  // -- adapter RPC (service-binding only, see RelayAdapter below) ----------
+  //
+  // Each method names the participant it acts for. Enrolment is rechecked
+  // on every call, so removing a handle from PARTICIPANTS revokes adapter
+  // access immediately, exactly as it closes websockets. Results are
+  // plain objects: {ok:true, ...} or {ok:false, error:{code, detail}}.
+
+  adapterEnrolled(handle) {
+    return isHandle(handle) ? this.participants().get(handle) ?? null : null;
+  }
+
+  adapterDenied() {
+    return { ok: false, error: { code: "not_enrolled",
+      detail: "participant is not enrolled on this relay" } };
+  }
+
+  async adapterPing(handle) {
+    const enrolled = this.adapterEnrolled(handle);
+    if (!enrolled) return this.adapterDenied();
+    return { ok: true, participant: handle,
+             identity_type: enrolled.identity_type };
+  }
+
+  // Pending (unacked) deliveries for the participant. Fetching does not
+  // consume: rows stay pending until adapterAck, so a crashed poller
+  // re-reads rather than loses messages. Room messages are released only
+  // while the participant is still a member, as on websocket reconnect.
+  async adapterInbox(handle) {
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    this.reconcileDeprovisioned();
+    await this.prune();
+    const messages = this.queuedFor(handle)
+      .filter((item) => item.channel === null ||
+        this.memberRole(item.channel, handle))
+      .map((item) => ({ key: item.key, seq: item.seq,
+                        message: item.message }));
+    return { ok: true, participant: handle, messages };
+  }
+
+  async adapterAck(handle, deliveries) {
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    if (!Array.isArray(deliveries) || deliveries.length > MAX_ACK_IDS ||
+        !deliveries.every((d) => isObject(d) &&
+          Object.keys(d).sort().join(",") === "from,id" &&
+          isHandle(d.from) && typeof d.id === "string" &&
+          ULID_RE.test(d.id))) {
+      return { ok: false, error: { code: "bad_message",
+        detail: `deliveries must be an array of at most ${MAX_ACK_IDS} ` +
+          '{"from","id"} keys' } };
+    }
+    return { ok: true, participant: handle,
+             acked: this.ackDeliveries(handle, deliveries) };
+  }
+
+  // Metadata for one message addressed to the participant (pending or
+  // already acked), so an adapter can verify a reply target before
+  // sending. Messages not addressed to the participant are reported as
+  // not found, never leaked.
+  async adapterLookup(handle, key) {
+    if (!this.adapterEnrolled(handle)) return this.adapterDenied();
+    if (!isObject(key) || !isHandle(key.from) ||
+        typeof key.id !== "string" || !ULID_RE.test(key.id)) {
+      return { ok: false, error: { code: "bad_message",
+        detail: 'key must be {"from": handle, "id": ULID}' } };
+    }
+    const row = this.sql.exec(
+      `SELECT m.seq AS seq, m.channel AS channel, m.thread AS thread,
+              m.payload AS payload, m.recipients AS recipients,
+              m.received_at AS received_at
+       FROM messages m
+       WHERE m.sender=? AND m.id=?
+         AND (EXISTS (SELECT 1 FROM deliveries d
+                      WHERE d.message_seq = m.seq AND d.recipient = ?)
+              OR m.recipients LIKE ?)`,
+      key.from, key.id, handle,
+      `%"${handle.replace(/[%_\\]/g, "\\$&")}"%`).toArray()[0];
+    if (!row) return { ok: true, participant: handle, found: false };
+    let recipients = [];
+    try { recipients = JSON.parse(row.recipients ?? "[]"); } catch { /* [] */ }
+    if (!recipients.includes(handle)) {
+      // The LIKE pre-filter can over-match; the parsed list decides.
+      const delivered = this.sql.exec(
+        "SELECT 1 AS x FROM deliveries WHERE message_seq=? AND recipient=?",
+        row.seq, handle).toArray().length > 0;
+      if (!delivered) return { ok: true, participant: handle, found: false };
+    }
+    let envelope = null;
+    if (row.payload != null) {
+      try { envelope = JSON.parse(row.payload); } catch { /* pruned/legacy */ }
+    }
+    return { ok: true, participant: handle, found: true, message: {
+      key: { from: key.from, id: key.id },
+      seq: row.seq,
+      channel: row.channel,
+      thread: row.thread,
+      from: key.from,
+      to: recipients,
+      type: envelope?.type ?? null,
+      subject: envelope?.subject ?? null,
+      reply_to: envelope?.reply_to ?? null,
+      created: envelope?.created ??
+        new Date(row.received_at).toISOString(),
+      body_available: envelope !== null,
+    } };
+  }
+
+  // Send one envelope as the participant, through the same canonicalize /
+  // membership / turn-budget / rate-limit path as a websocket send.
+  async adapterSend(handle, msg) {
+    const enrolled = this.adapterEnrolled(handle);
+    if (!enrolled) return this.adapterDenied();
+    const result = await this.routeCore(handle, enrolled.identity_type, msg);
+    if (result.error) return { ok: false, error: result.error };
+    return { ok: true, participant: handle, receipt: result.receipt };
   }
 
   // -- channels ---------------------------------------------------------------
@@ -1549,3 +1696,35 @@ export default {
     return stub.fetch(request);
   },
 };
+
+// Service-binding entrypoint for owner-side adapters. Not routed: no
+// custom domain or workers.dev route reaches this class, only a service
+// binding that names it (binding entrypoint: "RelayAdapter"). The
+// dynamic-import base keeps this file importable under plain Node for the
+// test harness, where cloudflare:workers does not exist.
+let WorkerEntrypointBase;
+try {
+  ({ WorkerEntrypoint: WorkerEntrypointBase } =
+    await import("cloudflare:workers"));
+} catch {
+  WorkerEntrypointBase = class {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  };
+}
+
+export class RelayAdapter extends WorkerEntrypointBase {
+  stub() {
+    return this.env.RELAY.get(this.env.RELAY.idFromName("relay"));
+  }
+  async ping(participant) { return this.stub().adapterPing(participant); }
+  async inbox(participant) { return this.stub().adapterInbox(participant); }
+  async ack(participant, deliveries) {
+    return this.stub().adapterAck(participant, deliveries);
+  }
+  async lookup(participant, key) {
+    return this.stub().adapterLookup(participant, key);
+  }
+  async send(participant, message) {
+    return this.stub().adapterSend(participant, message);
+  }
+}

@@ -1,0 +1,26 @@
+# Example config for the m2d2a OAuth authorization Worker.
+# GOOGLE_CLIENT_SECRET is a Worker secret, set in the Cloudflare
+# dashboard or via `wrangler secret put` — never in this file.
+name = "m2d2a-auth"
+main = "authority.mjs"
+compatibility_date = "2026-12-20"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = false
+
+[vars]
+OAUTH_ISSUER = "https://auth.example.com"
+MCP_RESOURCE = "https://mcp.example.com/mcp"
+GOOGLE_CLIENT_ID = "REPLACE_WITH_GOOGLE_OAUTH_CLIENT_ID"
+GOOGLE_OWNER_EMAIL = "you@gmail.com"
+# Leave blank for the first sign-in (bootstrap shows your Google sub),
+# then pin it here and redeploy.
+OWNER_SUBJECT = ""
+PARTICIPANT_HANDLE = "you/your-agent"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "REPLACE_WITH_OAUTH_KV_NAMESPACE_ID"
