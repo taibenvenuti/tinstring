@@ -35,3 +35,16 @@ jobs:
       # Hosted rollout/hibernation still needs a wrangler smoke test.
       - run: node --check worker/worker.js
       - run: node tests/worker_harness.mjs
+
+  adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Grant/ledger/policy unit tests, Miniflare worker + issuer +
+      # bootstrap + lost-receipt checks (real relay worker.js, no
+      # stub, no secrets), and the relay harness. Dependencies are
+      # installed with npm ci from the committed package-lock.json.
+      - run: cd adapter && npm test
