@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r relay/requirements.txt -r client/requirements.txt
+      - run: python tests/test_e2e.py
+      - run: python tests/test_contract.py
+      - run: python tests/test_round2.py
+      - run: python tests/test_client.py
+      # Predecessor-upgrade retention (v0 + daaff4f schemas, reopened
+      # twice) lives in test_migration.py and worker_harness.mjs.
+      - run: python tests/test_migration.py
+      # Dot bridge pilot (isolated test relay, synthetic only;
+      # a bridge pass is not a Dot pass — see PILOT.md).
+      - run: python tests/test_bridge.py
+
+  worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Mock-DO harness (node:sqlite): no Cloudflare account or secrets.
+      # Hosted rollout/hibernation still needs a wrangler smoke test.
+      - run: node --check worker/worker.js
+      - run: node tests/worker_harness.mjs
