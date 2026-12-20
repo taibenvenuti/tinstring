@@ -47,8 +47,13 @@ Notes:
     transaction on startup; after a verified copy the old plaintext tables
     are dropped in the same transaction (back up first if you need an
     archive — the relay keeps none). An interrupted migration rolls back
-    with the old schema intact. Migrated channel labels do not become
-    rooms; create the channel to send to it again.
+    with the old schema intact. daaff4f-era stores (archive tables left
+    beside the current schema, text timestamps) are merged/normalized
+    idempotently; reopening never resets an ack time. Migrated channel
+    labels do not become rooms; create the channel to send to it again.
+  * Revocation is checked at the write boundary: the final
+    credential/membership guard runs inside the per-socket send lock,
+    immediately before the frame is written.
 """
 
 import asyncio
@@ -235,6 +240,31 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 
+def parse_epoch(value):
+    """Stored timestamp in any predecessor format -> epoch seconds.
+
+    Number, numeric string (epoch written into a TEXT column), or ISO
+    text. Idempotent: parsing the result again is a no-op, so reopening
+    never resets an ack time. Unparseable non-null values become 0.0
+    (acked at epoch) rather than "now": retention is never extended by
+    a format that cannot be read. None stays None (still pending).
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else 0.0
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(
+            text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
 class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
@@ -243,6 +273,12 @@ class Store:
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 self.db.execute(stmt)
+        # Predecessor (daaff4f) migrations could leave plaintext archive
+        # tables beside the current schema, and text-typed timestamps
+        # that retention comparisons cannot read. Merge/drop archives and
+        # normalize timestamps on every start; both are idempotent.
+        self._merge_archives()
+        self._normalize_timestamps()
         self.db.commit()
 
     def _migrate_legacy(self, _fail_after=None):
@@ -286,7 +322,8 @@ class Store:
                     "VALUES (?,?,?,?,?,?,?,?,?)",
                     (row["sender"], row["id"], row["channel"] or None,
                      envelope.get("thread"), "agent", env_json,
-                     sha256_hex(env_json), "{}", time.time()))
+                     sha256_hex(env_json), "{}",
+                     parse_epoch(row["created"]) or time.time()))
                 copied += 1
                 if _fail_after is not None and copied >= _fail_after:
                     raise RuntimeError("simulated interrupted migration")
@@ -304,14 +341,7 @@ class Store:
                 for d in self.db.execute(
                         "SELECT recipient, acked_at FROM deliveries_old_v0 "
                         "WHERE message_id=?", (row["id"],)).fetchall():
-                    acked = None
-                    if d["acked_at"]:
-                        try:
-                            acked = datetime.fromisoformat(
-                                str(d["acked_at"]).replace("Z", "+00:00")
-                            ).timestamp()
-                        except ValueError:
-                            acked = time.time()
+                    acked = parse_epoch(d["acked_at"])
                     self.db.execute(
                         "INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
                         (seq, d["recipient"], acked))
@@ -329,6 +359,205 @@ class Store:
             except sqlite3.Error:
                 pass
             raise
+
+    # -- predecessor archives / timestamp normalization -------------------
+    def _table_names(self):
+        return [r[0] for r in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")]
+
+    def _cols(self, table):
+        return [r[1] for r in
+                self.db.execute(f"PRAGMA table_info({table})")]
+
+    def _merge_delivery(self, seq, recipient, acked_at):
+        """Insert a delivery, keeping the earliest non-null ack."""
+        acked = parse_epoch(acked_at)
+        row = self.db.execute(
+            "SELECT acked_at FROM deliveries WHERE seq=? AND recipient=?",
+            (seq, recipient)).fetchone()
+        if row is None:
+            self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
+                            (seq, recipient, acked))
+        elif acked is not None and (row[0] is None
+                                    or acked < parse_epoch(row[0])):
+            self.db.execute(
+                "UPDATE deliveries SET acked_at=? WHERE seq=? AND recipient=?",
+                (acked, seq, recipient))
+
+    def _merge_archives(self):
+        """Merge+drop plaintext predecessor archives (v0 rename tables a
+        daaff4f-era migration already copied but left behind, and variants).
+
+        Rows already present are recognised by (sender,id) and not
+        duplicated; ack state keeps the earliest instant. Runs in one
+        transaction; with no archives it is a no-op, so reopening is safe.
+        """
+        names = self._table_names()
+        msg_archives = [n for n in names if n != "messages"
+                        and (n.startswith("messages_")
+                             or n.endswith("_messages"))
+                        and "payload" in self._cols(n)
+                        and "seq" not in self._cols(n)]
+        del_archives = [n for n in names if n != "deliveries"
+                        and (n.startswith("deliveries_")
+                             or n.endswith("_deliveries"))]
+        if not msg_archives and not del_archives:
+            return
+        legacy_deliveries = []
+        for name in del_archives:
+            if "message_id" in self._cols(name):
+                legacy_deliveries.extend(self.db.execute(
+                    f"SELECT * FROM {name}").fetchall())
+        by_message = {}
+        for d in legacy_deliveries:
+            by_message.setdefault(d["message_id"], []).append(d)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for name in msg_archives:
+                for row in self.db.execute(
+                        f"SELECT * FROM {name} ORDER BY rowid").fetchall():
+                    try:
+                        envelope = json.loads(row["payload"])
+                    except (ValueError, TypeError):
+                        envelope = {"id": row["id"], "from": row["sender"]}
+                    if not isinstance(envelope, dict):
+                        envelope = {"id": row["id"], "from": row["sender"]}
+                    env_json = canonical_json(envelope)
+                    dels = by_message.get(row["id"], [])
+                    recipients = sorted({d["recipient"] for d in dels})
+                    created = parse_epoch(row["created"]) \
+                        if "created" in row.keys() else None
+                    cur = self.db.execute(
+                        "INSERT OR IGNORE INTO messages (sender,id,channel,"
+                        "thread,sender_type,envelope,envelope_hash,receipt,"
+                        "created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (row["sender"], row["id"],
+                         row["channel"] or None
+                         if "channel" in row.keys() else None,
+                         envelope.get("thread"), "agent", env_json,
+                         sha256_hex(env_json), "{}", created or time.time()))
+                    if cur.rowcount:
+                        seq = cur.lastrowid
+                        receipt = {
+                            "kind": "sent",
+                            "key": {"from": row["sender"], "id": row["id"]},
+                            "from": row["sender"], "id": row["id"],
+                            "seq": seq, "recipients": recipients,
+                            "queued_for": [], "unknown": [],
+                            "not_members": [], "duplicate": False}
+                        self.db.execute(
+                            "UPDATE messages SET receipt=? WHERE seq=?",
+                            (json.dumps(receipt), seq))
+                    else:
+                        seq = self.db.execute(
+                            "SELECT seq FROM messages WHERE sender=? AND id=?",
+                            (row["sender"], row["id"])).fetchone()[0]
+                    for d in dels:
+                        self._merge_delivery(seq, d["recipient"],
+                                             d["acked_at"])
+            # Deliveries archives whose messages were already migrated:
+            # v0 ids were unique, so merge only when the id maps to
+            # exactly one current message.
+            for d in legacy_deliveries:
+                seqs = [r[0] for r in self.db.execute(
+                    "SELECT seq FROM messages WHERE id=?",
+                    (d["message_id"],))]
+                if len(seqs) == 1:
+                    self._merge_delivery(seqs[0], d["recipient"],
+                                         d["acked_at"])
+            for name in del_archives + msg_archives:
+                self.db.execute(f"DROP TABLE IF EXISTS {name}")
+            self.db.execute("COMMIT")
+        except Exception:
+            try:
+                self.db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _normalize_timestamps(self):
+        """Text-typed acked_at/created_at (predecessor builds) -> epoch.
+
+        A TEXT column stores numbers as text, and SQLite compares text
+        greater than any number, so retention cutoffs would never match.
+        Rebuild such tables with REAL columns, converting each value once
+        via parse_epoch; values already numeric are untouched, so
+        reopening any number of times never resets an ack time.
+        """
+        def col_type(table, column):
+            for r in self.db.execute(f"PRAGMA table_info({table})"):
+                if r[1] == column:
+                    return (r[2] or "").upper()
+            return ""
+        # deliveries.acked_at
+        if self._cols("deliveries") and \
+                "TEXT" in col_type("deliveries", "acked_at"):
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute(
+                    "ALTER TABLE deliveries RENAME TO deliveries_rebuild_tmp")
+                self.db.execute(
+                    "CREATE TABLE deliveries (seq INTEGER NOT NULL "
+                    "REFERENCES messages(seq), recipient TEXT NOT NULL, "
+                    "acked_at REAL, PRIMARY KEY (seq, recipient))")
+                for d in self.db.execute(
+                        "SELECT * FROM deliveries_rebuild_tmp").fetchall():
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
+                        (d["seq"], d["recipient"],
+                         parse_epoch(d["acked_at"])))
+                self.db.execute("DROP TABLE deliveries_rebuild_tmp")
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        else:
+            for d in self.db.execute(
+                    "SELECT seq, recipient, acked_at FROM deliveries "
+                    "WHERE acked_at IS NOT NULL "
+                    "AND typeof(acked_at)='text'").fetchall():
+                self.db.execute(
+                    "UPDATE deliveries SET acked_at=? "
+                    "WHERE seq=? AND recipient=?",
+                    (parse_epoch(d["acked_at"]), d["seq"], d["recipient"]))
+        # messages.created_at
+        if self._cols("messages") and \
+                "TEXT" in col_type("messages", "created_at"):
+            cols = self._cols("messages")
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute(
+                    "ALTER TABLE messages RENAME TO messages_rebuild_tmp")
+                for stmt in SCHEMA.split(";"):
+                    if "CREATE TABLE IF NOT EXISTS messages" in stmt:
+                        self.db.execute(stmt.replace(
+                            "CREATE TABLE IF NOT EXISTS messages",
+                            "CREATE TABLE messages"))
+                keep = [c for c in cols if c in (
+                    "seq", "sender", "id", "channel", "thread", "sender_type",
+                    "envelope", "envelope_hash", "receipt", "created_at",
+                    "pruned")]
+                for row in self.db.execute(
+                        "SELECT * FROM messages_rebuild_tmp").fetchall():
+                    values = [parse_epoch(row[c]) or 0.0
+                              if c == "created_at" else row[c]
+                              for c in keep]
+                    self.db.execute(
+                        f"INSERT OR IGNORE INTO messages "
+                        f"({','.join(keep)}) VALUES "
+                        f"({','.join('?' * len(keep))})", values)
+                self.db.execute("DROP TABLE messages_rebuild_tmp")
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        else:
+            for row in self.db.execute(
+                    "SELECT seq, created_at FROM messages "
+                    "WHERE typeof(created_at)='text'").fetchall():
+                self.db.execute(
+                    "UPDATE messages SET created_at=? WHERE seq=?",
+                    (parse_epoch(row["created_at"]) or 0.0, row["seq"]))
 
     # -- membership version / snapshot -------------------------------------
     def membership_version(self):
@@ -699,21 +928,53 @@ class Relay:
         self.pending_ttl_days = env_float("M2M_PENDING_TTL_DAYS", 30)
         self.tombstone_days = env_float("M2M_TOMBSTONE_DAYS", 90)
         self.buckets = {}       # handle -> [tokens, monotonic_ts]
+        self._revocation_outbox = []  # events from sync reload, drained async
 
     # -- helpers ----------------------------------------------------------
     def identity_type(self, handle):
         entry = self.participants.current.get(handle)
         return entry["identity_type"] if entry else None
 
-    async def send_json(self, ws, obj):
+    async def send_json(self, ws, obj, guard=None):
+        """Write one frame. If guard is given it is evaluated AFTER the
+        per-socket send lock is acquired, immediately before the write —
+        the final revocation/membership check at the write boundary. A
+        frame queued behind the lock while its recipient is revoked or
+        removed is withheld (returns False), never written."""
         lock = self.send_locks.setdefault(id(ws), asyncio.Lock())
         async with lock:
+            if guard is not None and not guard():
+                return False
             await asyncio.wait_for(ws.send(json.dumps(obj)), timeout=10)
+            return True
 
-    async def error(self, ws, code, detail, **extra):
+    def _send_guard(self, handle, ws, channel=None):
+        """Guard for send_json: reload enrolment, then require the socket's
+        attached credential to still match (and room membership, for room
+        mail). Evaluated inside the send lock by send_json."""
+        def guard():
+            self._reload_sync()
+            if self._revocation_outbox:
+                # Close/notify revoked sessions promptly, not on next frame.
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.reload_participants())
+                except RuntimeError:
+                    pass
+            if not self._credential_ok(handle, ws):
+                return False
+            if channel is not None and \
+                    self.store.member(channel, handle) is None:
+                return False
+            return True
+        return guard
+
+    async def error(self, ws, code, detail, handle=None, **extra):
         try:
+            guard = self._send_guard(handle, ws) if handle else None
             await self.send_json(ws, {"kind": "error", "code": code,
-                                      "detail": detail, **extra})
+                                      "detail": detail, **extra},
+                                 guard=guard)
         except Exception:
             pass
 
@@ -738,15 +999,20 @@ class Relay:
                 continue
             for ws in list(self.online.get(h) or ()):
                 if self._credential_ok(h, ws):
-                    targets.append(ws)
+                    targets.append((h, ws))
                 else:  # passive stale session: close, never push
                     try:
                         await ws.close(4403, "revoked")
                     except Exception:
                         pass
         if targets:
+            # Final check inside each socket's send lock (write boundary):
+            # a recipient revoked/removed while this frame waited behind
+            # the lock does not receive it.
             await asyncio.gather(
-                *(self.send_json(ws, obj) for ws in targets),
+                *(self.send_json(ws, obj,
+                                 guard=self._send_guard(h, ws, channel))
+                  for h, ws in targets),
                 return_exceptions=True)
 
     def snapshot(self, handle):
@@ -803,23 +1069,36 @@ class Relay:
                                   "by": by, **extra}, exclude=by)
 
     # -- revocation / retention -------------------------------------------
-    async def reload_participants(self):
+    def _reload_sync(self):
+        """Apply a participants-file change synchronously (safe to call
+        from a send guard inside the send lock): deprovisioning strips
+        memberships/queue in the store, revoked sockets leave `online`
+        immediately so no guard passes for them. Notifications/closes are
+        queued for reload_participants() to drain asynchronously."""
         change = self.participants.reload_if_changed()
         if not change:
             return
         removed, revoked = change
         for h in removed:  # deprovisioning: memberships/admin/queue gone
-            affected = self.store.deprovision(h)
-            for channel, remaining in affected:
-                await self.push(remaining, {
+            for channel, remaining in self.store.deprovision(h):
+                self._revocation_outbox.append(("channel_event", remaining, {
                     "kind": "channel_event", "channel": channel,
                     "event": "removed", "handle": h, "by": None,
-                    "reason": "deprovisioned"})
+                    "reason": "deprovisioned"}))
         for h in revoked:  # rotation (not removed) keeps memberships
             sockets = list(self.online.pop(h, ()))
             if sockets:
-                await self.push_presence(h, False)
-                for ws in sockets:
+                self._revocation_outbox.append(("presence_off", h, sockets))
+
+    async def reload_participants(self):
+        self._reload_sync()
+        while self._revocation_outbox:
+            kind, target, payload = self._revocation_outbox.pop(0)
+            if kind == "channel_event":
+                await self.push(target, payload)
+            else:  # presence_off: notify co-members, close stale sockets
+                await self.push_presence(target, False)
+                for ws in payload:
                     try:
                         await ws.close(4403, "revoked")
                     except Exception:
@@ -883,7 +1162,8 @@ class Relay:
                 "kind": "auth_ok", "protocol": 2, "handle": handle,
                 "identity_type": entry["identity_type"],
                 "queued": len(queued),
-                "snapshot": self.snapshot(handle)})
+                "snapshot": self.snapshot(handle)},
+                guard=self._send_guard(handle, ws))
             for item in queued:   # replay in seq order, rechecked per item
                 await self.reload_participants()
                 if not self._credential_ok(handle, ws):
@@ -892,9 +1172,13 @@ class Relay:
                 if item["channel"] is not None and self.store.member(
                         item["channel"], handle) is None:
                     continue  # removed from room: queued room mail withheld
-                await self.send_json(ws, {
+                sent = await self.send_json(ws, {
                     "kind": "message", "key": item["key"],
-                    "message": item["message"], "seq": item["seq"]})
+                    "message": item["message"], "seq": item["seq"]},
+                    guard=self._send_guard(handle, ws, item["channel"]))
+                if not sent:  # revoked/removed while queued behind lock
+                    await ws.close(4403, "revoked")
+                    return
             if not was_online:
                 await self.push_presence(handle, True)
             async for raw in ws:
@@ -924,20 +1208,21 @@ class Relay:
             raw = raw.decode("utf-8", "replace")
         if len(raw) > MAX_FRAME:
             await self.error(ws, "frame_too_large",
-                             f"frame exceeds {MAX_FRAME} chars")
+                             f"frame exceeds {MAX_FRAME} chars",
+                             handle=handle)
             return True
         try:
             frame = json.loads(raw)
         except (ValueError, TypeError):
-            await self.error(ws, "bad_json", "frame is not valid JSON")
+            await self.error(ws, "bad_json", "frame is not valid JSON", handle=handle)
             return True
         if not isinstance(frame, dict):
-            await self.error(ws, "bad_json", "frame must be an object")
+            await self.error(ws, "bad_json", "frame must be an object", handle=handle)
             return True
         kind = frame.get("kind")
         try:
             if kind == "ping":
-                await self.send_json(ws, {"kind": "pong"})
+                await self.send_json(ws, {"kind": "pong"}, guard=self._send_guard(handle, ws))
             elif kind == "ack":
                 self.do_ack(handle, frame)
             elif kind == "send":
@@ -948,12 +1233,14 @@ class Relay:
                 await self.channel_op(handle, ws, kind, frame)
             else:
                 await self.error(ws, "unknown_kind",
-                                 f"unknown frame kind: {kind!r}")
+                                 f"unknown frame kind: {kind!r}",
+                                 handle=handle)
         except Reject as rej:
-            await self.error(ws, rej.code, rej.detail, **rej.extra)
+            await self.error(ws, rej.code, rej.detail, handle=handle, **rej.extra)
         except Exception:  # wrong JSON types etc: protocol error, stay open
             await self.error(ws, "bad_message",
-                             "frame fields have invalid types")
+                             "frame fields have invalid types",
+                             handle=handle)
         return True
 
     def do_ack(self, handle, frame):
@@ -993,7 +1280,7 @@ class Relay:
                         sha256_hex(canonical_json(envelope)):
                     receipt = json.loads(existing["receipt"])
                     receipt["duplicate"] = True
-                    await self.send_json(ws, receipt)   # no new deliveries
+                    await self.send_json(ws, receipt, guard=self._send_guard(handle, ws))  # no new deliveries
                     return
                 raise Reject("id_conflict",
                              "id already used with a different envelope")
@@ -1034,7 +1321,8 @@ class Relay:
             "key": {"from": envelope["from"], "id": envelope["id"]},
             "message": envelope, "seq": seq},
             channel=envelope["channel"])
-        await self.send_json(ws, receipt)
+        await self.send_json(ws, receipt,
+                             guard=self._send_guard(handle, ws))
 
     def resolve_recipients(self, handle, envelope):
         """(recipients, unknown, not_members); raises Reject for bad rooms."""
@@ -1085,7 +1373,8 @@ class Relay:
     async def channel_op(self, handle, ws, kind, frame):
         async with self.lock:
             reply, events = self._channel_op_locked(handle, kind, frame)
-        await self.send_json(ws, reply)
+        await self.send_json(ws, reply,
+                             guard=self._send_guard(handle, ws))
         for channel, event, target, targets, extra in events:
             await self.channel_event(channel, event, target, handle, targets,
                                      **extra)

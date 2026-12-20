@@ -70,12 +70,13 @@ deduplicates by scoped key `(from, id)` in SQLite (WAL,
 `synchronous=FULL`), so redelivery after a crash is harmless and dedupe
 holds across processes — two senders may reuse an id. States are
 separate: `received_at` when stored; a durable notification queue
-(`pending → claimed → notified`, atomic single claim across processes,
-`notified_at` only after the print/`on_message(msg, key)` destination
-confirms, failure or crash redispatches with the same `from:id`
-idempotency key); `read_at` only via `mark-read`. Pending notifications
-dispatch on listener startup, including mail stored silently during
-`send`. Incoming mail can only notify — never auto-reply or act.
+(`pending → claimed → notified`, atomic single claim across processes;
+the `on_message(msg, key)` adapter returns `"confirmed"` only once the
+notice actually appears — `"queued"`/`"failed"` stay pending with
+backoff and retry on a listener timer while idle, independent of new
+mail; failure or crash redispatches with the same `from:id` idempotency
+key); `read_at` only via `mark-read`. Pending notifications dispatch on
+listener startup, including mail stored silently during `send`. Incoming mail can only notify — never auto-reply or act.
 The membership snapshot from `auth_ok`/`channel_list` is stored locally
 (`Inbox.snapshot()`). `channel_event`, `presence` and
 `delivery_expired` frames are printed by `listen`/`check`. Local mail

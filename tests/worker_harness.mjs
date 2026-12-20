@@ -140,6 +140,121 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
   pass("legacy upgrade preserves pending, drops old tables");
 }
 
+
+// ---- predecessor upgrades: v0 and daaff4f, reopened twice ---------------
+// Retention must hold on the actual upgrade path: a body acked 40 days ago
+// prunes after upgrade no matter how often the DO reopens, pending mail is
+// preserved, and no plaintext archive table remains.
+{
+  const DAY = 86400000, old = Date.now() - 40 * DAY;
+
+  // v0 schema, acked_at ISO text 40 days ago
+  {
+    const db = new DatabaseSync(":memory:");
+    const pending = message("tai/lodra", "alex/pepper", "v0 pending");
+    const acked = message("tai/lodra", "alex/pepper", "v0 acked old");
+    db.exec(`CREATE TABLE messages(id TEXT PRIMARY KEY, sender TEXT,
+               channel TEXT, payload TEXT, created TEXT);
+             CREATE TABLE deliveries(message_id TEXT, recipient TEXT,
+               acked_at TEXT)`);
+    for (const [m, ack] of [[pending, null],
+                            [acked, new Date(old).toISOString()]]) {
+      db.prepare("INSERT INTO messages VALUES (?,?,?,?,?)")
+        .run(m.id, "tai/lodra", null, JSON.stringify(m),
+             ack === null ? new Date().toISOString()
+                          : new Date(old).toISOString());
+      db.prepare("INSERT INTO deliveries VALUES (?,?,?)")
+        .run(m.id, "alex/pepper", ack);
+    }
+    let relay = new M2MRelay(mockCtx(db), makeEnv());
+    relay = new M2MRelay(mockCtx(db), makeEnv());  // reopen
+    const ackRow = db.prepare(
+      "SELECT acked_at, typeof(acked_at) t FROM deliveries d " +
+      "JOIN messages m ON m.seq=d.message_seq WHERE m.id=?").get(acked.id);
+    assert.equal(ackRow.t, "integer");
+    assert(Math.abs(ackRow.acked_at - old) < 1000,
+           `ack time preserved, got ${ackRow.acked_at} vs ${old}`);
+    await relay.prune();
+    assert.equal(db.prepare("SELECT payload FROM messages WHERE id=?")
+      .get(acked.id).payload, null, "40-day acked v0 body pruned");
+    assert(db.prepare("SELECT payload FROM messages WHERE id=?")
+      .get(pending.id).payload, "v0 pending preserved");
+    const tables = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table'").all()
+      .map((r) => r.name);
+    assert(!tables.some((t) => t.includes("legacy") || t.includes("old")),
+           `no archive remains: ${tables}`);
+    pass("v0 upgrade x2 reopen: 40d ack prunes, pending kept, no archive");
+  }
+
+  // daaff4f schema: current tables but deliveries.acked_at TEXT (epoch ms
+  // stored as numeric text), channels without agent_turn_budget, plus a
+  // plaintext archive the daaff4f migration left behind.
+  {
+    const db = new DatabaseSync(":memory:");
+    const pending = message("tai/lodra", "alex/pepper", "daaff pending");
+    const acked = message("tai/lodra", "alex/pepper", "daaff acked old");
+    db.exec(`
+      CREATE TABLE messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL,
+        sender TEXT NOT NULL, sender_identity TEXT NOT NULL DEFAULT 'agent',
+        channel TEXT, thread TEXT, payload TEXT, envelope_hash TEXT,
+        recipients TEXT NOT NULL DEFAULT '[]', receipt TEXT,
+        received_at INTEGER NOT NULL DEFAULT 0, UNIQUE (sender, id));
+      CREATE TABLE deliveries (
+        message_seq INTEGER NOT NULL, recipient TEXT NOT NULL,
+        acked_at TEXT, PRIMARY KEY (message_seq, recipient));
+      CREATE TABLE channels (channel TEXT PRIMARY KEY,
+        created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE messages_legacy_v0(id TEXT PRIMARY KEY, sender TEXT,
+        channel TEXT, payload TEXT, created TEXT);
+      CREATE TABLE deliveries_legacy_v0(message_id TEXT, recipient TEXT,
+        acked_at TEXT);`);
+    for (const [m, ack] of [[pending, null], [acked, String(old)]]) {
+      const seq = db.prepare(
+        "INSERT INTO messages (id,sender,channel,thread,payload,recipients," +
+        "received_at) VALUES (?,?,?,?,?,?,?)")
+        .run(m.id, "tai/lodra", null, m.thread, JSON.stringify(m),
+             '["alex/pepper"]', ack === null ? Date.now() : old)
+        .lastInsertRowid;
+      db.prepare("INSERT INTO deliveries VALUES (?,?,?)")
+        .run(seq, "alex/pepper", ack);
+      // plaintext archive copies left by the predecessor migration
+      db.prepare("INSERT INTO messages_legacy_v0 VALUES (?,?,?,?,?)")
+        .run(m.id, "tai/lodra", null, JSON.stringify(m),
+             new Date(old).toISOString());
+      db.prepare("INSERT INTO deliveries_legacy_v0 VALUES (?,?,?)")
+        .run(m.id, "alex/pepper",
+             ack === null ? null : new Date(old).toISOString());
+    }
+    let relay = new M2MRelay(mockCtx(db), makeEnv());
+    relay = new M2MRelay(mockCtx(db), makeEnv());  // reopen: no reset
+    relay = new M2MRelay(mockCtx(db), makeEnv());  // and again
+    const ackRow = db.prepare(
+      "SELECT acked_at, typeof(acked_at) t FROM deliveries d " +
+      "JOIN messages m ON m.seq=d.message_seq WHERE m.id=?").get(acked.id);
+    assert.equal(ackRow.t, "integer", "acked_at rebuilt as INTEGER");
+    assert.equal(ackRow.acked_at, old, "original ack instant preserved");
+    const colType = db.prepare("PRAGMA table_info(deliveries)").all()
+      .find((c) => c.name === "acked_at").type;
+    assert(/^INT/i.test(colType), `column type ${colType}`);
+    await relay.prune();
+    assert.equal(db.prepare("SELECT payload FROM messages WHERE id=?")
+      .get(acked.id).payload, null, "40-day acked daaff body pruned");
+    assert(db.prepare("SELECT payload FROM messages WHERE id=?")
+      .get(pending.id).payload, "daaff pending preserved");
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM messages").get().n, 2,
+                 "archive merge did not duplicate");
+    const tables = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table'").all()
+      .map((r) => r.name);
+    assert(!tables.some((t) => t.includes("legacy") || t.includes("old") ||
+                               t.includes("rebuild")),
+           `no archive remains: ${tables}`);
+    pass("daaff4f upgrade x3 reopen: ack preserved, prunes, no archive");
+  }
+}
+
 // ---- main matrix ----------------------------------------------------------
 const db = new DatabaseSync(":memory:");
 const ctx = mockCtx(db);

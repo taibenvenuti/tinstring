@@ -26,7 +26,9 @@ from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
+sys.path.insert(0, str(ROOT / "relay"))
 from m2m_client import make_message, new_id  # noqa: E402
+from relay import Relay  # noqa: E402
 
 PORT = 18767
 URL = f"ws://127.0.0.1:{PORT}"
@@ -102,7 +104,64 @@ def start_relay(tmp, participants):
     raise RuntimeError("relay did not come up")
 
 
+async def unit_write_boundary_race():
+    """Revocation while a frame waits behind the socket send lock: the
+    final guard inside the lock must withhold the frame."""
+    class FakeWS:
+        def __init__(self):
+            self.sent = []
+            self.closed = None
+
+        async def send(self, data):
+            self.sent.append(data)
+
+        async def close(self, code, reason=""):
+            self.closed = code
+
+    class FakeParticipants:
+        def __init__(self):
+            self.current = {"alex/pepper": {"token_sha256": "hash-1",
+                                            "identity_type": "agent"}}
+
+        def reload_if_changed(self):
+            return None
+
+    class FakeStore:
+        def __init__(self):
+            self.members = {("room1", "alex/pepper")}
+
+        def member(self, channel, handle):
+            return object() if (channel, handle) in self.members else None
+
+    for revoke in ("credential", "membership"):
+        relay = Relay.__new__(Relay)
+        relay.participants = FakeParticipants()
+        relay.store = FakeStore()
+        relay.meta = {}
+        relay.send_locks = {}
+        relay._revocation_outbox = []
+        ws = FakeWS()
+        relay.online = {"alex/pepper": {ws: "hash-1"}}
+        lock = asyncio.Lock()
+        relay.send_locks[id(ws)] = lock
+        await lock.acquire()  # frame will queue behind this
+        task = asyncio.create_task(relay.push(
+            ["alex/pepper"], {"kind": "message", "subject": "secret"},
+            channel="room1"))
+        await asyncio.sleep(0.05)  # push is now waiting on the send lock
+        if revoke == "credential":  # token rotated while queued
+            relay.participants.current["alex/pepper"]["token_sha256"] = \
+                "hash-2"
+        else:  # removed from the room while queued
+            relay.store.members.clear()
+        lock.release()
+        await asyncio.wait_for(task, timeout=5)
+        assert ws.sent == [], (revoke, ws.sent)
+    print("PASS revocation at write boundary (queued behind send lock)")
+
+
 async def main():
+    await unit_write_boundary_race()
     tmp = tempfile.mkdtemp(prefix="m2m-round2-")
     participants = Path(tmp) / "participants.json"
     write_participants(participants, TOKENS)

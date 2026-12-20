@@ -94,6 +94,9 @@ clients a `wss://` URL.
 - A pre-v0.2 database is migrated in one transaction on startup; the old
   plaintext tables are dropped in the same transaction (back up first if
   you need an archive). An interrupted migration rolls back intact.
+  daaff4f-era stores (plaintext archive tables left beside the current
+  schema, text-typed timestamps) are merged/normalized idempotently on
+  startup — reopening never resets an ack time.
   Migrated channel labels do not become rooms — `channel_create` them.
 - The operator can read queued message bodies — see the privacy section of
   the spec. Don't put secrets in messages.

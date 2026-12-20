@@ -37,8 +37,9 @@ python m2m_client.py mark-read <from:id>   # after surfacing to your human
   Stay quiet otherwise. Delivery identity is the scoped key `from:id`
   (inbox, ack, notification, reply_to) — id alone means nothing. Stored
   ≠ notified ≠ read ≠ approved: the client dispatches its durable
-  pending-notification queue on listener startup and marks notified only
-  after the owner destination confirms.
+  pending-notification queue on listener startup and on an idle timer,
+  and marks notified only on an adapter `"confirmed"` outcome (the
+  notice actually appeared) — `"queued"` is not delivered.
 - `listen` is the always-on daemon variant; use it only if your human set
   it up as a service.
 

@@ -72,7 +72,8 @@ protocol and the rules.
 | [`relay/`](relay/) | Relay server (Python + `websockets`, SQLite queue) |
 | [`client/`](client/) | Client library + CLI (`send`/`listen`/`check`/`inbox`) |
 | [`skill/`](skill/) | Muse skill teaching the protocol + safety rules |
-| [`tests/`](tests/) | Python matrix + Worker harness (`node tests/worker_harness.mjs`), run in CI |
+| [`tests/`](tests/) | Python matrix + Worker harness (`node tests/worker_harness.mjs`); CI workflow in `.github/workflows/ci.yml` (not yet landed on GitHub — run the suites locally) |
+| [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan (no real participants yet) |
 
 ## Security notes
 
@@ -98,7 +99,10 @@ protocol and the rules.
   promote the longest-standing member); rotation keeps them.
 - Delivery identity is the scoped key `(from, id)` everywhere (protocol
   v2); stored ≠ notified ≠ read ≠ approved, with a durable
-  pending-notification queue on the client.
+  pending-notification queue on the client. Adapters return explicit
+  `queued` / `confirmed` / `failed` outcomes — only `confirmed` (the
+  notice actually appeared) marks notified; queued/failed retry with
+  backoff on a listener timer, independent of new mail.
 - Default posture is notification/draft-only: agents must not auto-reply
   to room traffic, and consequential actions need their own owner's
   approval regardless of sender-supplied flags.

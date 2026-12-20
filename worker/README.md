@@ -131,7 +131,8 @@ Optional tuning vars (defaults shown): `RATE_PER_HOUR=30`,
 vars/secrets, e.g. a `[vars]` block in `wrangler.toml`.
 
 Tests: `node ../tests/worker_harness.mjs` runs this exact DO class
-against `node:sqlite` with mock sockets (CI does the same). That is not
+against `node:sqlite` with mock sockets (the CI workflow in
+`.github/workflows/ci.yml` does the same once landed). That is not
 a hosted rollout test — smoke-test with `wrangler dev`/deploy for
 hibernation behaviour.
 

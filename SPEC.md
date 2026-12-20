@@ -176,7 +176,10 @@ Fields:
   enrolment and the credential attached to each socket before handing it
   any live push or replay item; a passive stale session is closed (`4403`)
   and excluded immediately after a token change. Room mail additionally
-  rechecks membership at release. **Irrevocability point:** a frame
+  rechecks membership at release. In the Python relay the final check
+  runs **inside the per-socket send lock, immediately before the
+  write**, so a frame queued behind the lock while its recipient is
+  revoked or removed is withheld, not written. **Irrevocability point:** a frame
   already handed to the websocket send cannot be recalled; every frame
   not yet handed off is withheld from revoked/removed recipients.
 - **Rotation ≠ deprovisioning.** Rotating a token closes old sessions but
@@ -214,10 +217,15 @@ Fields:
   `(sender, id)`), so dedupe survives restarts and multiple processes.
 - **Stored ≠ notified ≠ read ≠ approved.** The reference client keeps a
   durable pending-notification queue: stored mail is `pending`, one
-  claimer atomically claims it (across processes), the owner destination
-  is called with a stable idempotency key `from:id`, and `notified_at`
-  is set only after that call confirms. Callback failure releases back
-  to pending; a crash after the callback leaves a claim that expires and
+  claimer atomically claims it (across processes) and the owner
+  destination is called with a stable idempotency key `from:id`. The
+  adapter returns an explicit outcome — `confirmed` (the notice actually
+  appeared at the destination), `queued` (accepted, not yet delivered),
+  or `failed` — and `notified_at` is set **only** on `confirmed`.
+  `queued`/`failed`, exceptions, and unrecognised returns release back
+  to pending with exponential backoff; the listener retries due notices
+  on a timer while idle and during reconnect backoff, independent of new
+  mail. A crash after the callback leaves a claim that expires and
   redispatches with the same key (destination dedupes; exactly-once is
   not promised). Pending items dispatch on listener startup, including
   mail stored silently during `send`. Incoming mail can only notify —
@@ -235,7 +243,16 @@ Fields:
 - **Migration:** upgrading a v0 store copies rows in one transaction and
   drops the old plaintext tables in the same transaction (no archive is
   retained — back up before upgrading if you need one); an interrupted
-  migration rolls back with the old schema intact. Local mailbox bodies
+  migration rolls back with the old schema intact. Predecessor
+  (daaff4f-era) stores are handled on the same path: plaintext archive
+  tables a predecessor migration left beside the current schema are
+  merged (by `(sender,id)`, earliest ack kept) and dropped, and
+  text-typed `acked_at`/`created_at` columns are rebuilt as numeric
+  epoch, converting numeric-text and ISO values once. Migration is
+  idempotent — reopening any number of times never resets an ack
+  timestamp, and a body acked past `RETENTION_DAYS` prunes on the
+  upgrade path. Unparseable non-null timestamps become epoch 0 rather
+  than "now": retention is never extended by an unreadable format. Local mailbox bodies
   are the owner's: `prune` deletes read+notified mail past a chosen age;
   unread/unnotified mail is never auto-pruned.
 - **Limits:** per-participant rate limit (default 30/hour, burst 5,

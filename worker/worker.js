@@ -204,6 +204,23 @@ function canonicalize(msg, handle) {
   };
 }
 
+// Parse a stored timestamp in any predecessor format to epoch ms:
+// number, numeric string (epoch ms written into a TEXT column by the
+// daaff4f build), or ISO text. Idempotent: parsing the result again is a
+// no-op, so reopening never resets an ack time. Unparseable non-null
+// values become 0 (acked at epoch) rather than "now" — retention must
+// never be extended by a format it cannot read.
+function parseEpochMs(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? Math.trunc(value) : 0;
+  }
+  const s = String(value).trim();
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Math.trunc(Number(s));
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export class M2MRelay {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -226,6 +243,21 @@ export class M2MRelay {
   tableCols(name) {
     return this.sql.exec(`PRAGMA table_info(${name})`).toArray()
       .map((r) => r.name);
+  }
+
+  tableInfo(name) {
+    return this.sql.exec(`PRAGMA table_info(${name})`).toArray();
+  }
+
+  // Plaintext predecessor/archive tables left by any earlier build
+  // (v0 rename, daaff4f migration archive, timestamped variants).
+  legacyTables(prefix) {
+    return this.sql.exec(
+      "SELECT name FROM sqlite_master WHERE type='table'").toArray()
+      .map((r) => r.name)
+      .filter((n) => n !== prefix &&
+        (n.startsWith(`${prefix}_legacy`) || n.startsWith(`${prefix}_old`)))
+      .sort();
   }
 
   tableExists(name) {
@@ -299,7 +331,7 @@ export class M2MRelay {
     if (msgCols.length && !msgCols.includes("seq")) {
       // Legacy v0 schema: messages(id PK, sender, channel, payload, created)
       // + deliveries(message_id, recipient, acked_at). Move aside, create
-      // the new tables, then copy rows over.
+      // the new tables, then copy rows over and drop the plaintext originals.
       const legacyMsg = this.tableExists("messages_legacy_v0")
         ? `messages_legacy_v0_${Date.now()}` : "messages_legacy_v0";
       this.sql.exec(`ALTER TABLE messages RENAME TO ${legacyMsg}`);
@@ -311,34 +343,144 @@ export class M2MRelay {
         this.sql.exec(`ALTER TABLE deliveries RENAME TO ${legacyDel}`);
       }
       this.createCoreTables();
-      this.migrateLegacy(legacyMsg);
+      this.ensureChannelBudgetColumn();
+      this.migrateLegacyArchives();
       this.normalizeAckedAt();
       return;
     }
+    // Current/daaff4f schema. A deliveries table still keyed by message_id
+    // is a predecessor archive: move it aside so core tables can be created,
+    // then merge it below.
     const delCols = this.tableExists("deliveries")
       ? this.tableCols("deliveries") : [];
-    if (delCols.includes("message_id") && !this.tableExists("deliveries_legacy_v0")) {
-      this.sql.exec("ALTER TABLE deliveries RENAME TO deliveries_legacy_v0");
+    if (delCols.includes("message_id")) {
+      const legacyDel = this.tableExists("deliveries_legacy_v0")
+        ? `deliveries_legacy_v0_${Date.now()}` : "deliveries_legacy_v0";
+      this.sql.exec(`ALTER TABLE deliveries RENAME TO ${legacyDel}`);
     }
     this.createCoreTables();
+    this.ensureChannelBudgetColumn();
+    // Rebuild a TEXT acked_at column (daaff4f) as INTEGER, preserving the
+    // original ack instant; then merge/drop any plaintext archives a
+    // predecessor migration left behind. Both steps are idempotent:
+    // reopening any number of times changes nothing further.
+    this.rebuildDeliveriesIfTextAcked();
+    this.migrateLegacyArchives();
     this.normalizeAckedAt();
-    // Resume a migration interrupted after the new tables were created.
-    if (this.tableExists("messages_legacy_v0")) {
-      this.migrateLegacy("messages_legacy_v0");
+  }
+
+  // daaff4f created deliveries.acked_at as TEXT: epoch-ms integers written
+  // by later builds were stored as numeric text, and re-parsing that text
+  // as a date failed, resetting ack times to "now" on every reopen.
+  // Rebuild the table with an INTEGER column, converting each value once
+  // (numeric text -> that epoch, ISO text -> its epoch, null stays null).
+  rebuildDeliveriesIfTextAcked() {
+    // Resume an interrupted rebuild: tmp holds the only copy.
+    if (!this.tableExists("deliveries") &&
+        this.tableExists("deliveries_rebuild_tmp")) {
+      this.sql.exec("ALTER TABLE deliveries_rebuild_tmp RENAME TO deliveries");
+    }
+    if (!this.tableExists("deliveries")) return;
+    const acked = this.tableInfo("deliveries")
+      .find((c) => c.name === "acked_at");
+    if (acked && /^INT/i.test(acked.type ?? "")) {
+      // Already rebuilt; merge+drop a leftover tmp from an interruption
+      // after the copy, preserving the earliest ack per delivery.
+      if (this.tableExists("deliveries_rebuild_tmp")) {
+        for (const d of this.sql.exec(
+            "SELECT * FROM deliveries_rebuild_tmp").toArray()) {
+          this.mergeDelivery(d.message_seq, d.recipient, d.acked_at);
+        }
+        this.sql.exec("DROP TABLE deliveries_rebuild_tmp");
+      }
+      return;
+    }
+    this.sql.exec("ALTER TABLE deliveries RENAME TO deliveries_rebuild_tmp");
+    this.sql.exec(`
+      CREATE TABLE deliveries (
+        message_seq INTEGER NOT NULL REFERENCES messages(seq),
+        recipient TEXT NOT NULL,
+        acked_at INTEGER,
+        PRIMARY KEY (message_seq, recipient)
+      );
+      CREATE INDEX IF NOT EXISTS idx_deliveries_recipient
+        ON deliveries (recipient, acked_at);`);
+    for (const d of this.sql.exec(
+        "SELECT * FROM deliveries_rebuild_tmp").toArray()) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO deliveries (message_seq, recipient, acked_at)
+         VALUES (?, ?, ?)`,
+        d.message_seq, d.recipient, parseEpochMs(d.acked_at));
+    }
+    this.sql.exec("DROP TABLE deliveries_rebuild_tmp");
+  }
+
+  // Insert a delivery, or keep the earliest non-null ack if it exists.
+  mergeDelivery(seq, recipient, ackedAt) {
+    const acked = parseEpochMs(ackedAt);
+    const existing = this.sql.exec(
+      "SELECT acked_at FROM deliveries WHERE message_seq=? AND recipient=?",
+      seq, recipient).toArray()[0];
+    if (!existing) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO deliveries (message_seq, recipient, acked_at)
+         VALUES (?, ?, ?)`, seq, recipient, acked);
+    } else if (acked !== null &&
+               (existing.acked_at === null ||
+                acked < parseEpochMs(existing.acked_at))) {
+      this.sql.exec(
+        "UPDATE deliveries SET acked_at=? WHERE message_seq=? AND recipient=?",
+        acked, seq, recipient);
     }
   }
 
-  migrateLegacy(legacyMsgTable) {
-    try {
-      const legacyDeliveries = this.tableExists("deliveries_legacy_v0")
-        ? this.sql.exec("SELECT * FROM deliveries_legacy_v0").toArray() : [];
-      const byMessage = new Map();
-      for (const d of legacyDeliveries) {
-        if (!byMessage.has(d.message_id)) byMessage.set(d.message_id, []);
-        byMessage.get(d.message_id).push(d);
+  // Merge every plaintext predecessor archive into the current tables
+  // (rows a predecessor already copied are recognised by (sender,id) and
+  // not duplicated; ack times keep the earliest), then drop the archives.
+  // Safe to run on every start: with no archives it is a no-op.
+  migrateLegacyArchives() {
+    const msgArchives = this.legacyTables("messages")
+      .filter((n) => { const c = this.tableCols(n);
+        return c.includes("payload") && c.includes("sender") &&
+          !c.includes("seq"); });
+    const delArchives = this.legacyTables("deliveries");
+    if (!msgArchives.length && !delArchives.length) return;
+    const legacyDeliveries = [];
+    for (const name of delArchives) {
+      for (const d of this.sql.exec(`SELECT * FROM ${name}`).toArray()) {
+        legacyDeliveries.push(d);
       }
+    }
+    const byMessage = new Map();
+    for (const d of legacyDeliveries) {
+      if (d.message_id === undefined) continue;
+      if (!byMessage.has(d.message_id)) byMessage.set(d.message_id, []);
+      byMessage.get(d.message_id).push(d);
+    }
+    try {
+      for (const name of msgArchives) {
+        this.migrateLegacy(name, byMessage);
+      }
+      // Deliveries archives whose messages were already migrated: map by
+      // message id (unique in the v0 schema) and merge ack state.
+      for (const d of legacyDeliveries) {
+        if (d.message_id === undefined) continue;
+        const row = this.sql.exec(
+          "SELECT seq FROM messages WHERE id=?", d.message_id).toArray()[0];
+        if (row) this.mergeDelivery(row.seq, d.recipient, d.acked_at);
+      }
+      for (const name of delArchives) {
+        this.sql.exec(`DROP TABLE IF EXISTS ${name}`);
+      }
+    } catch (e) {
+      console.error("m2m legacy archive migration failed", e);
+    }
+  }
+
+  migrateLegacy(legacyMsgTable, byMessage = new Map()) {
+    try {
       const rows = this.sql.exec(
-        `SELECT * FROM ${legacyMsgTable} ORDER BY created, id`).toArray();
+        `SELECT * FROM ${legacyMsgTable} ORDER BY rowid`).toArray();
       const seqByLegacyId = new Map();
       for (const row of rows) {
         const dels = byMessage.get(row.id) ?? [];
@@ -363,7 +505,7 @@ export class M2MRelay {
             row.id, row.sender,
             typeof row.channel === "string" && row.channel ? row.channel : null,
             thread, row.payload, JSON.stringify(recipients),
-            Date.parse(row.created) || Date.now());
+            parseEpochMs(row.created) ?? Date.now());
           seq = this.sql.exec("SELECT last_insert_rowid() AS seq")
             .toArray()[0].seq;
         }
@@ -373,22 +515,20 @@ export class M2MRelay {
             kind: "sent", key: { from: row.sender, id: row.id },
             from: row.sender, id: row.id, seq, recipients,
             queued_for: recipients.filter((r) =>
-              dels.some((d) => d.recipient === r && !d.acked_at)),
+              dels.some((d) => d.recipient === r &&
+                parseEpochMs(d.acked_at) === null)),
             unknown: [], not_members: [], duplicate: false,
           };
           this.sql.exec("UPDATE messages SET receipt=? WHERE seq=?",
             JSON.stringify(receipt), seq);
         }
         for (const d of dels) {
-          this.sql.exec(
-            `INSERT OR IGNORE INTO deliveries (message_seq, recipient, acked_at)
-             VALUES (?, ?, ?)`, seq, d.recipient,
-            d.acked_at ? (Date.parse(d.acked_at) || Date.now()) : null);
+          this.mergeDelivery(seq, d.recipient, d.acked_at);
         }
       }
-      // deliveries_legacy_v0's FK points at the renamed legacy messages
-      // table, so it must be dropped first.
-      this.sql.exec("DROP TABLE IF EXISTS deliveries_legacy_v0");
+      // Archive deliveries tables are dropped by migrateLegacyArchives
+      // after every archive is merged; drop this messages archive now
+      // that its rows are copied (verified by (sender,id) above).
       this.sql.exec(`DROP TABLE IF EXISTS ${legacyMsgTable}`);
     } catch (e) {
       // Leave legacy tables in place; retried on next DO start. New sends
@@ -397,18 +537,27 @@ export class M2MRelay {
     }
   }
 
-  // acked_at was ISO text in earlier builds; normalize to epoch ms so
-  // final-ack retention compares identically to the Python relay.
+  // Normalize any remaining text acked_at values (ISO or numeric) to
+  // epoch ms in place. parseEpochMs is idempotent, so this never resets
+  // an ack time no matter how often the DO reopens.
   normalizeAckedAt() {
     try {
       const rows = this.sql.exec(
         "SELECT message_seq, recipient, acked_at FROM deliveries " +
         "WHERE acked_at IS NOT NULL AND typeof(acked_at)='text'").toArray();
       for (const r of rows) {
-        const ms = Date.parse(r.acked_at);
         this.sql.exec(
           "UPDATE deliveries SET acked_at=? WHERE message_seq=? AND recipient=?",
-          Number.isFinite(ms) ? ms : Date.now(), r.message_seq, r.recipient);
+          parseEpochMs(r.acked_at), r.message_seq, r.recipient);
+      }
+      // received_at likewise: numeric/ISO text from predecessor builds.
+      const msgs = this.sql.exec(
+        "SELECT seq, received_at FROM messages " +
+        "WHERE typeof(received_at)='text'").toArray();
+      for (const r of msgs) {
+        this.sql.exec(
+          "UPDATE messages SET received_at=? WHERE seq=?",
+          parseEpochMs(r.received_at) ?? 0, r.seq);
       }
     } catch { /* retried next start */ }
   }

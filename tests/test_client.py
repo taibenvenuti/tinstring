@@ -3,12 +3,15 @@
 
 Covers: (sender,id) identity, durable pending notifications dispatched on
 startup, atomic single-claim across inbox instances, callback failure
-releases to pending, notified only after confirm, stale-claim redispatch
-with same idempotency key, v1 inbox migration, local prune.
+releases to pending, explicit queued/confirmed/failed adapter outcomes
+(queued is NOT notified), backoff, idle listener retry without new mail,
+stale-claim redispatch with same idempotency key, v1 inbox migration,
+local prune.
 
 Run:  python tests/test_client.py
 """
 
+import asyncio
 import json
 import sqlite3
 import sys
@@ -18,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
+import m2m_client  # noqa: E402
 from m2m_client import Inbox, make_message, new_id  # noqa: E402
 
 CFG = {"handle": "alex/pepper"}
@@ -70,12 +74,107 @@ def main():
     def boom(m, key):
         raise RuntimeError("owner destination down")
 
-    assert box.dispatch_notifications(boom) == 0
+    assert box.dispatch_notifications(boom, retry_base_seconds=0) == 0
     st = box.state({"from": "tai/lodra", "id": m2["id"]})
     assert st["notify_state"] == "pending" and st["notified_at"] is None
     assert st["notify_attempts"] == 1
     assert box.dispatch_notifications(lambda m, k: None) == 1
     print("PASS callback failure releases to pending")
+
+    # explicit outcomes: "queued, not delivered" must NOT mark notified;
+    # backoff holds it, then a confirmed outcome marks exactly once
+    mq = msg("tai/lodra", subject="queued first")
+    box.append(mq)
+    outcomes = iter(["queued, not delivered", {"status": "confirmed"}])
+    calls = []
+
+    def adapter(m, key):
+        calls.append(key)
+        return next(outcomes)
+
+    assert box.dispatch_notifications(adapter,
+                                      retry_base_seconds=0.05) == 0
+    st = box.state({"from": "tai/lodra", "id": mq["id"]})
+    assert st["notify_state"] == "pending" and st["notified_at"] is None
+    assert st["notify_last_outcome"] == "queued", st
+    # backoff: immediate redispatch does not call the adapter again
+    assert box.dispatch_notifications(adapter,
+                                      retry_base_seconds=0.05) == 0
+    assert len(calls) == 1
+    time.sleep(0.08)
+    assert box.dispatch_notifications(adapter,
+                                      retry_base_seconds=0.05) == 1
+    st = box.state({"from": "tai/lodra", "id": mq["id"]})
+    assert st["notify_state"] == "notified"
+    assert st["notify_last_outcome"] == "confirmed"
+    assert calls == [f"tai/lodra:{mq['id']}"] * 2  # same idempotency key
+    assert box.dispatch_notifications(adapter) == 0  # no second notice
+    print("PASS queued outcome not notified; backoff; confirmed once")
+
+    # failed / unrecognised outcomes also stay pending
+    mf = msg("tai/lodra", subject="failed first")
+    box.append(mf)
+    assert box.dispatch_notifications(lambda m, k: "failed",
+                                      retry_base_seconds=0) == 0
+    assert box.state({"from": "tai/lodra", "id": mf["id"]})[
+        "notify_last_outcome"] == "failed"
+    assert box.dispatch_notifications(lambda m, k: "whatever",
+                                      retry_base_seconds=0) == 0
+    st = box.state({"from": "tai/lodra", "id": mf["id"]})
+    assert st["notify_state"] == "pending" and st["notified_at"] is None
+    assert box.dispatch_notifications(lambda m, k: "confirmed") == 1
+    print("PASS failed/unrecognised outcomes stay pending")
+
+    # async adapter + idle listener retry without new mail: first outcome
+    # queued, listener timer redispatches and confirms exactly once
+    idle_path = str(Path(tmp) / "idle.db")
+    idle_box = Inbox(idle_path)
+    mi = msg("tai/lodra", subject="idle retry")
+    idle_box.append(mi)
+    idle_box.close()
+    seen_outcomes = []
+
+    async def async_adapter(m, key):
+        seen_outcomes.append(key)
+        return "queued" if len(seen_outcomes) == 1 else "confirmed"
+
+    class FakeWS:
+        async def recv(self):
+            await asyncio.sleep(3600)
+
+        async def close(self):
+            pass
+
+    async def fake_authed(cfg):
+        return FakeWS(), 0, {"kind": "auth_ok", "queued": 0}
+
+    async def run_idle():
+        orig = m2m_client._authed_ws
+        m2m_client._authed_ws = fake_authed
+        try:
+            task = asyncio.create_task(m2m_client.listen(
+                {"relay_url": "ws://127.0.0.1:8765", "handle": "alex/pepper",
+                 "token": "x", "inbox_db": idle_path},
+                on_message=async_adapter, notify_retry_seconds=0.05))
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                st = Inbox(idle_path).state(
+                    {"from": "tai/lodra", "id": mi["id"]})
+                if st["notify_state"] == "notified":
+                    break
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            return st
+        finally:
+            m2m_client._authed_ws = orig
+
+    st = asyncio.run(run_idle())
+    assert st["notify_state"] == "notified", st
+    assert seen_outcomes == [f"tai/lodra:{mi['id']}"] * 2, seen_outcomes
+    print("PASS idle listener retry confirms exactly once (async adapter)")
 
     # atomic claim: two instances, only one claims each notification
     for i in range(5):

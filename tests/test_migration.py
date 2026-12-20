@@ -3,6 +3,9 @@
 
 - v0 schema (messages keyed by id) migrates: pending delivery preserved,
   acked delivery not replayed, old plaintext tables dropped.
+- Predecessor upgrade paths (v0 and daaff4f), reopened twice: a body
+  acked 40 days ago prunes, pending is preserved, no plaintext archive
+  remains, ack timestamps never reset.
 - Interrupted migration rolls back with the old schema intact.
 - Retention: pending TTL expiry, final-ack body prune (+ delivery
   metadata), tombstone expiry.
@@ -80,6 +83,107 @@ def main():
     assert "messages_old_v0" not in tables(path)
     assert "deliveries_old_v0" not in tables(path)
     print("PASS migration preserves pending, drops plaintext old tables")
+
+    # predecessor upgrade: v0 with a 40-day-old ack, reopened twice
+    old = time.time() - 40 * 86400
+    v0path = str(Path(tmp) / "v0-old.db")
+    pend = make_message({"handle": "tai/lodra"}, "alex/pepper", None,
+                        "task", "v0 pending", "body")
+    ackd = make_message({"handle": "tai/lodra"}, "alex/pepper", None,
+                        "fyi", "v0 acked old", "body")
+    with sqlite3.connect(v0path) as db:
+        db.execute("CREATE TABLE messages(id TEXT PRIMARY KEY, sender TEXT,"
+                   " channel TEXT, payload TEXT, created TEXT)")
+        db.execute("CREATE TABLE deliveries(message_id TEXT,"
+                   " recipient TEXT, acked_at TEXT)")
+        for m, acked_at, created in [
+                (pend, None, time.time()),
+                (ackd, old, old)]:
+            from datetime import datetime, timezone
+            iso = lambda t: datetime.fromtimestamp(
+                t, timezone.utc).isoformat()
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?)",
+                       (m["id"], "tai/lodra", None, json.dumps(m), iso(created)))
+            db.execute("INSERT INTO deliveries VALUES (?,?,?)",
+                       (m["id"], "alex/pepper",
+                        iso(acked_at) if acked_at else None))
+    store = Store(v0path)
+    store = Store(v0path)  # reopen: ack time must not reset
+    row = store.db.execute(
+        "SELECT acked_at FROM deliveries d JOIN messages m ON m.seq=d.seq "
+        "WHERE m.id=?", (ackd["id"],)).fetchone()
+    assert abs(row[0] - old) < 1, row
+    store.prune(30, pending_ttl_days=30, tombstone_days=90)
+    assert store.find("tai/lodra", ackd["id"])["envelope"] is None
+    assert [q["key"]["id"] for q in store.queued_for("alex/pepper")] == \
+        [pend["id"]]
+    assert not [t for t in tables(v0path)
+                if "old" in t or "legacy" in t or "rebuild" in t]
+    print("PASS v0 upgrade x2 reopen: 40d ack prunes, pending kept, "
+          "no archive")
+
+    # predecessor upgrade: daaff4f schema — current tables, text-typed
+    # acked_at (epoch stored as text), plaintext archive left behind
+    dpath = str(Path(tmp) / "daaff.db")
+    pend = make_message({"handle": "tai/lodra"}, "alex/pepper", None,
+                        "task", "daaff pending", "body")
+    ackd = make_message({"handle": "tai/lodra"}, "alex/pepper", None,
+                        "fyi", "daaff acked old", "body")
+    with sqlite3.connect(dpath) as db:
+        db.execute("""CREATE TABLE messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
+            id TEXT NOT NULL, channel TEXT, thread TEXT,
+            sender_type TEXT NOT NULL DEFAULT 'agent', envelope TEXT,
+            envelope_hash TEXT NOT NULL, receipt TEXT NOT NULL,
+            created_at REAL NOT NULL, pruned INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (sender, id))""")
+        db.execute("""CREATE TABLE deliveries (
+            seq INTEGER NOT NULL, recipient TEXT NOT NULL,
+            acked_at TEXT, PRIMARY KEY (seq, recipient))""")
+        db.execute("CREATE TABLE messages_old_v0(id TEXT PRIMARY KEY,"
+                   " sender TEXT, channel TEXT, payload TEXT, created TEXT)")
+        db.execute("CREATE TABLE deliveries_old_v0(message_id TEXT,"
+                   " recipient TEXT, acked_at TEXT)")
+        for m, acked_at, created in [(pend, None, time.time()),
+                                     (ackd, str(old), old)]:
+            cur = db.execute(
+                "INSERT INTO messages (sender,id,channel,thread,sender_type,"
+                "envelope,envelope_hash,receipt,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("tai/lodra", m["id"], None, m["thread"], "agent",
+                 json.dumps(m), "x", "{}", created))
+            db.execute("INSERT INTO deliveries VALUES (?,?,?)",
+                       (cur.lastrowid, "alex/pepper", acked_at))
+            from datetime import datetime, timezone
+            iso = lambda t: datetime.fromtimestamp(
+                t, timezone.utc).isoformat()
+            db.execute("INSERT INTO messages_old_v0 VALUES (?,?,?,?,?)",
+                       (m["id"], "tai/lodra", None, json.dumps(m),
+                        iso(created)))
+            db.execute("INSERT INTO deliveries_old_v0 VALUES (?,?,?)",
+                       (m["id"], "alex/pepper",
+                        iso(old) if acked_at else None))
+    store = Store(dpath)
+    store = Store(dpath)  # reopen twice: no ack reset, no archive return
+    store = Store(dpath)
+    row = store.db.execute(
+        "SELECT acked_at, typeof(acked_at) FROM deliveries d "
+        "JOIN messages m ON m.seq=d.seq WHERE m.id=?",
+        (ackd["id"],)).fetchone()
+    assert row[1] == "real" and abs(row[0] - old) < 1, row
+    col = [r for r in store.db.execute("PRAGMA table_info(deliveries)")
+           if r[1] == "acked_at"][0]
+    assert "TEXT" not in col[2].upper(), col
+    store.prune(30, pending_ttl_days=30, tombstone_days=90)
+    assert store.find("tai/lodra", ackd["id"])["envelope"] is None
+    assert [q["key"]["id"] for q in store.queued_for("alex/pepper")] == \
+        [pend["id"]]
+    assert store.db.execute(
+        "SELECT COUNT(*) FROM messages").fetchone()[0] == 2
+    assert not [t for t in tables(dpath)
+                if "old" in t or "legacy" in t or "rebuild" in t]
+    print("PASS daaff4f upgrade x3 reopen: ack preserved, prunes, "
+          "no archive")
 
     # retention boundaries on a fresh store
     store2 = Store(str(Path(tmp) / "retention.db"))

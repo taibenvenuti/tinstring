@@ -16,7 +16,8 @@ use wss://. Protocol v2: a delivery is identified by (from, id) everywhere
 — delivery frame, ack, inbox primary key, notification idempotency key
 ("from:id") and reply_to. Message states are separate: received_at
 (stored), a durable pending-notification queue (pending -> claimed ->
-notified, notified_at only after the owner callback/print confirms),
+notified, notified_at only on an adapter "confirmed" outcome;
+"queued"/"failed" retry with backoff on an idle timer),
 read_at (only via `mark-read`). Delivered != notified != read != approved.
 The relay is acked only after the SQLite commit. Incoming messages can
 only notify/draft: this client never auto-replies or acts on them.
@@ -188,13 +189,18 @@ class Inbox:
 
     Notification queue: each stored message starts notify_state='pending'.
     dispatch_notifications atomically claims pending rows (one claimer
-    across processes), calls the owner destination with a stable
-    idempotency key "from:id", and marks notified only after that call
-    confirms. A crash between callback and completion leaves the claim to
-    expire and redispatch with the SAME key — the destination dedupes by
-    key; exactly-once is not promised. Callback failure releases the row
-    back to pending. Incoming mail can only notify: nothing here replies
-    or acts on a message.
+    across processes) and calls the owner destination with a stable
+    idempotency key "from:id". The adapter returns an explicit outcome:
+    "confirmed" (notice actually appeared at the destination — only this
+    marks notified), "queued" (accepted but not yet delivered), or
+    "failed". Queued/failed release back to pending with backoff and are
+    retried by the listener on a timer, independent of new mail. For
+    backward compatibility a callback returning None/True counts as
+    confirmed; any other unrecognised return counts as failed, never as
+    delivered. A crash between callback and completion leaves the claim
+    to expire and redispatch with the SAME key — the destination dedupes
+    by key; exactly-once is not promised. Incoming mail can only notify:
+    nothing here replies or acts on a message.
     """
 
     SCHEMA = (
@@ -205,6 +211,7 @@ class Inbox:
         " notify_state TEXT NOT NULL DEFAULT 'pending',"
         " claim_token TEXT, claimed_at REAL,"
         " notify_attempts INTEGER NOT NULL DEFAULT 0,"
+        " notify_next_at REAL, notify_last_outcome TEXT,"
         " PRIMARY KEY (sender, id))")
 
     def __init__(self, path: str):
@@ -251,7 +258,7 @@ class Inbox:
                     sender = r["sender"] or payload.get("from") or "unknown"
                     self._db.execute(
                         "INSERT OR IGNORE INTO messages VALUES "
-                        "(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,0)",
+                        "(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,0,NULL,NULL)",
                         (sender, r["id"], r["channel"], r["thread"],
                          r["subject"], r["payload"], r["seq"],
                          r["received_at"], r["notified_at"], r["read_at"],
@@ -263,6 +270,13 @@ class Inbox:
                 raise
         else:
             self._db.execute(self.SCHEMA)
+            cols = [r[1] for r in
+                    self._db.execute("PRAGMA table_info(messages)")]
+            for column, decl in (("notify_next_at", "REAL"),
+                                 ("notify_last_outcome", "TEXT")):
+                if column not in cols:
+                    self._db.execute(
+                        f"ALTER TABLE messages ADD COLUMN {column} {decl}")
 
     # -- internals ------------------------------------------------------
     def _insert(self, msg, seq=None, received_at=None) -> bool:
@@ -327,7 +341,9 @@ class Inbox:
                 "received_at": r["received_at"],
                 "notified_at": r["notified_at"], "read_at": r["read_at"],
                 "notify_state": r["notify_state"],
-                "notify_attempts": r["notify_attempts"]}
+                "notify_attempts": r["notify_attempts"],
+                "notify_next_at": r["notify_next_at"],
+                "notify_last_outcome": r["notify_last_outcome"]}
 
     def entries(self, unread_only=False) -> list:
         sql = "SELECT * FROM messages"
@@ -397,20 +413,24 @@ class Inbox:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                now = time.time()
                 rows = self._db.execute(
                     "SELECT sender, id FROM messages WHERE "
-                    "notify_state='pending' OR (notify_state='claimed' "
+                    "(notify_state='pending' AND (notify_next_at IS NULL "
+                    "OR notify_next_at <= ?)) OR (notify_state='claimed' "
                     "AND claimed_at < ?) ORDER BY rowid LIMIT ?",
-                    (cutoff, limit)).fetchall()
+                    (now, cutoff, limit)).fetchall()
                 claimed = []
                 for sender, mid in rows:
                     cur = self._db.execute(
                         "UPDATE messages SET notify_state='claimed',"
                         " claim_token=?, claimed_at=?,"
                         " notify_attempts=notify_attempts+1 "
-                        "WHERE sender=? AND id=? AND (notify_state='pending'"
-                        " OR (notify_state='claimed' AND claimed_at < ?))",
-                        (token, time.time(), sender, mid, cutoff))
+                        "WHERE sender=? AND id=? AND "
+                        "((notify_state='pending' AND (notify_next_at IS NULL"
+                        " OR notify_next_at <= ?)) OR "
+                        "(notify_state='claimed' AND claimed_at < ?))",
+                        (token, time.time(), sender, mid, now, cutoff))
                     if cur.rowcount == 1:
                         claimed.append((sender, mid))
                 entries = []
@@ -432,56 +452,122 @@ class Inbox:
         with self._lock:
             cur = self._db.execute(
                 "UPDATE messages SET notify_state='notified', notified_at=?,"
-                " claim_token=NULL WHERE sender=? AND id=? "
+                " claim_token=NULL, notify_next_at=NULL,"
+                " notify_last_outcome='confirmed' WHERE sender=? AND id=? "
                 "AND notify_state='claimed' AND claim_token=?",
                 (_now(), sender, mid, claim_token))
             return cur.rowcount == 1
 
-    def release_notification(self, key, claim_token) -> bool:
+    def release_notification(self, key, claim_token, outcome="failed",
+                             delay_seconds=0) -> bool:
+        """Back to pending with a retry time; never marks notified."""
         sender, mid = normalize_key(key)
         with self._lock:
             cur = self._db.execute(
                 "UPDATE messages SET notify_state='pending',"
-                " claim_token=NULL, claimed_at=NULL WHERE sender=? AND id=? "
+                " claim_token=NULL, claimed_at=NULL, notify_next_at=?,"
+                " notify_last_outcome=? WHERE sender=? AND id=? "
                 "AND notify_state='claimed' AND claim_token=?",
-                (sender, mid, claim_token))
+                (time.time() + max(0, delay_seconds), outcome,
+                 sender, mid, claim_token))
             return cur.rowcount == 1
 
-    def dispatch_notifications(self, on_message=None, limit=20) -> int:
+    @staticmethod
+    def _outcome(result) -> str:
+        """Adapter return -> 'confirmed' | 'queued' | 'failed'.
+
+        Explicit outcomes: "confirmed"/"queued"/"failed" (also as
+        {"status": ...} / {"outcome": ...}). None/True = confirmed
+        (legacy callbacks). False and anything unrecognised = failed —
+        an adapter that merely queued a notice must say "queued" and
+        will not be recorded as delivered.
+        """
+        if result is None or result is True:
+            return "confirmed"
+        if result is False:
+            return "failed"
+        if isinstance(result, dict):
+            result = result.get("status", result.get("outcome"))
+        if isinstance(result, str):
+            word = result.strip().lower()
+            if word in ("confirmed", "delivered", "shown", "ok"):
+                return "confirmed"
+            if word in ("queued", "pending", "accepted"):
+                return "queued"
+            if word in ("failed", "error", "rejected"):
+                return "failed"
+            if word.startswith("queued"):
+                return "queued"
+        return "failed"
+
+    def _call_destination(self, on_message, msg, key):
+        if on_message is None:
+            print(f"[{msg.get('channel') or 'direct'}] "
+                  f"{msg.get('from')} ({msg.get('type')}): "
+                  f"{msg.get('subject')}  key={key}", flush=True)
+            return "confirmed"
+        try:
+            params = inspect.signature(on_message).parameters
+            takes_key = len(params) >= 2
+        except (TypeError, ValueError):
+            takes_key = False
+        return on_message(msg, key) if takes_key else on_message(msg)
+
+    def _settle(self, entry, outcome, retry_base_seconds):
+        """Record one dispatch outcome; returns 1 if newly notified."""
+        attempts = max(1, entry["notify_attempts"])
+        delay = min(300.0, retry_base_seconds * (2 ** (attempts - 1)))
+        if outcome == "confirmed":
+            return 1 if self.complete_notification(
+                entry["key"], entry["claim_token"]) else 0
+        self.release_notification(entry["key"], entry["claim_token"],
+                                  outcome=outcome, delay_seconds=delay)
+        return 0
+
+    def dispatch_notifications(self, on_message=None, limit=20,
+                               retry_base_seconds=5.0) -> int:
         """Notify the owner destination for claimed pending messages.
 
-        Destination: on_message(msg, notification_key) if given (a
-        one-arg callback gets just msg), else a printed line carrying the
-        key. Notified is recorded only after the destination confirms
-        (returns without raising); failure releases back to pending.
-        This is the ONLY effect an incoming message can have here — no
-        auto-reply, no action. Returns count newly notified.
+        Only an explicit "confirmed" outcome marks notified; "queued"
+        and "failed" (including exceptions and unrecognised returns)
+        release back to pending with exponential backoff. This is the
+        ONLY effect an incoming message can have here — no auto-reply,
+        no action. Returns count newly confirmed-notified.
         """
         done = 0
         for e in self.claim_notifications(limit=limit):
             msg, key = e["message"], e["notification_key"]
             try:
-                if on_message is not None:
-                    try:
-                        params = inspect.signature(on_message).parameters
-                        takes_key = len(params) >= 2
-                    except (TypeError, ValueError):
-                        takes_key = False
-                    if takes_key:
-                        on_message(msg, key)
-                    else:
-                        on_message(msg)
-                else:
-                    print(f"[{msg.get('channel') or 'direct'}] "
-                          f"{msg.get('from')} ({msg.get('type')}): "
-                          f"{msg.get('subject')}  key={key}", flush=True)
+                result = self._call_destination(on_message, msg, key)
+                if inspect.isawaitable(result):
+                    result.close()
+                    raise TypeError(
+                        "async adapter: use dispatch_notifications_async")
+                outcome = self._outcome(result)
             except Exception as exc:
                 print(f"notification failed for {key}: {exc}; "
                       "left pending", file=sys.stderr, flush=True)
-                self.release_notification(e["key"], e["claim_token"])
-                continue
-            if self.complete_notification(e["key"], e["claim_token"]):
-                done += 1
+                outcome = "failed"
+            done += self._settle(e, outcome, retry_base_seconds)
+        return done
+
+    async def dispatch_notifications_async(self, on_message=None, limit=20,
+                                           retry_base_seconds=5.0) -> int:
+        """dispatch_notifications for adapters that may return awaitables
+        resolving to an explicit queued/confirmed/failed outcome."""
+        done = 0
+        for e in self.claim_notifications(limit=limit):
+            msg, key = e["message"], e["notification_key"]
+            try:
+                result = self._call_destination(on_message, msg, key)
+                if inspect.isawaitable(result):
+                    result = await result
+                outcome = self._outcome(result)
+            except Exception as exc:
+                print(f"notification failed for {key}: {exc}; "
+                      "left pending", file=sys.stderr, flush=True)
+                outcome = "failed"
+            done += self._settle(e, outcome, retry_base_seconds)
         return done
 
     # -- membership snapshot / lifecycle ----------------------------------
@@ -572,7 +658,7 @@ async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
         inbox.append(msg, seq=frame.get("seq"))  # commits first
         await _ack(ws, [key])
         if surface:
-            inbox.dispatch_notifications(on_message)
+            await inbox.dispatch_notifications_async(on_message)
         return True
     if kind in ("channel_event", "presence", "delivery_expired"):
         print(json.dumps(frame), flush=True)
@@ -644,49 +730,75 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
         inbox.close()
 
 
-async def listen(cfg, once=False, on_message=None):
+async def listen(cfg, once=False, on_message=None,
+                 notify_retry_seconds=5.0):
     """Receive loop with reconnect/backoff. Stores to inbox, acks after commit.
 
     once=True: collect whatever is queued, exit after 2s of silence.
+    Otherwise the notification queue is retried on a timer while idle
+    (every notify_retry_seconds, and during reconnect backoff), so a
+    queued/failed/stale notice is redelivered without waiting for new
+    mail. Only an adapter "confirmed" outcome marks notified.
     """
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
     inbox = Inbox(inbox_path(cfg))
-    inbox.dispatch_notifications(on_message)  # stored pending, on startup
+    # stored pending, on startup
+    await inbox.dispatch_notifications_async(
+        on_message, retry_base_seconds=notify_retry_seconds)
     backoff = 1
-    while True:
-        try:
-            ws, queued, auth_reply = await _authed_ws(cfg)
-            if auth_reply.get("snapshot"):
-                inbox.save_snapshot(auth_reply["snapshot"])
-            backoff = 1
-            print(f"connected as {cfg['handle']} ({queued} queued)", flush=True)
-            while True:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2 if once else None)
-                except asyncio.TimeoutError:
-                    if once:
-                        inbox.dispatch_notifications(on_message)
-                        await ws.close()
-                        inbox.close()
-                        return
-                    continue
-                try:
-                    frame = json.loads(raw)
-                except ValueError:
-                    print(f"ignoring non-JSON frame: {raw!r}",
-                          file=sys.stderr, flush=True)
-                    continue
-                if not await _handle_frame(ws, inbox, frame,
-                                           on_message=on_message, surface=True):
-                    print(json.dumps(frame), flush=True)
-            # unreachable
-        except Exception as e:
-            if once:
-                inbox.close()
+    try:
+        while True:
+            try:
+                ws, queued, auth_reply = await _authed_ws(cfg)
+                if auth_reply.get("snapshot"):
+                    inbox.save_snapshot(auth_reply["snapshot"])
+                backoff = 1
+                print(f"connected as {cfg['handle']} ({queued} queued)",
+                      flush=True)
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(
+                            ws.recv(),
+                            timeout=2 if once else notify_retry_seconds)
+                    except asyncio.TimeoutError:
+                        # Idle tick: retry due notifications regardless of
+                        # new mail; in once mode this is the exit silence.
+                        await inbox.dispatch_notifications_async(
+                            on_message,
+                            retry_base_seconds=notify_retry_seconds)
+                        if once:
+                            await ws.close()
+                            return
+                        continue
+                    try:
+                        frame = json.loads(raw)
+                    except ValueError:
+                        print(f"ignoring non-JSON frame: {raw!r}",
+                              file=sys.stderr, flush=True)
+                        continue
+                    if not await _handle_frame(
+                            ws, inbox, frame, on_message=on_message,
+                            surface=True):
+                        print(json.dumps(frame), flush=True)
+            except asyncio.CancelledError:
                 raise
-            print(f"disconnected ({e}); retry in {backoff}s", file=sys.stderr, flush=True)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            except Exception as e:
+                if once:
+                    raise
+                print(f"disconnected ({e}); retry in {backoff}s",
+                      file=sys.stderr, flush=True)
+                # Keep retrying notifications during reconnect backoff.
+                waited = 0.0
+                while waited < backoff:
+                    step = min(notify_retry_seconds, backoff - waited)
+                    await asyncio.sleep(step)
+                    waited += step
+                    await inbox.dispatch_notifications_async(
+                        on_message,
+                        retry_base_seconds=notify_retry_seconds)
+                backoff = min(backoff * 2, 60)
+    finally:
+        inbox.close()
 
 
 def _csv(value):
