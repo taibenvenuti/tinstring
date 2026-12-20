@@ -1,0 +1,22 @@
+# m2m relay — Cloudflare Worker + Durable Object.
+# Deploy: wrangler deploy   (see README.md; set the PARTICIPANTS secret first)
+
+name = "m2m-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Custom domain: clients connect to wss://m2m.benvenuti.fi
+# (custom_domain routes take the bare hostname; Cloudflare creates the
+# DNS record and certificate. The workers.dev URL stays as fallback.)
+routes = [
+  { pattern = "m2m.benvenuti.fi", custom_domain = true },
+]
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "M2MRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["M2MRelay"]

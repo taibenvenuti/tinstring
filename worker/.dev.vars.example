@@ -1,0 +1,2 @@
+# Copy to .dev.vars for `wrangler dev`. Hashes only — never real tokens here.
+# PARTICIPANTS={"tai/lodra":"<sha256-hex-of-token>","alex/pepper":"<sha256-hex-of-token>"}
