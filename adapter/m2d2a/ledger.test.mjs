@@ -180,3 +180,102 @@ test("stale claims age out; cap resets next UTC day", () => {
   assert.equal(again.state, "claimed");
   assert.equal(again.resumed, false);
 });
+
+test("attempted claim resumed into a full today is retained, not expired", () => {
+  const ledger = makeLedger();
+  const beforeMidnight = Date.parse("2026-12-20T23:59:00Z");
+  const cappedDay = Date.parse("2026-12-21T00:01:00Z");
+  const uncappedDay = Date.parse("2026-12-22T00:01:00Z");
+  const first = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: beforeMidnight }));
+  assert.equal(first.attempted, false);
+  // Relay may have accepted; receipt lost.
+  const marked = ledger.markAttempted({
+    claimKey: claimArgs("late").claimKey,
+    envelopeHash: sha("envelope"), now: beforeMidnight + 1000 });
+  assert.equal(marked.attempted, true);
+  assert.equal(marked.envelopeHash, sha("envelope"));
+  // Capped day: another reply fills today first.
+  ledger.claim(claimArgs("today", { maxPerDay: 1, now: cappedDay }));
+  const denied = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: cappedDay + 1000 }));
+  assert.equal(denied.state, "denied");
+  assert.equal(denied.code, "daily_limit_exceeded");
+  assert.equal(denied.claimRetained, true);
+  assert.equal(denied.claimExpired, undefined);
+  assert.equal(denied.outgoingId, first.outgoingId);
+  assert.equal(denied.envelopeCreated, first.envelopeCreated);
+  assert.equal(ledger.countToday(cappedDay), 1); // filler only
+  // Later uncapped day: resumes byte-identical, counts that day once.
+  const resumed = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: uncappedDay }));
+  assert.equal(resumed.state, "claimed");
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.outgoingId, first.outgoingId);
+  assert.equal(resumed.envelopeCreated, first.envelopeCreated);
+  assert.equal(resumed.attempted, true);
+  assert.equal(resumed.envelopeHash, sha("envelope"));
+  assert.equal(resumed.repliesToday, 1);
+  assert.equal(ledger.countToday(uncappedDay), 1);
+  assert.equal(ledger.countToday(beforeMidnight), 0);
+  // Completing stores the original receipt; retry returns it.
+  ledger.complete({ claimKey: claimArgs("late").claimKey,
+                    receipt: { seq: 3, duplicate: true },
+                    now: uncappedDay + 1000 });
+  const retry = ledger.claim(claimArgs("late",
+    { maxPerDay: 1, now: uncappedDay + 2000 }));
+  assert.equal(retry.state, "sent");
+  assert.equal(retry.receipt.seq, 3);
+  assert.equal(ledger.countToday(uncappedDay), 1); // counted once
+});
+
+test("attempted claims never age out; markAttempted is idempotent", () => {
+  const ledger = makeLedger();
+  const first = ledger.claim(claimArgs("old", { maxPerDay: 1 }));
+  ledger.markAttempted({ claimKey: claimArgs("old").claimKey,
+                         envelopeHash: sha("env1"), now: NOW + 1 });
+  const again = ledger.markAttempted({
+    claimKey: claimArgs("old").claimKey,
+    envelopeHash: sha("env2"), now: NOW + 2 });
+  assert.equal(again.envelopeHash, sha("env1")); // first hash wins
+  assert.equal(again.attemptedAt, NOW + 1);
+  const muchLater = NOW + 30 * 24 * 3600 * 1000;
+  const resumed = ledger.claim(claimArgs("old",
+    { maxPerDay: 1, now: muchLater }));
+  assert.equal(resumed.state, "claimed");
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.outgoingId, first.outgoingId);
+  assert.equal(resumed.envelopeCreated, first.envelopeCreated);
+});
+
+test("pre-attempt-tracking schema migrates in place", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE replies (
+    claim_key TEXT PRIMARY KEY, outgoing_id TEXT NOT NULL,
+    state TEXT NOT NULL, day TEXT NOT NULL, reply_to TEXT NOT NULL,
+    body_hash TEXT NOT NULL, envelope_created TEXT NOT NULL,
+    receipt TEXT, created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL)`);
+  const ledger = createLedger({
+    exec: (query, ...params) => {
+      if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
+        return db.prepare(query).all(...params).map((r) => ({ ...r }));
+      }
+      if (params.length === 0 && query.includes(";")) db.exec(query);
+      else db.prepare(query).run(...params);
+      return [];
+    },
+    transaction: (fn) => {
+      db.exec("BEGIN IMMEDIATE");
+      try { const out = fn(); db.exec("COMMIT"); return out; }
+      catch (e) { db.exec("ROLLBACK"); throw e; }
+    },
+  });
+  const claimed = ledger.claim(claimArgs("hi"));
+  assert.equal(claimed.state, "claimed");
+  assert.equal(claimed.attempted, false);
+  const marked = ledger.markAttempted({
+    claimKey: claimArgs("hi").claimKey,
+    envelopeHash: sha("env"), now: NOW });
+  assert.equal(marked.attempted, true);
+});

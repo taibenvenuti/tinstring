@@ -15,11 +15,20 @@
 // counterparty inbox holds exactly one copy and the daily cap is
 // counted once.
 //
+// Between the loss and the retry, the ledger is also driven (via its
+// DO RPC, explicit `now`) through Dot's capped-day edge case: the
+// attempted claim resumed on a later UTC day whose cap is already
+// full must be denied with the reservation RETAINED (never deleted —
+// deleting it would let a later retry reuse the outgoing ID with a
+// new `created`, which the relay would reject), and an uncapped
+// later day resumes it byte-identical, counting that day once.
+//
 // OAuth itself is covered by issuer-check.mjs against the real
 // authority Worker; here OAUTH_AUTHORITY is a minimal validateToken
 // entrypoint so this test stays about the reply path.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { relayWorker } from "./relay-fixture.mjs";
 
@@ -210,30 +219,72 @@ try {
   assert.equal(afterFirst[0].message.body, body);
   assert.deepEqual(afterFirst[0].message.reply_to, replyTo);
 
-  // 2. Identical retry resumes the claim, re-sends the identical
-  //    envelope, relay dedupes, receipt is stored.
+  // 2. Capped-day resume of the attempted claim: denied for that
+  //    day, reservation retained byte-identical; uncapped later day
+  //    resumes it and counts that day once. Driven via ledger RPC
+  //    with explicit timestamps (the Worker clock is real time).
+  const sha = (t) => createHash("sha256").update(t).digest("hex");
+  const claimKey = sha(`owner/dot|${replyTo.from}|${replyTo.id}|${sha(body)}`);
+  const ledgerNs = await mf.getDurableObjectNamespace(
+    "REPLY_LEDGER", "resource");
+  const ledger = ledgerNs.get(ledgerNs.idFromName("owner/dot"));
+  const dayMs = 86_400_000;
+  const cappedDay = Date.now() + dayMs;
+  const uncappedDay = Date.now() + 2 * dayMs;
+  // Fill the capped day (cap 1 for this drive) with another reply.
+  const filler = await ledger.claim({ claimKey: sha("filler"),
+    replyTo, bodyHash: sha("filler"), maxPerDay: 1, now: cappedDay });
+  assert.equal(filler.state, "claimed");
+  await ledger.complete({ claimKey: sha("filler"),
+    receipt: { seq: 999 }, now: cappedDay });
+  const denied = await ledger.claim({ claimKey, replyTo,
+    bodyHash: sha(body), maxPerDay: 1, now: cappedDay + 1000 });
+  assert.equal(denied.state, "denied");
+  assert.equal(denied.code, "daily_limit_exceeded");
+  assert.equal(denied.claimRetained, true, "attempted claim retained");
+  assert.equal(denied.claimExpired, undefined);
+  assert.equal(denied.outgoingId, outgoingId);
+  assert.equal(denied.attempted, true);
+  const envelopeCreated = denied.envelopeCreated;
+  const resumed = await ledger.claim({ claimKey, replyTo,
+    bodyHash: sha(body), maxPerDay: 1, now: uncappedDay });
+  assert.equal(resumed.state, "claimed");
+  assert.equal(resumed.resumed, true, "retained, not fresh-claimed");
+  assert.equal(resumed.outgoingId, outgoingId);
+  assert.equal(resumed.envelopeCreated, envelopeCreated,
+    "byte-identical envelope reservation");
+  assert.equal(resumed.repliesToday, 1);
+  assert.equal(await ledger.countToday(uncappedDay), 1,
+    "cap counted once, on resume day");
+  assert.equal(await ledger.countToday(cappedDay), 1, "filler only");
+
+  // 3. Identical retry through the MCP tool resumes the claim,
+  //    re-sends the identical envelope, relay dedupes and returns
+  //    the original receipt, which is stored.
   const retry = await callReply(mcp, replyTo, body);
   assert.equal(retry.isError, false, JSON.stringify(retry.value));
   assert.equal(retry.value.sent, true);
   assert.equal(retry.value.duplicate, true, "relay deduped the resend");
   assert.equal(retry.value.key.id, outgoingId, "stable outgoing ID");
-  assert.equal(retry.value.seq, afterFirst[0].seq);
-  assert.equal(retry.value.replies_today, 1, "cap counted once");
+  assert.equal(retry.value.seq, afterFirst[0].seq, "original receipt");
   assert.equal((await lodraInbox()).length, 1, "still exactly one copy");
+  assert.equal(await ledger.countToday(uncappedDay), 1,
+    "cap still counted once after receipt stored");
 
-  // 3. Third identical call returns the stored receipt, sends nothing.
+  // 4. Third identical call returns the stored receipt, sends nothing.
   const third = await callReply(mcp, replyTo, body);
   assert.equal(third.isError, false);
   assert.equal(third.value.sent, true);
   assert.equal(third.value.duplicate, true);
   assert.equal(third.value.key.id, outgoingId);
   assert.equal(third.value.seq, afterFirst[0].seq);
-  assert.equal(third.value.replies_today, 1);
   assert.equal((await lodraInbox()).length, 1);
 
   console.log("Lost-receipt integration: relay accepted, receipt dropped " +
-    "(outcome_unknown), identical retry deduped at relay with stable " +
-    "outgoing ID, stored receipt returned, exactly one copy, cap once.");
+    "(outcome_unknown), capped-day resume denied with reservation " +
+    "retained, uncapped resume byte-identical, identical retry " +
+    "deduped at relay returning original receipt, stored receipt " +
+    "returned, exactly one copy, cap counted once.");
 } finally {
   await mf.dispose();
 }

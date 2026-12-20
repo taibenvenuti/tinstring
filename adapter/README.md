@@ -97,9 +97,15 @@ the identical reply resumes the same claim and re-sends the
 byte-identical envelope, which the relay dedupes on `(sender, id)`.
 The cap counts replies by UTC day of acceptance: a pending claim
 resumed after UTC midnight is re-checked against the new day's cap
-and its reservation moves to that day before sending; if the new day
-is already full, the stale claim expires and the retry is denied
-`daily_limit_exceeded` (retrying on a later day claims fresh).
+and its reservation moves to that day before sending. If the new day
+is already full, the retry is denied `daily_limit_exceeded` — and
+what happens to the claim depends on whether a send was attempted
+(recorded in the ledger before sending): a never-attempted claim
+expires and a later retry claims fresh, but an attempted claim's
+immutable envelope reservation (outgoing ID + `created`) is retained,
+because the relay may already have accepted it; a later uncapped day
+resumes it byte-identical, the relay dedupes and returns the original
+receipt, and the reply counts against that resume day's cap, once.
 Outcomes are reported distinctly — denied, sent with receipt, or
 `outcome_unknown` (retry the identical reply; never alter body or
 target). Every attempt is also audited in the `AUDIT_KV` namespace

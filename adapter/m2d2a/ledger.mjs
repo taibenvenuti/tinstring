@@ -19,21 +19,34 @@
 // the receipt, retries return that stored receipt directly.
 //
 // States: claimed -> sent (receipt stored) | released (relay definitively
-// denied; row deleted, cap slot freed). A claim whose outcome is unknown
-// stays claimed and keeps its cap slot until it completes, is released
-// by a definitive denial on retry, or ages out (24 h, matching the old
-// idempotency window; sent receipts are kept 7 days).
+// denied; row deleted, cap slot freed). Before the relay send, the
+// Worker calls markAttempted() in its own transaction, recording
+// attempted_at and the envelope hash. That splits claimed rows in two:
+//   - never attempted: nothing may have reached the relay, so the row
+//     may expire (24 h ageing, or a capped-day resume) and a later
+//     retry claims fresh;
+//   - attempted: the relay may already have accepted the envelope, so
+//     the immutable reservation (outgoing ID + envelope `created` +
+//     envelope hash) is NEVER deleted by ageing or cap blocks. Deleting
+//     it would let a later retry reuse the deterministic outgoing ID
+//     with a new `created` instant, and the relay's idempotent-envelope
+//     binding would reject that instead of returning the original
+//     receipt. An attempted row leaves only via complete() (receipt
+//     stored, kept 7 days) or release() on a definitive relay denial.
 //
-// Daily cap accounting is by UTC day of acceptance, not claim: a
-// pending claim resumed on a later UTC day is re-checked against
-// today's cap inside the claim transaction and its reservation moves
-// to today (yesterday's slot is freed) before any send. If today is
-// already full, the stale claim is expired (row deleted) and the
-// retry is denied daily_limit_exceeded — the caller may retry the
-// identical reply on a later day, which then claims fresh. The
-// outgoing ID and envelope `created` instant never change, so a
-// resumed send is still byte-identical and dedupes at the relay if
-// the original attempt was in fact accepted yesterday.
+// Daily cap accounting is by UTC day the send is (re-)attempted and
+// its receipt confirmed, not the original claim day: a pending claim
+// resumed on a later UTC day is re-checked against today's cap inside
+// the claim transaction and its reservation moves to today
+// (yesterday's slot is freed) before any send. If today is already
+// full: a never-attempted claim expires (row deleted, claimExpired)
+// and a later retry claims fresh; an attempted claim is retained
+// (claimRetained) and the retry is denied daily_limit_exceeded for
+// today only — a later uncapped day resumes the byte-identical
+// envelope, the relay dedupes if it had accepted it, and the reply
+// counts against that resume day's cap (counted exactly once, on the
+// day its receipt is confirmed). The outgoing ID and envelope
+// `created` instant never change.
 
 const DAY_MS = 86_400_000;
 export const CLAIM_TTL_MS = DAY_MS;
@@ -72,8 +85,23 @@ export function createLedger({ exec, transaction }) {
     envelope_created TEXT NOT NULL,
     receipt TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    attempted_at INTEGER,
+    envelope_hash TEXT
   )`);
+  // Migration for ledgers created before attempt tracking: attempted
+  // state is what makes a reservation immutable, so existing claimed
+  // rows gain the columns (NULL = never attempted, the safe reading
+  // only for rows claimed before any send could be marked; rows
+  // claimed by current code are marked before sending).
+  const columns = exec("PRAGMA table_info(replies)")
+    .map((c) => c.name);
+  if (!columns.includes("attempted_at")) {
+    exec("ALTER TABLE replies ADD COLUMN attempted_at INTEGER");
+  }
+  if (!columns.includes("envelope_hash")) {
+    exec("ALTER TABLE replies ADD COLUMN envelope_hash TEXT");
+  }
   exec(`CREATE INDEX IF NOT EXISTS replies_day ON replies(day, state)`);
 
   const row = (claimKey) =>
@@ -82,6 +110,9 @@ export function createLedger({ exec, transaction }) {
     state: r.state,
     outgoingId: r.outgoing_id,
     envelopeCreated: r.envelope_created,
+    attempted: r.attempted_at != null,
+    attemptedAt: r.attempted_at ?? null,
+    envelopeHash: r.envelope_hash ?? null,
     receipt: r.receipt ? JSON.parse(r.receipt) : null,
     ...extra,
   });
@@ -90,11 +121,16 @@ export function createLedger({ exec, transaction }) {
     // Atomically claim one reply slot. Returns one of:
     //   {state:"claimed", outgoingId, envelopeCreated, resumed, repliesToday}
     //   {state:"sent", outgoingId, envelopeCreated, receipt, duplicate:true}
-    //   {state:"denied", code:"daily_limit_exceeded", repliesToday}
+    //   {state:"denied", code:"daily_limit_exceeded", repliesToday,
+    //    claimExpired?|claimRetained?}
     claim({ claimKey, replyTo, bodyHash, maxPerDay, now }) {
       return transaction(() => {
+        // Ageing deletes only never-attempted claims: an attempted
+        // reservation may correspond to a relay-accepted envelope
+        // and must stay recoverable however old it gets.
         exec("DELETE FROM replies WHERE state = 'claimed' " +
-             "AND created_at < ?", now - CLAIM_TTL_MS);
+             "AND attempted_at IS NULL AND created_at < ?",
+             now - CLAIM_TTL_MS);
         exec("DELETE FROM replies WHERE state = 'sent' " +
              "AND updated_at < ?", now - RECEIPT_TTL_MS);
         const existing = row(claimKey);
@@ -111,6 +147,15 @@ export function createLedger({ exec, transaction }) {
             // today, so it must count against today's cap, not
             // yesterday's reservation.
             if (repliesToday >= maxPerDay) {
+              if (existing.attempted_at != null) {
+                // The relay may already have accepted this envelope.
+                // Keep the immutable reservation; deny for today
+                // only. A later uncapped day resumes byte-identical
+                // and counts against that day.
+                return view(existing, {
+                  state: "denied", code: "daily_limit_exceeded",
+                  repliesToday, claimRetained: true });
+              }
               exec("DELETE FROM replies WHERE claim_key = ?", claimKey);
               return { state: "denied", code: "daily_limit_exceeded",
                        repliesToday, claimExpired: true };
@@ -136,6 +181,26 @@ export function createLedger({ exec, transaction }) {
           envelopeCreated, now, now);
         return view(row(claimKey),
           { resumed: false, repliesToday: repliesToday + 1 });
+      });
+    },
+
+    // Record, transactionally and BEFORE the relay send, that this
+    // envelope may reach the relay. From here the reservation is
+    // immutable: ageing and cap blocks retain it (see header).
+    // Idempotent: the first attempt's timestamp/hash win, so a retry
+    // can never rewrite the envelope it is resuming.
+    markAttempted({ claimKey, envelopeHash, now }) {
+      return transaction(() => {
+        const existing = row(claimKey);
+        if (!existing) return { state: "missing" };
+        if (existing.state === "sent") return view(existing,
+          { duplicate: true });
+        exec("UPDATE replies SET attempted_at = " +
+             "COALESCE(attempted_at, ?), envelope_hash = " +
+             "COALESCE(envelope_hash, ?), updated_at = ? " +
+             "WHERE claim_key = ?",
+          now, envelopeHash ?? null, now, claimKey);
+        return view(row(claimKey));
       });
     },
 
@@ -198,6 +263,7 @@ export class ReplyLedger extends DurableObjectBase {
     });
   }
   async claim(args) { return this.ledger.claim(args); }
+  async markAttempted(args) { return this.ledger.markAttempted(args); }
   async complete(args) { return this.ledger.complete(args); }
   async release(args) { return this.ledger.release(args); }
   async countToday(now) { return this.ledger.countToday(now); }

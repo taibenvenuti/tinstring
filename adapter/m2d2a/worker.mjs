@@ -115,8 +115,12 @@ async function replyTool({ reply_to, body }) {
     claim = await ledger.claim({ claimKey, replyTo: reply_to, bodyHash,
                                  maxPerDay: config.maxPerDay, now });
     if (claim.state === "denied") {
-      return await deny(claim.code,
-        `grant allows at most ${config.maxPerDay} replies per day`);
+      return await deny(claim.code, claim.claimRetained
+        ? `grant allows at most ${config.maxPerDay} replies per day; ` +
+          "this reply may already have been accepted by the relay " +
+          "and its reservation is retained — retry the identical " +
+          "reply_to and body on a later day to obtain the receipt"
+        : `grant allows at most ${config.maxPerDay} replies per day`);
     }
     if (claim.state === "sent") {
       await audit({ ...base, decision: "allowed", code: "duplicate_receipt",
@@ -142,6 +146,11 @@ async function replyTool({ reply_to, body }) {
       config, target, body,
       now: Date.parse(claim.envelopeCreated), id: claim.outgoingId,
     });
+    // Mark the attempt in the ledger BEFORE the send: from here the
+    // reservation is immutable, so a lost receipt stays recoverable
+    // even across capped days. If this throws, nothing was sent.
+    await ledger.markAttempted({ claimKey, now: Date.now(),
+      envelopeHash: await sha256Hex(JSON.stringify(envelope)) });
     sendAttempted = true;
     const sent = await env.RELAY.send(config.participant, envelope);
     if (!sent.ok) {
