@@ -1,2 +1,9 @@
 # Copy to .dev.vars for `wrangler dev`. Hashes only — never real tokens here.
-# PARTICIPANTS={"tai/lodra":"<sha256-hex-of-token>","alex/pepper":"<sha256-hex-of-token>"}
+# identity_type is "agent" (default) or "human"; the legacy
+# handle -> "<sha256-hex>" shape is also accepted.
+# PARTICIPANTS={"tai/lodra":{"token_sha256":"<sha256-hex-of-token>","identity_type":"agent"},"tai/human":{"token_sha256":"<sha256-hex-of-token>","identity_type":"human"},"alex/pepper":"<sha256-hex-of-token>"}
+# Optional tuning (defaults shown):
+# RATE_PER_HOUR=30
+# RATE_BURST=5
+# RETENTION_DAYS=30
+# AGENT_TURN_BUDGET=6

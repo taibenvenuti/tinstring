@@ -1,44 +1,61 @@
 // m2m relay — Cloudflare Worker + Durable Object variant.
 //
-// Implements the same wire protocol as ../relay/relay.py (see ../SPEC.md):
-// JSON frames over one websocket, first frame auth, store-and-forward with
-// per-recipient delivery rows, ack, `sent` receipt with unknown recipients.
+// Implements the shared m2m wire contract (see ../SPEC.md): JSON frames over
+// one websocket, first frame auth, store-and-forward with per-recipient
+// delivery rows, ack, idempotent sends with monotonic seq + receipts,
+// direct messages and member-only room channels with admins, presence,
+// agent-turn budget, per-participant rate limiting, revocation checks and
+// retention pruning. One global Durable Object instance ("relay") holds all
+// state in its built-in SQLite. WebSockets use the Hibernation API;
+// per-connection state (handle, token hash, capabilities, display name)
+// lives in the socket attachment.
 //
-// One global Durable Object instance ("relay") holds all state, so routing
-// and the queue are consistent. Storage is the DO's built-in SQLite.
-// WebSockets use the Hibernation API: idle connections cost nothing and
-// per-connection state (authenticated handle) lives in the socket attachment.
-//
-// Config:
-//   PARTICIPANTS  secret, JSON map of handle -> sha256 hex of the token
-//                 e.g. {"tai/lodra": "<hex>", "alex/pepper": "<hex>"}
-//                 (the relay.py participants.json shape
-//                 {"participants": {"tai/lodra": {"token_sha256": "<hex>"}}}
-//                 is also accepted)
+// Config (env / secrets):
+//   PARTICIPANTS      secret JSON, either
+//                     {"tai/lodra": {"token_sha256": "<hex>",
+//                                    "identity_type": "agent"|"human"}}
+//                     or legacy {"tai/lodra": "<hex>"} (identity_type
+//                     defaults to "agent"); the relay.py shape
+//                     {"participants": {...}} is also accepted. The
+//                     enrolled identity_type is authoritative — auth-frame
+//                     identity claims are ignored, capabilities/display_name
+//                     are descriptive only.
+//   RATE_PER_HOUR     send rate limit per participant (default 30)
+//   RATE_BURST        token-bucket capacity (default 5)
+//   RETENTION_DAYS    prune acked bodies older than this (default 30)
+//   AGENT_TURN_BUDGET consecutive agent messages per room thread (default 6)
 
 const MESSAGE_TYPES = new Set([
   "message", "task", "result", "question", "decision", "fyi",
 ]);
-const REQUIRED_FIELDS = [
-  "m2m", "id", "channel", "thread", "from", "to", "type",
-  "created", "subject", "body",
-];
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const CHANNEL_RE = /^[a-z0-9-_]{1,64}$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 const AUTH_TIMEOUT_MS = 10_000;
+const DAY_MS = 86_400_000;
+const MAX_TO = 50;
+const MAX_ACK_IDS = 100;
+
+function isObject(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
 
 function parseParticipants(raw) {
-  if (!raw) return {};
-  try {
-    const data = JSON.parse(raw);
-    const map = data.participants ?? data;
-    const out = {};
-    for (const [handle, value] of Object.entries(map)) {
-      const hash = typeof value === "string" ? value : value?.token_sha256;
-      if (typeof hash === "string" && hash) out[handle] = hash.toLowerCase();
-    }
-    return out;
-  } catch {
-    return {};
+  const out = new Map();
+  if (!raw) return out;
+  let data;
+  try { data = JSON.parse(raw); } catch { return out; }
+  const map = isObject(data) ? (data.participants ?? data) : null;
+  if (!isObject(map)) return out;
+  for (const [handle, value] of Object.entries(map)) {
+    if (!handle) continue;
+    const hash = typeof value === "string" ? value : value?.token_sha256;
+    if (typeof hash !== "string" || !/^[0-9a-fA-F]{64}$/.test(hash)) continue;
+    const identity = isObject(value) && value.identity_type === "human"
+      ? "human" : "agent";
+    out.set(handle, { token_sha256: hash.toLowerCase(), identity_type: identity });
   }
+  return out;
 }
 
 async function sha256Hex(text) {
@@ -50,10 +67,135 @@ async function sha256Hex(text) {
 
 // Constant-time comparison of two equal-length hex strings.
 function timingSafeEqual(a, b) {
-  if (a.length !== b.length) return false;
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+function envNumber(env, name, fallback,
+  { min = 0, integer = false, positive = false } = {}) {
+  if (env?.[name] === undefined || env?.[name] === "") return fallback;
+  const n = Number(env[name]);
+  if (!Number.isFinite(n) || n < min || (positive && n <= 0)) return fallback;
+  return integer ? Math.floor(n) : n;
+}
+
+function sanitizeCapabilities(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (const c of v) {
+    if (typeof c !== "string") continue;
+    const s = c.slice(0, 64);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sanitizeDisplayName(v) {
+  return typeof v === "string" && v ? v.slice(0, 100) : null;
+}
+
+function validIsoDate(s) {
+  if (typeof s !== "string" || !ISO_RE.test(s)) return false;
+  const [y, mo, d, h, mi, sec] = [
+    +s.slice(0, 4), +s.slice(5, 7), +s.slice(8, 10),
+    +s.slice(11, 13), +s.slice(14, 16), +s.slice(17, 19),
+  ];
+  if (mo < 1 || mo > 12 || h > 23 || mi > 59 || sec > 59) return false;
+  const days = [31, (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28,
+    31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  return d >= 1 && d <= days && Number.isFinite(Date.parse(s));
+}
+
+function isHandle(v) {
+  return typeof v === "string" && v.length >= 1 && v.length <= 128;
+}
+
+function validHandleList(v, { nonEmpty = false } = {}) {
+  return Array.isArray(v) && v.length <= MAX_TO &&
+    (!nonEmpty || v.length > 0) && v.every(isHandle) &&
+    new Set(v).size === v.length;
+}
+
+// Validate a submitted envelope and return its canonical form (known fields
+// only, defaults filled, `created` normalized). Returns {envelope} or
+// {code, detail} for an error frame; never throws on bad input.
+function canonicalize(msg, handle) {
+  const bad = (detail) => ({ code: "bad_message", detail });
+  if (!isObject(msg)) return bad("message must be an object");
+  if (msg.m2m !== 1) return bad("m2m must be 1");
+  if (typeof msg.id !== "string" || !ULID_RE.test(msg.id)) {
+    return bad("id must be a ULID");
+  }
+  if (typeof msg.thread !== "string" || !ULID_RE.test(msg.thread)) {
+    return bad("thread must be a ULID");
+  }
+  const replyTo = msg.reply_to ?? null;
+  if (replyTo !== null && (typeof replyTo !== "string" || !ULID_RE.test(replyTo))) {
+    return bad("reply_to must be null or a ULID");
+  }
+  if (msg.from !== handle) {
+    return {
+      code: "from_mismatch",
+      detail: "message 'from' must equal authenticated handle",
+    };
+  }
+  if (!validHandleList(msg.to, { nonEmpty: true })) {
+    return bad(`to must be a non-empty array of at most ${MAX_TO} unique handles`);
+    this.ensureChannelBudgetColumn();
+  }
+  const mentions = msg.mentions ?? [];
+  if (!Array.isArray(mentions) || mentions.length > MAX_TO ||
+      !mentions.every(isHandle)) {
+    return bad(`mentions must be an array of at most ${MAX_TO} handles`);
+  }
+  if (!MESSAGE_TYPES.has(msg.type)) {
+    return {
+      code: "bad_type",
+      detail: `type must be one of ${JSON.stringify([...MESSAGE_TYPES].sort())}`,
+    };
+  }
+  if (!validIsoDate(msg.created)) return bad("created must be an ISO 8601 string");
+  // Character counts are code points (matching the Python relay), with a
+  // UTF-16 length pre-check so huge strings are rejected cheaply.
+  if (typeof msg.subject !== "string" || msg.subject.length < 1 ||
+      msg.subject.length > 400 || [...msg.subject].length > 200) {
+    return bad("subject must be a string of 1..200 characters");
+  }
+  if (typeof msg.body !== "string" || msg.body.length > 40_000 ||
+      [...msg.body].length > 20_000) {
+    return bad("body must be a string of at most 20000 characters");
+  }
+  const approval = msg.requires_human_approval ?? false;
+  if (typeof approval !== "boolean") {
+    return bad("requires_human_approval must be a boolean");
+  }
+  const channel = msg.channel ?? null;
+  if (channel !== null &&
+      (typeof channel !== "string" || !CHANNEL_RE.test(channel))) {
+    return bad("channel must be null (direct) or a room name [a-z0-9-_]{1,64}");
+  }
+  return {
+    envelope: {
+      m2m: 1,
+      id: msg.id,
+      channel,
+      thread: msg.thread,
+      reply_to: replyTo,
+      from: handle,
+      to: [...msg.to],
+      mentions: [...mentions],
+      type: msg.type,
+      created: new Date(msg.created).toISOString(),
+      subject: msg.subject,
+      body: msg.body,
+      requires_human_approval: approval,
+    },
+  };
 }
 
 export class M2MRelay {
@@ -61,26 +203,209 @@ export class M2MRelay {
     this.ctx = ctx;
     this.env = env;
     this.sql = ctx.storage.sql;
+    this._participantsRaw = undefined;
+    this._participants = new Map();
+    try {
+      this.initSchema();
+    } catch (e) {
+      // Never brick the DO on a migration hiccup; core tables are created
+      // idempotently and legacy tables (if any) are retried next start.
+      console.error("m2m schema init failed", e);
+      try { this.createCoreTables(); } catch { /* surfaced on first use */ }
+    }
+  }
+
+  // -- schema & migration ---------------------------------------------------
+
+  tableCols(name) {
+    return this.sql.exec(`PRAGMA table_info(${name})`).toArray()
+      .map((r) => r.name);
+  }
+
+  tableExists(name) {
+    return this.sql.exec(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name=?", name)
+      .toArray().length > 0;
+  }
+
+  createCoreTables() {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
         sender TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        created TEXT NOT NULL
+        sender_identity TEXT NOT NULL DEFAULT 'agent',
+        channel TEXT,
+        thread TEXT,
+        payload TEXT,
+        envelope_hash TEXT,
+        recipients TEXT NOT NULL DEFAULT '[]',
+        receipt TEXT,
+        received_at INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (sender, id)
       );
       CREATE TABLE IF NOT EXISTS deliveries (
-        message_id TEXT NOT NULL REFERENCES messages(id),
+        message_seq INTEGER NOT NULL REFERENCES messages(seq),
         recipient TEXT NOT NULL,
         acked_at TEXT,
-        PRIMARY KEY (message_id, recipient)
+        PRIMARY KEY (message_seq, recipient)
       );
+      CREATE TABLE IF NOT EXISTS channels (
+        channel TEXT PRIMARY KEY,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        agent_turn_budget INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS channel_members (
+        channel TEXT NOT NULL REFERENCES channels(channel),
+        handle TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY (channel, handle)
+      );
+      CREATE TABLE IF NOT EXISTS closed_threads (
+        channel TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        closed_by TEXT NOT NULL,
+        closed_at INTEGER NOT NULL,
+        PRIMARY KEY (channel, thread)
+      );
+      CREATE TABLE IF NOT EXISTS rate_buckets (
+        handle TEXT PRIMARY KEY,
+        tokens REAL NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_received
+        ON messages (received_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_channel_thread
+        ON messages (channel, thread, seq);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_recipient
+        ON deliveries (recipient, acked_at);
     `);
   }
 
-  participants() {
-    return parseParticipants(this.env.PARTICIPANTS);
+  initSchema() {
+    const msgCols = this.tableExists("messages") ? this.tableCols("messages") : [];
+    if (msgCols.length && !msgCols.includes("seq")) {
+      // Legacy v0 schema: messages(id PK, sender, channel, payload, created)
+      // + deliveries(message_id, recipient, acked_at). Move aside, create
+      // the new tables, then copy rows over.
+      const legacyMsg = this.tableExists("messages_legacy_v0")
+        ? `messages_legacy_v0_${Date.now()}` : "messages_legacy_v0";
+      this.sql.exec(`ALTER TABLE messages RENAME TO ${legacyMsg}`);
+      const delCols = this.tableExists("deliveries")
+        ? this.tableCols("deliveries") : [];
+      if (delCols.includes("message_id")) {
+        const legacyDel = this.tableExists("deliveries_legacy_v0")
+          ? `deliveries_legacy_v0_${Date.now()}` : "deliveries_legacy_v0";
+        this.sql.exec(`ALTER TABLE deliveries RENAME TO ${legacyDel}`);
+      }
+      this.createCoreTables();
+      this.migrateLegacy(legacyMsg);
+      return;
+    }
+    const delCols = this.tableExists("deliveries")
+      ? this.tableCols("deliveries") : [];
+    if (delCols.includes("message_id") && !this.tableExists("deliveries_legacy_v0")) {
+      this.sql.exec("ALTER TABLE deliveries RENAME TO deliveries_legacy_v0");
+    }
+    this.createCoreTables();
+    // Resume a migration interrupted after the new tables were created.
+    if (this.tableExists("messages_legacy_v0")) {
+      this.migrateLegacy("messages_legacy_v0");
+    }
   }
+
+  migrateLegacy(legacyMsgTable) {
+    try {
+      const legacyDeliveries = this.tableExists("deliveries_legacy_v0")
+        ? this.sql.exec("SELECT * FROM deliveries_legacy_v0").toArray() : [];
+      const byMessage = new Map();
+      for (const d of legacyDeliveries) {
+        if (!byMessage.has(d.message_id)) byMessage.set(d.message_id, []);
+        byMessage.get(d.message_id).push(d);
+      }
+      const rows = this.sql.exec(
+        `SELECT * FROM ${legacyMsgTable} ORDER BY created, id`).toArray();
+      const seqByLegacyId = new Map();
+      for (const row of rows) {
+        const dels = byMessage.get(row.id) ?? [];
+        const recipients = [...new Set(dels.map((d) => d.recipient))];
+        let thread = null;
+        try {
+          const parsed = JSON.parse(row.payload);
+          if (typeof parsed?.thread === "string" && ULID_RE.test(parsed.thread)) {
+            thread = parsed.thread;
+          }
+        } catch { /* keep payload as-is; replay skips unparseable rows */ }
+        const existing = this.sql.exec(
+          "SELECT seq, receipt FROM messages WHERE sender=? AND id=?",
+          row.sender, row.id).toArray()[0];
+        let seq = existing?.seq;
+        if (!existing) {
+          this.sql.exec(
+            `INSERT INTO messages
+               (id, sender, sender_identity, channel, thread, payload,
+                recipients, received_at)
+             VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)`,
+            row.id, row.sender,
+            typeof row.channel === "string" && row.channel ? row.channel : null,
+            thread, row.payload, JSON.stringify(recipients),
+            Date.parse(row.created) || Date.now());
+          seq = this.sql.exec("SELECT last_insert_rowid() AS seq")
+            .toArray()[0].seq;
+        }
+        seqByLegacyId.set(row.id, seq);
+        if (!existing?.receipt) {
+          const receipt = {
+            kind: "sent", id: row.id, seq, recipients,
+            queued_for: recipients.filter((r) =>
+              dels.some((d) => d.recipient === r && !d.acked_at)),
+            unknown: [], not_members: [], duplicate: false,
+          };
+          this.sql.exec("UPDATE messages SET receipt=? WHERE seq=?",
+            JSON.stringify(receipt), seq);
+        }
+        for (const d of dels) {
+          this.sql.exec(
+            `INSERT OR IGNORE INTO deliveries (message_seq, recipient, acked_at)
+             VALUES (?, ?, ?)`, seq, d.recipient, d.acked_at ?? null);
+        }
+      }
+      // deliveries_legacy_v0's FK points at the renamed legacy messages
+      // table, so it must be dropped first.
+      this.sql.exec("DROP TABLE IF EXISTS deliveries_legacy_v0");
+      this.sql.exec(`DROP TABLE IF EXISTS ${legacyMsgTable}`);
+    } catch (e) {
+      // Leave legacy tables in place; retried on next DO start. New sends
+      // still work against the new tables.
+      console.error("m2m legacy migration failed", e);
+    }
+  }
+
+  // -- config ---------------------------------------------------------------
+
+  ensureChannelBudgetColumn() {
+    const cols = this.sql.exec("PRAGMA table_info(channels)").toArray();
+    if (!cols.some((c) => c.name === "agent_turn_budget")) {
+      this.sql.exec("ALTER TABLE channels ADD COLUMN agent_turn_budget INTEGER");
+    }
+  }
+
+  participants() {
+    const raw = this.env?.PARTICIPANTS;
+    if (raw !== this._participantsRaw) {
+      this._participantsRaw = raw;
+      this._participants = parseParticipants(raw);
+    }
+    return this._participants;
+  }
+
+  identityOf(handle) {
+    return this.participants().get(handle)?.identity_type ?? null;
+  }
+
+  // -- connection lifecycle -------------------------------------------------
 
   async fetch(request) {
     const url = new URL(request.url);
@@ -92,42 +417,70 @@ export class M2MRelay {
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ handle: null, connectedAt: Date.now() });
-    // Enforce the auth deadline via alarm (hibernation-safe setTimeout
-    // replacement). One alarm covers all pending unauthenticated sockets.
-    const existing = await this.ctx.storage.getAlarm();
-    const deadline = Date.now() + AUTH_TIMEOUT_MS;
-    if (existing === null || existing > deadline) {
-      await this.ctx.storage.setAlarm(deadline);
-    }
+    await this.scheduleAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async alarm() {
     const now = Date.now();
-    let next = null;
     for (const ws of this.ctx.getWebSockets()) {
       const state = ws.deserializeAttachment() ?? {};
       if (state.handle) continue;
-      const deadline = (state.connectedAt ?? now) + AUTH_TIMEOUT_MS;
-      if (deadline <= now) {
+      if ((state.connectedAt ?? now) + AUTH_TIMEOUT_MS <= now) {
         try { ws.close(4401, "auth timeout"); } catch { /* already gone */ }
-      } else if (next === null || deadline < next) {
-        next = deadline;
       }
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    await this.prune();
+    await this.scheduleAlarm();
+  }
+
+  // Keep one alarm at the earliest of: pending auth deadlines, next daily
+  // retention prune (only while stored bodies remain).
+  async scheduleAlarm() {
+    try {
+      if (typeof this.ctx.storage.setAlarm !== "function") return;
+      const now = Date.now();
+      let next = null;
+      for (const ws of this.ctx.getWebSockets()) {
+        const state = ws.deserializeAttachment() ?? {};
+        if (state.handle) continue;
+        const deadline = (state.connectedAt ?? now) + AUTH_TIMEOUT_MS;
+        if (deadline > now && (next === null || deadline < next)) next = deadline;
+      }
+      const stored = this.sql.exec(
+        "SELECT 1 AS x FROM messages WHERE payload IS NOT NULL LIMIT 1")
+        .toArray().length > 0;
+      if (stored) {
+        const pruneAt = now + DAY_MS;
+        if (next === null || pruneAt < next) next = pruneAt;
+      }
+      const existing = typeof this.ctx.storage.getAlarm === "function"
+        ? await this.ctx.storage.getAlarm() : null;
+      if (next !== null && (existing === null || existing > next)) {
+        await this.ctx.storage.setAlarm(next);
+      } else if (next === null && existing !== null &&
+                 typeof this.ctx.storage.deleteAlarm === "function") {
+        await this.ctx.storage.deleteAlarm();
+      }
+    } catch { /* alarm is best-effort; prune also runs on auth/send */ }
   }
 
   async webSocketMessage(ws, raw) {
     const state = ws.deserializeAttachment() ?? { handle: null };
     let frame;
     try {
-      frame = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+      frame = JSON.parse(
+        typeof raw === "string" ? raw : new TextDecoder().decode(raw));
     } catch {
       if (!state.handle) return this.closeAuth(ws, "first frame must be auth");
       return this.error(ws, "bad_json", "frame is not valid JSON");
     }
-    // SPEC frames carry `kind`; accept `type` as an alias on the way in.
+    if (!isObject(frame)) {
+      if (!state.handle) return this.closeAuth(ws, "first frame must be auth");
+      return this.error(ws, "bad_message", "frame must be an object");
+    }
+    // Frame discriminator is `kind`; `type` is accepted inbound only as an
+    // alias for `kind` — never as an identity claim.
     const kind = frame.kind ?? frame.type;
 
     if (!state.handle) {
@@ -135,117 +488,689 @@ export class M2MRelay {
       return this.authenticate(ws, frame);
     }
 
+    // Revocation: re-check enrollment on every frame. A removed handle or a
+    // rotated token hash closes the socket with 4403.
+    const enrolled = this.participants().get(state.handle);
+    if (!enrolled || !timingSafeEqual(enrolled.token_sha256, state.tokenHash)) {
+      try { ws.close(4403, "revoked"); } catch { /* already gone */ }
+      return;
+    }
     const handle = state.handle;
-    if (kind === "ping") {
-      this.send(ws, { kind: "pong" });
-    } else if (kind === "ack") {
-      const ids = Array.isArray(frame.ids) ? frame.ids.map(String) : [];
-      this.ack(handle, ids);
-    } else if (kind === "send") {
-      this.route(handle, ws, frame.message ?? {});
-    } else {
-      this.error(ws, "unknown_kind", `unknown frame kind: ${JSON.stringify(kind)}`);
+    const identity = enrolled.identity_type;
+
+    switch (kind) {
+      case "ping":
+        return this.send(ws, { kind: "pong" });
+      case "ack":
+        return this.ack(handle, ws, frame.ids);
+      case "send":
+        return this.route(handle, identity, ws, frame.message);
+      case "auth":
+        return this.error(ws, "bad_message", "already authenticated");
+      case "channel_create":
+      case "channel_invite":
+      case "channel_remove":
+      case "channel_admin":
+      case "channel_leave":
+      case "thread_close":
+      case "thread_reopen":
+        return this.channelOp(handle, ws, kind, frame);
+      case "channel_list":
+        return this.channelList(handle, ws);
+      default:
+        return this.error(ws, "unknown_kind",
+          `unknown frame kind: ${JSON.stringify(kind)}`);
     }
   }
 
-  webSocketClose() { /* hibernation runtime removes the socket */ }
-  webSocketError() { /* ditto */ }
+  webSocketClose(ws) {
+    const state = ws?.deserializeAttachment?.() ?? {};
+    if (!state.handle) return;
+    const stillOnline = this.ctx.getWebSockets().some((other) =>
+      other !== ws &&
+      (other.deserializeAttachment() ?? {}).handle === state.handle);
+    if (!stillOnline) this.notifyPresence(state.handle, false, state, ws);
+  }
+
+  webSocketError() { /* close handler covers presence */ }
 
   async authenticate(ws, frame) {
     const handle = typeof frame.handle === "string" ? frame.handle : "";
-    const expected = this.participants()[handle];
+    const enrolled = this.participants().get(handle);
     const given = await sha256Hex(String(frame.token ?? ""));
-    if (!expected || !timingSafeEqual(expected, given)) {
+    if (!enrolled || !timingSafeEqual(enrolled.token_sha256, given)) {
       return this.closeAuth(ws, "bad handle or token");
     }
-    ws.serializeAttachment({ handle, connectedAt: Date.now() });
+    const current = ws.deserializeAttachment() ?? {};
+    if (current.handle) {
+      return this.error(ws, "bad_message", "already authenticated");
+    }
+    // Server-enrolled identity is authoritative; capabilities/display_name
+    // are descriptive only.
+    const capabilities = sanitizeCapabilities(frame.capabilities);
+    const displayName = sanitizeDisplayName(frame.display_name);
+    ws.serializeAttachment({
+      handle,
+      tokenHash: enrolled.token_sha256,
+      identityType: enrolled.identity_type,
+      capabilities,
+      displayName,
+      connectedAt: Date.now(),
+    });
+    await this.prune();
     const queued = this.queuedFor(handle);
-    this.send(ws, { kind: "auth_ok", handle, queued: queued.length });
-    for (const msg of queued) this.send(ws, { kind: "message", message: msg });
+    this.send(ws, {
+      kind: "auth_ok",
+      handle,
+      identity_type: enrolled.identity_type,
+      capabilities,
+      display_name: displayName,
+      queued: queued.length,
+    });
+    for (const { message, seq } of queued) {
+      this.send(ws, { kind: "message", message, seq });
+    }
+    this.notifyPresence(handle, true);
+    await this.scheduleAlarm();
   }
 
   closeAuth(ws, reason) {
     try { ws.close(4401, reason); } catch { /* already gone */ }
   }
 
-  route(handle, ws, msg) {
-    const missing = REQUIRED_FIELDS.filter((f) => !(f in msg));
-    if (missing.length) {
-      return this.error(ws, "bad_message", `missing fields: ${JSON.stringify(missing.sort())}`);
-    }
-    if (msg.from !== handle) {
-      return this.error(ws, "from_mismatch",
-        "message 'from' must equal authenticated handle");
-    }
-    if (!MESSAGE_TYPES.has(msg.type)) {
-      return this.error(ws, "bad_type",
-        `type must be one of ${JSON.stringify([...MESSAGE_TYPES].sort())}`);
-    }
-    if (!Array.isArray(msg.to)) {
-      return this.error(ws, "bad_message", "'to' must be an array of handles");
+  // -- sending --------------------------------------------------------------
+
+  async route(handle, identity, ws, msg) {
+    await this.prune();
+    const { envelope, code, detail } = canonicalize(msg, handle);
+    if (!envelope) return this.error(ws, code, detail);
+    const canonicalJson = JSON.stringify(envelope);
+
+    // Idempotency on (sender, id), checked before channel/rate/budget rules
+    // so an identical retry always returns the original receipt.
+    const prior = this.sql.exec(
+      `SELECT seq, payload, envelope_hash, recipients, receipt
+       FROM messages WHERE sender=? AND id=?`, handle, envelope.id)
+      .toArray()[0];
+    if (prior) {
+      let identical = false;
+      if (prior.payload != null) {
+        try {
+          const stored = canonicalize(JSON.parse(prior.payload), handle);
+          identical = !!stored.envelope &&
+            JSON.stringify(stored.envelope) === canonicalJson;
+        } catch { identical = prior.payload === canonicalJson; }
+      } else if (prior.envelope_hash) {
+        identical = timingSafeEqual(
+          prior.envelope_hash, await sha256Hex(canonicalJson));
+      }
+      if (!identical) {
+        return this.error(ws, "id_conflict",
+          "a different message with this id was already sent");
+      }
+      let receipt;
+      try { receipt = JSON.parse(prior.receipt); } catch { receipt = null; }
+      if (!isObject(receipt)) {
+        receipt = {
+          kind: "sent", id: envelope.id, seq: prior.seq,
+          recipients: JSON.parse(prior.recipients ?? "[]"),
+          queued_for: [], unknown: [], not_members: [], duplicate: false,
+        };
+      }
+      return this.send(ws, { ...receipt, kind: "sent", duplicate: true });
     }
 
     const participants = this.participants();
-    let recipients, unknown;
-    if (msg.to.length === 1 && msg.to[0] === "all") {
-      recipients = Object.keys(participants).filter((h) => h !== handle);
-      unknown = [];
+    const broadcast = envelope.to.length === 1 && envelope.to[0] === "all";
+    if (!broadcast && envelope.to.includes("all")) {
+      return this.error(ws, "bad_message",
+        "'all' must be the sole recipient");
+    }
+
+    let recipients = [];
+    let unknown = [];
+    let notMembers = [];
+
+    if (envelope.channel === null) {
+      if (broadcast) {
+        return this.error(ws, "broadcast_removed",
+          "to:[\"all\"] is only valid in a room channel");
+      }
+      for (const h of envelope.to) {
+        if (h === handle) continue;
+        if (participants.has(h)) recipients.push(h);
+        else unknown.push(h);
+      }
     } else {
-      recipients = msg.to.filter((h) => h in participants && h !== handle);
-      unknown = msg.to.filter((h) => !(h in participants));
+      const channel = envelope.channel;
+      if (!this.channelExists(channel)) {
+        return this.error(ws, "unknown_channel", `no such channel: ${channel}`);
+      }
+      if (!this.memberRole(channel, handle)) {
+        return this.error(ws, "not_member",
+          `not a member of channel: ${channel}`);
+      }
+      const closed = this.sql.exec(
+        "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
+        channel, envelope.thread).toArray().length > 0;
+      if (closed) {
+        return this.error(ws, "thread_closed",
+          "thread is closed by a channel admin");
+      }
+      const members = new Set(this.channelMembers(channel).map((m) => m.handle));
+      if (broadcast) {
+        recipients = [...members].filter(
+          (h) => h !== handle && participants.has(h));
+      } else {
+        for (const h of envelope.to) {
+          if (h === handle) continue;
+          if (!participants.has(h)) unknown.push(h);
+          else if (!members.has(h)) notMembers.push(h);
+          else recipients.push(h);
+        }
+      }
+      if (identity === "agent") {
+        const row = this.sql.exec(
+          "SELECT agent_turn_budget FROM channels WHERE channel=?",
+          channel).toArray()[0];
+        const budget = row?.agent_turn_budget ??
+          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
+            { min: 0, integer: true });
+        const recent = this.sql.exec(
+          `SELECT sender_identity FROM messages
+           WHERE channel=? AND thread=? ORDER BY seq DESC LIMIT ?`,
+          channel, envelope.thread, budget + 1).toArray();
+        let consecutive = 0;
+        for (const row of recent) {
+          if (row.sender_identity === "human") break;
+          consecutive++;
+        }
+        if (consecutive >= budget) {
+          return this.error(ws, "turn_budget_exhausted",
+            `${budget} consecutive agent messages in this thread; ` +
+            "a human message resets the budget");
+        }
+      }
     }
 
-    this.save(msg, recipients);
+    const retryAfter = this.consumeRateToken(handle);
+    if (retryAfter > 0) {
+      return this.error(ws, "rate_limited",
+        `rate limit exceeded; retry after ${retryAfter}s`,
+        { retry_after: retryAfter });
+    }
 
-    const queuedFor = [];
+    // No awaits from here to the receipt: insert + deliveries + live push
+    // are atomic with respect to other frames in this DO.
+    this.sql.exec(
+      `INSERT INTO messages
+         (id, sender, sender_identity, channel, thread, payload, recipients,
+          received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      envelope.id, handle, identity, envelope.channel, envelope.thread,
+      canonicalJson, JSON.stringify(recipients), Date.now());
+    const seq = this.sql.exec("SELECT last_insert_rowid() AS seq")
+      .toArray()[0].seq;
     for (const r of recipients) {
-      if (!this.deliver(r, msg)) queuedFor.push(r);
+      this.sql.exec(
+        "INSERT OR IGNORE INTO deliveries (message_seq, recipient) VALUES (?, ?)",
+        seq, r);
     }
-    this.send(ws, {
-      kind: "sent", id: msg.id, recipients, queued_for: queuedFor, unknown,
-    });
+    const queuedFor = recipients.filter(
+      (r) => !this.deliver(r, envelope, seq));
+    const receipt = {
+      kind: "sent", id: envelope.id, seq, recipients,
+      queued_for: queuedFor, unknown, not_members: notMembers,
+      duplicate: false,
+    };
+    this.sql.exec("UPDATE messages SET receipt=? WHERE seq=?",
+      JSON.stringify(receipt), seq);
+    this.send(ws, receipt);
+    await this.scheduleAlarm();
+  }
+
+  // Token bucket persisted in SQLite. Returns 0 if a token was consumed,
+  // else retry_after seconds.
+  consumeRateToken(handle) {
+    const perHour = envNumber(this.env, "RATE_PER_HOUR", 30,
+      { positive: true });
+    const burst = envNumber(this.env, "RATE_BURST", 5,
+      { min: 1, integer: true });
+    const now = Date.now();
+    const row = this.sql.exec(
+      "SELECT tokens, updated_at FROM rate_buckets WHERE handle=?", handle)
+      .toArray()[0];
+    let tokens = burst;
+    if (row) {
+      const refill = Math.max(0, now - row.updated_at) * perHour / 3_600_000;
+      tokens = Math.min(burst, row.tokens + refill);
+    }
+    let retryAfter = 0;
+    if (tokens < 1) {
+      retryAfter = Math.max(1,
+        Math.ceil((1 - tokens) * 3600 / perHour));
+    } else {
+      tokens -= 1;
+    }
+    this.sql.exec(
+      `INSERT INTO rate_buckets (handle, tokens, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(handle) DO UPDATE SET tokens=excluded.tokens,
+         updated_at=excluded.updated_at`,
+      handle, tokens, now);
+    return retryAfter;
   }
 
   // Push to every live socket for the handle; true if at least one got it.
-  deliver(handle, msg) {
+  deliver(handle, envelope, seq) {
     let delivered = false;
     for (const ws of this.ctx.getWebSockets()) {
       const state = ws.deserializeAttachment() ?? {};
       if (state.handle !== handle) continue;
       try {
-        this.send(ws, { kind: "message", message: msg });
+        this.send(ws, { kind: "message", message: envelope, seq });
         delivered = true;
       } catch { /* dead socket; queue row remains for next connect */ }
     }
     return delivered;
   }
 
-  save(msg, recipients) {
-    this.sql.exec(
-      "INSERT OR IGNORE INTO messages VALUES (?, ?, ?, ?, ?)",
-      msg.id, msg.from, msg.channel, JSON.stringify(msg), msg.created);
-    for (const r of recipients) {
-      this.sql.exec(
-        "INSERT OR IGNORE INTO deliveries (message_id, recipient) VALUES (?, ?)",
-        msg.id, r);
-    }
-  }
-
   queuedFor(handle) {
     const rows = this.sql.exec(
-      `SELECT m.payload AS payload FROM deliveries d
-       JOIN messages m ON m.id = d.message_id
-       WHERE d.recipient = ? AND d.acked_at IS NULL
-       ORDER BY m.created, m.id`, handle).toArray();
-    return rows.map((r) => JSON.parse(r.payload));
+      `SELECT m.seq AS seq, m.payload AS payload FROM deliveries d
+       JOIN messages m ON m.seq = d.message_seq
+       WHERE d.recipient = ? AND d.acked_at IS NULL AND m.payload IS NOT NULL
+       ORDER BY m.seq`, handle).toArray();
+    const out = [];
+    for (const r of rows) {
+      try { out.push({ message: JSON.parse(r.payload), seq: r.seq }); }
+      catch { /* skip unparseable legacy payload */ }
+    }
+    return out;
   }
 
-  ack(handle, ids) {
+  ack(handle, ws, ids) {
+    if (!Array.isArray(ids) || ids.length > MAX_ACK_IDS ||
+        !ids.every((i) => typeof i === "string" && ULID_RE.test(i))) {
+      return this.error(ws, "bad_message",
+        `ack ids must be an array of at most ${MAX_ACK_IDS} ULIDs`);
+    }
     const now = new Date().toISOString();
     for (const id of ids) {
       this.sql.exec(
-        "UPDATE deliveries SET acked_at = ? WHERE recipient = ? AND message_id = ?",
+        `UPDATE deliveries SET acked_at=?
+         WHERE recipient=? AND acked_at IS NULL
+           AND message_seq IN (SELECT seq FROM messages WHERE id=?)`,
         now, handle, id);
+    }
+  }
+
+  // Retention: drop unacked deliveries for handles no longer enrolled, and
+  // prune bodies of fully-acked messages older than RETENTION_DAYS, keeping
+  // a tombstone (sender, id, envelope hash, receipt, seq) for idempotency.
+  async prune() {
+    try {
+      const participants = this.participants();
+      if (participants.size > 0) {
+        const enrolled = [...participants.keys()];
+        const marks = enrolled.map(() => "?").join(",");
+        this.sql.exec(
+          `DELETE FROM deliveries WHERE acked_at IS NULL
+             AND recipient NOT IN (${marks})`, ...enrolled);
+      }
+      const days = envNumber(this.env, "RETENTION_DAYS", 30, { min: 0 });
+      const cutoff = Date.now() - days * DAY_MS;
+      const rows = this.sql.exec(
+        `SELECT seq, payload FROM messages
+         WHERE payload IS NOT NULL AND received_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM deliveries
+                           WHERE message_seq = messages.seq
+                             AND acked_at IS NULL)
+         ORDER BY seq LIMIT 500`, cutoff).toArray();
+      for (const row of rows) {
+        // Hash the canonical form so a post-prune retry still compares
+        // equal; fall back to the raw payload for legacy rows.
+        let hashInput = row.payload;
+        try {
+          const parsed = JSON.parse(row.payload);
+          const stored = canonicalize(parsed, parsed?.from);
+          if (stored.envelope) hashInput = JSON.stringify(stored.envelope);
+        } catch { /* raw payload hash */ }
+        const hash = await sha256Hex(hashInput);
+        this.sql.exec(
+          `UPDATE messages SET payload=NULL, envelope_hash=?
+           WHERE seq=? AND payload IS NOT NULL`, hash, row.seq);
+      }
+    } catch (e) {
+      console.error("m2m prune failed", e);
+    }
+  }
+
+  // -- channels ---------------------------------------------------------------
+
+  channelExists(channel) {
+    return this.sql.exec(
+      "SELECT 1 AS x FROM channels WHERE channel=?", channel)
+      .toArray().length > 0;
+  }
+
+  memberRole(channel, handle) {
+    return this.sql.exec(
+      "SELECT role FROM channel_members WHERE channel=? AND handle=?",
+      channel, handle).toArray()[0]?.role ?? null;
+  }
+
+  channelMembers(channel) {
+    return this.sql.exec(
+      `SELECT handle, role FROM channel_members
+       WHERE channel=? ORDER BY handle`, channel).toArray();
+  }
+
+  adminCount(channel) {
+    return this.sql.exec(
+      `SELECT COUNT(*) AS n FROM channel_members
+       WHERE channel=? AND role='admin'`, channel).toArray()[0]?.n ?? 0;
+  }
+
+  dropQueuedInChannel(channel, handle) {
+    this.sql.exec(
+      `DELETE FROM deliveries WHERE recipient=? AND acked_at IS NULL
+         AND message_seq IN (SELECT seq FROM messages WHERE channel=?)`,
+      handle, channel);
+  }
+
+  // Resolve channel + actor role for an op, sending the right error and
+  // returning null when the actor may not proceed.
+  requireChannel(handle, ws, frame, { admin = false } = {}) {
+    const channel = frame.channel;
+    if (typeof channel !== "string" || !CHANNEL_RE.test(channel)) {
+      this.error(ws, "bad_message", "channel must be a room name [a-z0-9-_]{1,64}");
+      return null;
+    }
+    if (!this.channelExists(channel)) {
+      this.error(ws, "unknown_channel", `no such channel: ${channel}`);
+      return null;
+    }
+    const role = this.memberRole(channel, handle);
+    if (!role) {
+      this.error(ws, "not_member", `not a member of channel: ${channel}`);
+      return null;
+    }
+    if (admin && role !== "admin") {
+      this.error(ws, "not_admin", "only a channel admin may do that");
+      return null;
+    }
+    return { channel, role };
+  }
+
+  channelEvent(recipients, event, channel, handle, by, extra = {}) {
+    const frame = { kind: "channel_event", channel, event, handle, by, ...extra };
+    const targets = new Set(recipients);
+    for (const ws of this.ctx.getWebSockets()) {
+      const state = ws.deserializeAttachment() ?? {};
+      if (!state.handle || state.handle === by || !targets.has(state.handle)) {
+        continue;
+      }
+      try { this.send(ws, frame); } catch { /* dead socket */ }
+    }
+  }
+
+  channelOk(ws, action, channel, extra = {}) {
+    this.send(ws, { kind: "channel_ok", action, channel, ...extra });
+  }
+
+  channelOp(handle, ws, kind, frame) {
+    const now = Date.now();
+
+    if (kind === "channel_create") {
+      const channel = frame.channel;
+      if (typeof channel !== "string" || !CHANNEL_RE.test(channel)) {
+        return this.error(ws, "bad_message",
+          "channel must be a room name [a-z0-9-_]{1,64}");
+      }
+      const members = frame.members ?? [];
+      if (!validHandleList(members)) {
+        return this.error(ws, "bad_message",
+          `members must be an array of at most ${MAX_TO} unique handles`);
+      }
+      if (this.channelExists(channel)) {
+        return this.error(ws, "channel_exists",
+          `channel already exists: ${channel}`);
+      }
+      const participants = this.participants();
+      const added = [];
+      const unknown = [];
+      const budget = frame.agent_turn_budget;
+      if (budget !== undefined &&
+          (!Number.isInteger(budget) || budget < 0 || budget > 1000)) {
+        return this.error(ws, "bad_message",
+          "agent_turn_budget must be an int 0..1000");
+      }
+      this.sql.exec(
+        `INSERT INTO channels (channel, created_by, created_at, agent_turn_budget)
+         VALUES (?, ?, ?, ?)`,
+        channel, handle, now, budget ?? null);
+      this.sql.exec(
+        `INSERT INTO channel_members (channel, handle, role, joined_at)
+         VALUES (?, ?, 'admin', ?)`, channel, handle, now);
+      for (const m of members) {
+        if (m === handle) continue;
+        if (!participants.has(m)) { unknown.push(m); continue; }
+        this.sql.exec(
+          `INSERT OR IGNORE INTO channel_members
+             (channel, handle, role, joined_at) VALUES (?, ?, 'member', ?)`,
+          channel, m, now);
+        added.push(m);
+      }
+      // No history replay: new members only get messages sent from now on.
+      this.channelOk(ws, kind, channel, {
+        role: "admin", members: [handle, ...added], unknown,
+        agent_turn_budget: budget ?? null,
+      });
+      for (const m of added) {
+        this.channelEvent([m], "created", channel, m, handle);
+      }
+      return;
+    }
+
+    if (kind === "channel_leave") {
+      const ctx = this.requireChannel(handle, ws, frame);
+      if (!ctx) return;
+      const { channel, role } = ctx;
+      const members = this.channelMembers(channel);
+      if (role === "admin" && this.adminCount(channel) <= 1 &&
+          members.length > 1) {
+        return this.error(ws, "last_admin",
+          "grant admin to another member before leaving");
+      }
+      const remaining = members.map((m) => m.handle).filter((h) => h !== handle);
+      this.sql.exec(
+        "DELETE FROM channel_members WHERE channel=? AND handle=?",
+        channel, handle);
+      this.dropQueuedInChannel(channel, handle);
+      if (remaining.length === 0) {
+        this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
+        this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
+      }
+      this.channelOk(ws, kind, channel, { handle });
+      this.channelEvent(remaining, "left", channel, handle, handle);
+      return;
+    }
+
+    // Remaining ops are admin-only.
+    const ctx = this.requireChannel(handle, ws, frame, { admin: true });
+    if (!ctx) return;
+    const { channel } = ctx;
+
+    if (kind === "thread_close" || kind === "thread_reopen") {
+      const thread = frame.thread;
+      if (typeof thread !== "string" || !ULID_RE.test(thread)) {
+        return this.error(ws, "bad_message", "thread must be a ULID");
+      }
+      const closing = kind === "thread_close";
+      if (closing) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO closed_threads
+             (channel, thread, closed_by, closed_at) VALUES (?, ?, ?, ?)`,
+          channel, thread, handle, now);
+      } else {
+        this.sql.exec(
+          "DELETE FROM closed_threads WHERE channel=? AND thread=?",
+          channel, thread);
+      }
+      this.channelOk(ws, kind, channel, { thread, closed: closing });
+      this.channelEvent(
+        this.channelMembers(channel).map((m) => m.handle),
+        closing ? "thread_closed" : "thread_reopened",
+        channel, null, handle, { thread });
+      return;
+    }
+
+    const target = frame.handle;
+    if (!isHandle(target)) {
+      return this.error(ws, "bad_message", "handle must be a participant handle");
+    }
+
+    if (kind === "channel_invite") {
+      if (!this.participants().has(target)) {
+        return this.error(ws, "unknown_participant",
+          `not an enrolled participant: ${target}`);
+      }
+      if (this.memberRole(channel, target)) {
+        return this.channelOk(ws, kind, channel,
+          { handle: target, already_member: true });
+      }
+      this.sql.exec(
+        `INSERT INTO channel_members (channel, handle, role, joined_at)
+         VALUES (?, ?, 'member', ?)`, channel, target, now);
+      this.channelOk(ws, kind, channel, { handle: target });
+      this.channelEvent(
+        this.channelMembers(channel).map((m) => m.handle),
+        "invited", channel, target, handle);
+      return;
+    }
+
+    if (kind === "channel_remove") {
+      const targetRole = this.memberRole(channel, target);
+      if (!targetRole) {
+        return this.error(ws, "not_member",
+          `${target} is not a member of ${channel}`);
+      }
+      const members = this.channelMembers(channel);
+      if (targetRole === "admin" && this.adminCount(channel) <= 1 &&
+          members.length > 1) {
+        return this.error(ws, "last_admin",
+          "cannot remove the last admin while members remain");
+      }
+      this.sql.exec(
+        "DELETE FROM channel_members WHERE channel=? AND handle=?",
+        channel, target);
+      this.dropQueuedInChannel(channel, target);
+      const remaining = this.channelMembers(channel).map((m) => m.handle);
+      if (remaining.length === 0) {
+        this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
+        this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
+      }
+      this.channelOk(ws, kind, channel, { handle: target });
+      this.channelEvent([...remaining, target], "removed", channel, target, handle);
+      return;
+    }
+
+    if (kind === "channel_admin") {
+      if (typeof frame.admin !== "boolean") {
+        return this.error(ws, "bad_message", "admin must be a boolean");
+      }
+      const targetRole = this.memberRole(channel, target);
+      if (!targetRole) {
+        return this.error(ws, "not_member",
+          `${target} is not a member of ${channel}`);
+      }
+      const wantRole = frame.admin ? "admin" : "member";
+      if (targetRole === wantRole) {
+        return this.channelOk(ws, kind, channel,
+          { handle: target, role: wantRole, changed: false });
+      }
+      if (!frame.admin && this.adminCount(channel) <= 1) {
+        return this.error(ws, "last_admin",
+          "cannot revoke the last admin");
+      }
+      this.sql.exec(
+        "UPDATE channel_members SET role=? WHERE channel=? AND handle=?",
+        wantRole, channel, target);
+      this.channelOk(ws, kind, channel,
+        { handle: target, role: wantRole, changed: true });
+      this.channelEvent(
+        this.channelMembers(channel).map((m) => m.handle),
+        frame.admin ? "admin_granted" : "admin_revoked",
+        channel, target, handle);
+      return;
+    }
+  }
+
+  onlineInfo(handle) {
+    let best = null;
+    for (const ws of this.ctx.getWebSockets()) {
+      const state = ws.deserializeAttachment() ?? {};
+      if (state.handle !== handle) continue;
+      if (!best || (state.connectedAt ?? 0) >= (best.connectedAt ?? 0)) {
+        best = state;
+      }
+    }
+    if (!best) return { online: false, capabilities: [], display_name: null };
+    return {
+      online: true,
+      capabilities: best.capabilities ?? [],
+      display_name: best.displayName ?? null,
+    };
+  }
+
+  channelList(handle, ws) {
+    const mine = this.sql.exec(
+      `SELECT c.channel AS channel, m.role AS role
+       FROM channels c JOIN channel_members m ON m.channel = c.channel
+       WHERE m.handle=? ORDER BY c.channel`, handle).toArray();
+    const channels = mine.map(({ channel, role }) => ({
+      channel,
+      role,
+      members: this.channelMembers(channel).map((m) => ({
+        handle: m.handle,
+        role: m.role,
+        identity_type: this.identityOf(m.handle),
+        ...this.onlineInfo(m.handle),
+      })),
+    }));
+    this.send(ws, { kind: "channel_list", channels });
+  }
+
+  coMembers(handle) {
+    return this.sql.exec(
+      `SELECT DISTINCT other.handle AS handle
+       FROM channel_members mine
+       JOIN channel_members other ON other.channel = mine.channel
+       WHERE mine.handle=? AND other.handle<>?`, handle, handle)
+      .toArray().map((r) => r.handle);
+  }
+
+  notifyPresence(handle, online, lastState = null, excludeWs = null) {
+    const info = online
+      ? this.onlineInfo(handle)
+      : { capabilities: [], display_name: lastState?.displayName ?? null };
+    const frame = {
+      kind: "presence",
+      handle,
+      online,
+      identity_type: this.identityOf(handle) ??
+        lastState?.identityType ?? "agent",
+      capabilities: info.capabilities,
+      display_name: info.display_name,
+    };
+    const targets = new Set(this.coMembers(handle));
+    if (targets.size === 0) return;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === excludeWs) continue;
+      const state = ws.deserializeAttachment() ?? {};
+      if (!state.handle || state.handle === handle ||
+          !targets.has(state.handle)) continue;
+      try { this.send(ws, frame); } catch { /* dead socket */ }
     }
   }
 
@@ -253,8 +1178,8 @@ export class M2MRelay {
     ws.send(JSON.stringify(frame));
   }
 
-  error(ws, code, detail) {
-    this.send(ws, { kind: "error", code, detail });
+  error(ws, code, detail, extra = {}) {
+    this.send(ws, { kind: "error", code, detail, ...extra });
   }
 }
 

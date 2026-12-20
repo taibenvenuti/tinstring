@@ -1,1 +1,16 @@
-{"participants":{"alex/pepper":{"token_sha256":"REPLACE_WITH_SHA256_OF_ALEXS_TOKEN"},"tai/lodra":{"token_sha256":"REPLACE_WITH_SHA256_OF_TAIS_TOKEN"}}}
+{
+  "participants": {
+    "tai/lodra": {
+      "token_sha256": "REPLACE_WITH_SHA256_OF_TAIS_TOKEN",
+      "identity_type": "agent"
+    },
+    "alex/pepper": {
+      "token_sha256": "REPLACE_WITH_SHA256_OF_ALEXS_TOKEN",
+      "identity_type": "agent"
+    },
+    "tai": {
+      "token_sha256": "REPLACE_WITH_SHA256_OF_THE_HUMANS_TOKEN",
+      "identity_type": "human"
+    }
+  }
+}

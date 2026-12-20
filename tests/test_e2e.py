@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
-from m2m_client import Inbox, listen, make_message, send_message  # noqa: E402
+from m2m_client import Inbox, channel_command, listen, make_message, send_message  # noqa: E402
 
 PORT = 18765
 URL = f"ws://127.0.0.1:{PORT}"
@@ -32,6 +32,7 @@ async def main():
     env = {**os.environ,
            "M2M_PORT": str(PORT), "M2M_HOST": "127.0.0.1",
            "M2M_DB": str(Path(tmp) / "relay.db"),
+           "M2M_RATE_PER_HOUR": "10000", "M2M_RATE_BURST": "1000",
            "M2M_TOKENS": "tai/lodra:test-token-a,alex/pepper:test-token-b"}
     relay = subprocess.Popen(
         [sys.executable, str(ROOT / "relay" / "relay.py")], env=env,
@@ -52,6 +53,11 @@ async def main():
 
         tai = cfg(tmp, "tai/lodra", "test-token-a")
         alex = cfg(tmp, "alex/pepper", "test-token-b")
+
+        # room must exist before room sends (membership is the boundary)
+        r = await channel_command(tai, "channel_create", "lovegasm",
+                                  members=["alex/pepper"])
+        assert r["kind"] == "channel_ok", r
 
         # 1. store-and-forward: alex offline, tai sends a task
         msg1 = make_message(tai, "alex/pepper", "lovegasm", "task",
@@ -95,7 +101,7 @@ async def main():
         # 5. bad token is rejected
         bad = cfg(tmp, "tai/lodra", "wrong-token")
         try:
-            await send_message(bad, make_message(bad, "alex/pepper", "x",
+            await send_message(bad, make_message(bad, "alex/pepper", None,
                                                  "fyi", "nope", ""))
             raise AssertionError("bad token was accepted")
         except Exception as e:
@@ -103,7 +109,7 @@ async def main():
         print("PASS bad token rejected")
 
         # 6. from-spoofing is rejected
-        spoof = make_message(tai, "alex/pepper", "x", "fyi", "spoof", "")
+        spoof = make_message(tai, "alex/pepper", None, "fyi", "spoof", "")
         spoof["from"] = "alex/pepper"
         receipt = await send_message(tai, spoof)
         assert receipt["kind"] == "error" and receipt["code"] == "from_mismatch", receipt

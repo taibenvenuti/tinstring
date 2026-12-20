@@ -8,24 +8,53 @@ Config (env):
   M2M_PORT            bind port            (default 8765)
   M2M_DB              sqlite path          (default ./m2m-relay.db)
   M2M_PARTICIPANTS    path to participants.json (default ./participants.json)
-                      format: {"participants": {"tai/lodra": {"token_sha256": "<hex>"}}}
+                      format: {"participants": {"tai/lodra": {
+                                  "token_sha256": "<hex>",
+                                  "identity_type": "agent" | "human"}}}
+                      Legacy hash-only entries (a bare string, or an object
+                      without identity_type) default to identity_type "agent".
+                      The file is reloaded when its mtime changes (checked on
+                      auth and on every frame): removing a handle or changing
+                      its token hash revokes live sockets (close 4403) and,
+                      for removals, drops that handle's queued deliveries.
   M2M_TOKENS          alternative inline config, comma-separated handle:token
-                      pairs (tokens are hashed in memory; prefer the file)
+                      pairs (hashed in memory, identity_type "agent"; prefer
+                      the file)
+  M2M_RATE_PER_HOUR   sustained send rate per participant (default 30)
+  M2M_RATE_BURST      token-bucket burst capacity        (default 5)
+  M2M_RETENTION_DAYS  prune acked message bodies after this many days,
+                      keeping an idempotency tombstone   (default 30)
 
 Usage:
   python relay.py                 # run the relay
   python relay.py --hash-token    # read a token from stdin, print its sha256
   python relay.py --gen-token     # print a fresh random token + its hash
+
+Notes:
+  * Direct mail has channel=null; the legacy relay-wide broadcast
+    (to=["all"] with no channel) is removed. Rooms are server-side channels
+    created with channel_create; to=["all"] inside a room means all other
+    members.
+  * Sends are idempotent on (sender, id): an identical retry returns the
+    original receipt with duplicate=true; a changed retry is id_conflict.
+  * A pre-v0.2 database (messages keyed by id alone) is migrated in place on
+    startup: old tables are renamed *_old_v0, rows copied into the new schema
+    (synthesised receipts, seq assigned in old created/id order), and queued
+    deliveries keep replaying. Migrated channel labels do not become rooms;
+    create the channel to send to it again.
 """
 
 import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import secrets
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 
 from websockets.asyncio.server import serve
@@ -33,206 +62,911 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 MESSAGE_TYPES = {"message", "task", "result", "question", "decision", "fyi"}
-REQUIRED_FIELDS = {"m2m", "id", "channel", "thread", "from", "to", "type",
-                   "created", "subject", "body"}
+IDENTITY_TYPES = {"agent", "human"}
+ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{0,63}$")
+MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
+DEFAULT_TURN_BUDGET = 6
 
 
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def load_participants() -> dict:
-    """Return {handle: token_sha256}."""
-    inline = os.environ.get("M2M_TOKENS", "").strip()
-    if inline:
-        out = {}
-        for pair in inline.split(","):
-            handle, _, token = pair.partition(":")
-            if handle and token:
-                out[handle.strip()] = sha256_hex(token.strip())
-        return out
-    path = os.environ.get("M2M_PARTICIPANTS", "participants.json")
-    with open(path) as f:
-        data = json.load(f)
-    return {h: v["token_sha256"] for h, v in data["participants"].items()}
+def canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --------------------------------------------------------------------------
+# Participants config (reloadable; server-enrolled identity_type is law)
+# --------------------------------------------------------------------------
+
+def parse_participants(data) -> dict:
+    """Return {handle: {"token_sha256": hex, "identity_type": str}}."""
+    raw = data.get("participants", data) if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        raise ValueError("participants config must be an object")
+    out = {}
+    for handle, value in raw.items():
+        if not isinstance(handle, str) or not handle:
+            raise ValueError(f"bad handle {handle!r}")
+        if isinstance(value, str):                     # legacy hash-only
+            token_hash, identity = value, "agent"
+        elif isinstance(value, dict):
+            token_hash = value.get("token_sha256", "")
+            identity = value.get("identity_type", "agent")
+        else:
+            raise ValueError(f"bad entry for {handle!r}")
+        if not isinstance(token_hash, str) or not token_hash:
+            raise ValueError(f"missing token_sha256 for {handle!r}")
+        if identity not in IDENTITY_TYPES:
+            raise ValueError(f"bad identity_type for {handle!r}: {identity!r}")
+        out[handle] = {"token_sha256": token_hash.strip().lower(),
+                       "identity_type": identity}
+    return out
+
+
+class Participants:
+    """Participants from M2M_TOKENS (fixed) or a JSON file (mtime-reloaded)."""
+
+    def __init__(self):
+        self.path = None
+        self.stamp = None
+        inline = os.environ.get("M2M_TOKENS", "").strip()
+        if inline:
+            self.current = {}
+            for pair in inline.split(","):
+                handle, _, token = pair.partition(":")
+                if handle.strip() and token.strip():
+                    self.current[handle.strip()] = {
+                        "token_sha256": sha256_hex(token.strip()),
+                        "identity_type": "agent"}
+        else:
+            self.path = os.environ.get("M2M_PARTICIPANTS", "participants.json")
+            self.current = self._read()
+            self.stamp = self._stat()
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _read(self):
+        with open(self.path) as f:
+            return parse_participants(json.load(f))
+
+    def reload_if_changed(self):
+        """Return (removed_handles, revoked_handles) or None if unchanged.
+
+        Revoked = removed or token hash changed. A broken new file keeps the
+        old config (logged), rather than locking everyone out.
+        """
+        if self.path is None:
+            return None
+        stamp = self._stat()
+        if stamp == self.stamp:
+            return None
+        self.stamp = stamp
+        try:
+            new = self._read()
+        except Exception as exc:  # keep serving with the last good config
+            print(f"m2m relay: participants reload failed, keeping old: {exc}",
+                  file=sys.stderr, flush=True)
+            return None
+        removed = [h for h in self.current if h not in new]
+        revoked = removed + [h for h in new
+                             if h in self.current
+                             and new[h]["token_sha256"]
+                             != self.current[h]["token_sha256"]]
+        self.current = new
+        return removed, revoked
+
+
+# --------------------------------------------------------------------------
+# Store
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    id TEXT NOT NULL,
+    channel TEXT,
+    thread TEXT,
+    sender_type TEXT NOT NULL DEFAULT 'agent',
+    envelope TEXT,
+    envelope_hash TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    pruned INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (sender, id)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    seq INTEGER NOT NULL REFERENCES messages(seq),
+    recipient TEXT NOT NULL,
+    acked_at REAL,
+    PRIMARY KEY (seq, recipient)
+);
+CREATE TABLE IF NOT EXISTS channels (
+    name TEXT PRIMARY KEY,
+    created_by TEXT NOT NULL,
+    agent_turn_budget INTEGER NOT NULL DEFAULT 6,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_members (
+    channel TEXT NOT NULL REFERENCES channels(name),
+    handle TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (channel, handle)
+);
+CREATE TABLE IF NOT EXISTS closed_threads (
+    channel TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    PRIMARY KEY (channel, thread)
+);
+"""
 
 
 class Store:
-    """SQLite-backed message store with per-recipient delivery rows."""
-
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self._migrate_legacy()
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    def _migrate_legacy(self):
+        cols = [r[1] for r in
+                self.db.execute("PRAGMA table_info(messages)").fetchall()]
+        if not cols or "seq" in cols:
+            return  # fresh db, or already current schema
+        # v0 schema: messages(id PK, sender, channel, payload, created),
+        # deliveries(message_id, recipient, acked_at ISO text).
         self.db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                sender TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS deliveries (
-                message_id TEXT NOT NULL REFERENCES messages(id),
-                recipient TEXT NOT NULL,
-                acked_at TEXT,
-                PRIMARY KEY (message_id, recipient)
-            );
-            """
-        )
+            "ALTER TABLE messages RENAME TO messages_old_v0;"
+            "ALTER TABLE deliveries RENAME TO deliveries_old_v0;")
+        self.db.executescript(SCHEMA)
+        old = self.db.execute(
+            "SELECT * FROM messages_old_v0 ORDER BY created, id").fetchall()
+        for row in old:
+            try:
+                envelope = json.loads(row["payload"])
+            except (ValueError, TypeError):
+                envelope = {"id": row["id"], "from": row["sender"]}
+            env_json = canonical_json(envelope)
+            recipients = [r[0] for r in self.db.execute(
+                "SELECT recipient FROM deliveries_old_v0 WHERE message_id=?",
+                (row["id"],)).fetchall()]
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO messages (sender,id,channel,thread,"
+                "sender_type,envelope,envelope_hash,receipt,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (row["sender"], row["id"], row["channel"] or None,
+                 envelope.get("thread") if isinstance(envelope, dict) else None,
+                 "agent", env_json, sha256_hex(env_json), "{}", time.time()))
+            if cur.rowcount == 0:
+                continue
+            seq = cur.lastrowid
+            receipt = {"kind": "sent", "id": row["id"], "seq": seq,
+                       "recipients": recipients, "queued_for": [],
+                       "unknown": [], "not_members": [], "duplicate": False}
+            self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
+                            (json.dumps(receipt), seq))
+            for d in self.db.execute(
+                    "SELECT recipient, acked_at FROM deliveries_old_v0 "
+                    "WHERE message_id=?", (row["id"],)).fetchall():
+                acked = None
+                if d["acked_at"]:
+                    try:
+                        acked = datetime.fromisoformat(
+                            d["acked_at"]).timestamp()
+                    except ValueError:
+                        acked = time.time()
+                self.db.execute(
+                    "INSERT OR IGNORE INTO deliveries VALUES (?,?,?)",
+                    (seq, d["recipient"], acked))
         self.db.commit()
 
-    def save(self, msg: dict, recipients: list) -> None:
-        self.db.execute(
-            "INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?)",
-            (msg["id"], msg["from"], msg["channel"], json.dumps(msg), msg["created"]),
-        )
+    # -- messages ---------------------------------------------------------
+    def find(self, sender, msg_id):
+        return self.db.execute(
+            "SELECT * FROM messages WHERE sender=? AND id=?",
+            (sender, msg_id)).fetchone()
+
+    def insert(self, envelope, sender_type, recipients, queued_for,
+               unknown, not_members):
+        env_json = canonical_json(envelope)
+        cur = self.db.execute(
+            "INSERT INTO messages (sender,id,channel,thread,sender_type,"
+            "envelope,envelope_hash,receipt,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (envelope["from"], envelope["id"], envelope["channel"],
+             envelope["thread"], sender_type, env_json, sha256_hex(env_json),
+             "{}", time.time()))
+        seq = cur.lastrowid
+        receipt = {"kind": "sent", "id": envelope["id"], "seq": seq,
+                   "recipients": recipients, "queued_for": queued_for,
+                   "unknown": unknown, "not_members": not_members,
+                   "duplicate": False}
+        self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
+                        (json.dumps(receipt), seq))
         self.db.executemany(
-            "INSERT OR IGNORE INTO deliveries (message_id, recipient) VALUES (?,?)",
-            [(msg["id"], r) for r in recipients],
-        )
+            "INSERT OR IGNORE INTO deliveries (seq, recipient) VALUES (?,?)",
+            [(seq, r) for r in recipients])
         self.db.commit()
+        return seq, receipt
 
-    def queued_for(self, handle: str) -> list:
+    def queued_for(self, handle):
         rows = self.db.execute(
-            """SELECT m.payload FROM deliveries d JOIN messages m
-               ON m.id = d.message_id
-               WHERE d.recipient = ? AND d.acked_at IS NULL
-               ORDER BY m.created, m.id""",
-            (handle,),
-        ).fetchall()
-        return [json.loads(r[0]) for r in rows]
+            """SELECT m.seq, m.envelope FROM deliveries d
+               JOIN messages m ON m.seq = d.seq
+               WHERE d.recipient=? AND d.acked_at IS NULL
+                 AND m.envelope IS NOT NULL
+               ORDER BY m.seq""", (handle,)).fetchall()
+        return [(r["seq"], json.loads(r["envelope"])) for r in rows]
 
-    def ack(self, handle: str, ids: list) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+    def ack(self, handle, ids):
+        now = time.time()
         self.db.executemany(
-            "UPDATE deliveries SET acked_at = ? WHERE recipient = ? AND message_id = ?",
-            [(now, handle, i) for i in ids],
-        )
+            """UPDATE deliveries SET acked_at=?
+               WHERE recipient=? AND acked_at IS NULL
+                 AND seq IN (SELECT seq FROM messages WHERE id=?)""",
+            [(now, handle, i) for i in ids])
         self.db.commit()
 
+    def drop_queued(self, handle, channel=None):
+        if channel is None:
+            self.db.execute(
+                "DELETE FROM deliveries WHERE recipient=? AND acked_at IS NULL",
+                (handle,))
+        else:
+            self.db.execute(
+                """DELETE FROM deliveries WHERE recipient=? AND acked_at IS NULL
+                   AND seq IN (SELECT seq FROM messages WHERE channel=?)""",
+                (handle, channel))
+        self.db.commit()
+
+    def agent_streak(self, channel, thread):
+        streak = 0
+        for row in self.db.execute(
+                "SELECT sender_type FROM messages WHERE channel=? AND thread=? "
+                "ORDER BY seq DESC", (channel, thread)):
+            if row[0] != "agent":
+                break
+            streak += 1
+        return streak
+
+    def prune(self, retention_days):
+        cutoff = time.time() - retention_days * 86400
+        seqs = [r[0] for r in self.db.execute(
+            """SELECT m.seq FROM messages m WHERE m.pruned=0 AND (
+                   (NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.seq=m.seq)
+                    AND m.created_at < ?)
+                   OR (EXISTS (SELECT 1 FROM deliveries d WHERE d.seq=m.seq)
+                       AND NOT EXISTS (SELECT 1 FROM deliveries d
+                                       WHERE d.seq=m.seq AND d.acked_at IS NULL)
+                       AND (SELECT MAX(acked_at) FROM deliveries d
+                            WHERE d.seq=m.seq) < ?))""",
+            (cutoff, cutoff)).fetchall()]
+        for seq in seqs:  # keep tombstone: sender,id,hash,receipt,seq
+            self.db.execute(
+                "UPDATE messages SET envelope=NULL, pruned=1 WHERE seq=?",
+                (seq,))
+            self.db.execute("DELETE FROM deliveries WHERE seq=?", (seq,))
+        if seqs:
+            self.db.commit()
+
+    # -- channels ---------------------------------------------------------
+    def channel(self, name):
+        return self.db.execute(
+            "SELECT * FROM channels WHERE name=?", (name,)).fetchone()
+
+    def members(self, name):
+        return self.db.execute(
+            "SELECT * FROM channel_members WHERE channel=? "
+            "ORDER BY joined_at, handle", (name,)).fetchall()
+
+    def member(self, name, handle):
+        return self.db.execute(
+            "SELECT * FROM channel_members WHERE channel=? AND handle=?",
+            (name, handle)).fetchone()
+
+    def channels_of(self, handle):
+        return [r[0] for r in self.db.execute(
+            "SELECT channel FROM channel_members WHERE handle=? ORDER BY channel",
+            (handle,)).fetchall()]
+
+    def co_members(self, handle):
+        return [r[0] for r in self.db.execute(
+            """SELECT DISTINCT m2.handle FROM channel_members m1
+               JOIN channel_members m2 ON m2.channel = m1.channel
+               WHERE m1.handle=? AND m2.handle != ?""",
+            (handle, handle)).fetchall()]
+
+    def create_channel(self, name, creator, member_handles, budget):
+        self.db.execute("INSERT INTO channels VALUES (?,?,?,?)",
+                        (name, creator, budget, now_iso()))
+        self.db.execute("INSERT INTO channel_members VALUES (?,?,?,?)",
+                        (name, creator, "admin", now_iso()))
+        for h in member_handles:
+            if h != creator:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO channel_members VALUES (?,?,?,?)",
+                    (name, h, "member", now_iso()))
+        self.db.commit()
+
+    def add_member(self, name, handle):
+        self.db.execute(
+            "INSERT OR IGNORE INTO channel_members VALUES (?,?,?,?)",
+            (name, handle, "member", now_iso()))
+        self.db.commit()
+
+    def remove_member(self, name, handle):
+        self.db.execute(
+            "DELETE FROM channel_members WHERE channel=? AND handle=?",
+            (name, handle))
+        remaining = self.members(name)
+        if not remaining:  # empty room disappears, name freed
+            self.db.execute("DELETE FROM channels WHERE name=?", (name,))
+            self.db.execute("DELETE FROM closed_threads WHERE channel=?",
+                            (name,))
+        elif not any(m["role"] == "admin" for m in remaining):
+            self.db.execute(  # promote longest-standing member
+                "UPDATE channel_members SET role='admin' "
+                "WHERE channel=? AND handle=?", (name, remaining[0]["handle"]))
+        self.db.commit()
+
+    def set_role(self, name, handle, role):
+        self.db.execute(
+            "UPDATE channel_members SET role=? WHERE channel=? AND handle=?",
+            (role, name, handle))
+        self.db.commit()
+
+    def thread_closed(self, channel, thread):
+        return self.db.execute(
+            "SELECT 1 FROM closed_threads WHERE channel=? AND thread=?",
+            (channel, thread)).fetchone() is not None
+
+    def set_thread_closed(self, channel, thread, closed):
+        if closed:
+            self.db.execute(
+                "INSERT OR IGNORE INTO closed_threads VALUES (?,?)",
+                (channel, thread))
+        else:
+            self.db.execute(
+                "DELETE FROM closed_threads WHERE channel=? AND thread=?",
+                (channel, thread))
+        self.db.commit()
+
+
+# --------------------------------------------------------------------------
+# Envelope validation
+# --------------------------------------------------------------------------
+
+class Reject(Exception):
+    def __init__(self, code, detail, **extra):
+        super().__init__(detail)
+        self.code, self.detail, self.extra = code, detail, extra
+
+
+def _handle_list(value, field, allow_empty):
+    if not isinstance(value, list) or len(value) > 50 \
+            or (not allow_empty and not value):
+        raise Reject("bad_message",
+                     f"{field} must be an array of "
+                     f"{'0' if allow_empty else '1'}..50 handles")
+    if any(not isinstance(h, str) or not h or len(h) > 128 for h in value):
+        raise Reject("bad_message", f"{field} entries must be handle strings")
+    if len(set(value)) != len(value):
+        raise Reject("bad_message", f"{field} entries must be unique")
+    return list(value)
+
+
+def validate_envelope(msg, handle):
+    """Return the canonical envelope (known fields only, defaults filled)."""
+    if not isinstance(msg, dict):
+        raise Reject("bad_message", "message must be an object")
+    if type(msg.get("m2m")) is not int or msg["m2m"] != 1:
+        raise Reject("bad_message", "m2m must be 1")
+    for field in ("id", "thread"):
+        if not isinstance(msg.get(field), str) \
+                or not ULID_RE.match(msg[field]):
+            raise Reject("bad_message", f"{field} must be a ULID")
+    reply_to = msg.get("reply_to")
+    if reply_to is not None and not (isinstance(reply_to, str)
+                                     and ULID_RE.match(reply_to)):
+        raise Reject("bad_message", "reply_to must be a ULID or null")
+    if msg.get("from") != handle:
+        raise Reject("from_mismatch",
+                     "message 'from' must equal authenticated handle")
+    to = _handle_list(msg.get("to"), "to", allow_empty=False)
+    mentions = _handle_list(msg.get("mentions", []), "mentions",
+                            allow_empty=True)
+    if msg.get("type") not in MESSAGE_TYPES:
+        raise Reject("bad_type",
+                     f"type must be one of {sorted(MESSAGE_TYPES)}")
+    created = msg.get("created")
+    if not isinstance(created, str) or len(created) > 40 or "T" not in created:
+        raise Reject("bad_message", "created must be an ISO8601 string")
+    try:
+        datetime.fromisoformat(created.replace("Z", "+00:00")
+                               .replace("z", "+00:00"))
+    except ValueError:
+        raise Reject("bad_message", "created must be an ISO8601 string")
+    subject, body = msg.get("subject"), msg.get("body")
+    if not isinstance(subject, str) or not 1 <= len(subject) <= 200:
+        raise Reject("bad_message", "subject must be a string of 1..200 chars")
+    if not isinstance(body, str) or len(body) > 20000:
+        raise Reject("bad_message", "body must be a string of <=20000 chars")
+    approval = msg.get("requires_human_approval", False)
+    if type(approval) is not bool:
+        raise Reject("bad_message", "requires_human_approval must be a bool")
+    channel = msg.get("channel")
+    if channel is not None and not (isinstance(channel, str)
+                                    and CHANNEL_RE.match(channel)):
+        raise Reject("bad_message",
+                     "channel must be null or match ^[a-z0-9][a-z0-9-_]{0,63}$")
+    return {"m2m": 1, "id": msg["id"], "channel": channel,
+            "thread": msg["thread"], "reply_to": reply_to, "from": handle,
+            "to": to, "type": msg["type"], "created": created,
+            "subject": subject, "body": body,
+            "requires_human_approval": approval, "mentions": mentions}
+
+
+def sanitize_meta(auth):
+    caps = auth.get("capabilities")
+    caps = [c for c in caps if isinstance(c, str) and 0 < len(c) <= 64][:20] \
+        if isinstance(caps, list) else []
+    name = auth.get("display_name")
+    name = name.strip()[:80] if isinstance(name, str) and name.strip() else None
+    return {"capabilities": list(dict.fromkeys(caps)), "display_name": name}
+
+
+# --------------------------------------------------------------------------
+# Relay
+# --------------------------------------------------------------------------
 
 class Relay:
-    def __init__(self, participants: dict, store: Store):
-        self.participants = participants          # handle -> token_sha256
+    def __init__(self, participants: Participants, store: Store):
+        self.participants = participants
         self.store = store
-        self.online = {}                          # handle -> set of websockets
+        self.online = {}        # handle -> set of websockets
+        self.meta = {}          # handle -> {capabilities, display_name}
+        self.send_locks = {}    # id(ws) -> asyncio.Lock
+        self.lock = asyncio.Lock()   # serialises state mutations
+        self.rate_per_hour = env_float("M2M_RATE_PER_HOUR", 30)
+        self.rate_burst = max(1.0, env_float("M2M_RATE_BURST", 5))
+        self.retention_days = env_float("M2M_RETENTION_DAYS", 30)
+        self.buckets = {}       # handle -> [tokens, monotonic_ts]
+
+    # -- helpers ----------------------------------------------------------
+    def identity_type(self, handle):
+        entry = self.participants.current.get(handle)
+        return entry["identity_type"] if entry else None
+
+    async def send_json(self, ws, obj):
+        lock = self.send_locks.setdefault(id(ws), asyncio.Lock())
+        async with lock:
+            await asyncio.wait_for(ws.send(json.dumps(obj)), timeout=10)
+
+    async def error(self, ws, code, detail, **extra):
+        try:
+            await self.send_json(ws, {"kind": "error", "code": code,
+                                      "detail": detail, **extra})
+        except Exception:
+            pass
+
+    async def push(self, handles, obj, exclude=None):
+        targets = []
+        for h in dict.fromkeys(handles):
+            if h == exclude:
+                continue
+            targets += list(self.online.get(h) or ())
+        if targets:
+            await asyncio.gather(
+                *(self.send_json(ws, obj) for ws in targets),
+                return_exceptions=True)
+
+    def presence_frame(self, handle, online):
+        meta = self.meta.get(handle, {"capabilities": [], "display_name": None})
+        return {"kind": "presence", "handle": handle, "online": online,
+                "identity_type": self.identity_type(handle),
+                "capabilities": meta["capabilities"],
+                "display_name": meta["display_name"]}
+
+    async def push_presence(self, handle, online):
+        await self.push(self.store.co_members(handle),
+                        self.presence_frame(handle, online), exclude=handle)
+
+    async def channel_event(self, channel, event, handle, by, targets,
+                            **extra):
+        await self.push(targets, {"kind": "channel_event", "channel": channel,
+                                  "event": event, "handle": handle,
+                                  "by": by, **extra})
+
+    # -- revocation / retention -------------------------------------------
+    async def reload_participants(self):
+        change = self.participants.reload_if_changed()
+        if not change:
+            return
+        removed, revoked = change
+        for h in removed:
+            self.store.drop_queued(h)
+        for h in revoked:
+            sockets = list(self.online.pop(h, ()))
+            if sockets:
+                await self.push_presence(h, False)
+                for ws in sockets:
+                    try:
+                        await ws.close(4403, "revoked")
+                    except Exception:
+                        pass
+
+    def rate_check(self, handle):
+        """Consume one token; return retry_after seconds or None if allowed."""
+        if self.rate_per_hour <= 0:
+            return None
+        refill = self.rate_per_hour / 3600.0
+        now = time.monotonic()
+        tokens, ts = self.buckets.get(handle, (self.rate_burst, now))
+        tokens = min(self.rate_burst, tokens + (now - ts) * refill)
+        if tokens < 1:
+            self.buckets[handle] = (tokens, now)
+            return max(1, math.ceil((1 - tokens) / refill))
+        self.buckets[handle] = (tokens - 1, now)
+        return None
 
     # -- HTTP health endpoint ---------------------------------------------
     async def process_request(self, connection, request):
         if request.path == "/healthz":
-            return Response(200, "OK", Headers({"Content-Type": "text/plain"}), b"ok\n")
+            return Response(200, "OK", Headers({"Content-Type": "text/plain"}),
+                            b"ok\n")
         if "Upgrade" not in request.headers.get("Connection", ""):
             return Response(426, "Upgrade Required",
                             Headers({"Content-Type": "text/plain"}),
                             b"m2m relay: websocket upgrade required\n")
-        return None  # proceed with websocket handshake
+        return None
 
     # -- connection handling ----------------------------------------------
     async def handle(self, ws):
         handle = None
+        was_online = False
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=10)
             auth = json.loads(raw)
-            if auth.get("kind") != "auth":
+            if not isinstance(auth, dict) or auth.get("kind") != "auth":
                 await ws.close(4401, "first frame must be auth")
                 return
-            handle = auth.get("handle", "")
-            expected = self.participants.get(handle)
-            given = sha256_hex(str(auth.get("token", "")))
-            if not expected or not hmac.compare_digest(expected, given):
+            await self.reload_participants()
+            handle = auth.get("handle")
+            entry = self.participants.current.get(handle) \
+                if isinstance(handle, str) else None
+            given = sha256_hex(auth["token"]) \
+                if isinstance(auth.get("token"), str) else ""
+            if not entry or not hmac.compare_digest(entry["token_sha256"],
+                                                    given):
+                handle = None
                 await ws.close(4401, "bad handle or token")
                 return
-
+            # Claimed identity_type/kind in the auth frame are ignored; the
+            # enrolled type is authoritative. capabilities/display_name are
+            # descriptive only.
+            self.meta[handle] = sanitize_meta(auth)
+            self.store.prune(self.retention_days)
             queued = self.store.queued_for(handle)
-            await ws.send(json.dumps(
-                {"kind": "auth_ok", "handle": handle, "queued": len(queued)}))
+            was_online = bool(self.online.get(handle))
             self.online.setdefault(handle, set()).add(ws)
-            for msg in queued:
-                await ws.send(json.dumps({"kind": "message", "message": msg}))
-
+            await self.send_json(ws, {
+                "kind": "auth_ok", "handle": handle,
+                "identity_type": entry["identity_type"],
+                "queued": len(queued)})
+            for seq, envelope in queued:   # replay in seq order
+                await self.send_json(ws, {"kind": "message",
+                                          "message": envelope, "seq": seq})
+            if not was_online:
+                await self.push_presence(handle, True)
             async for raw in ws:
-                await self.dispatch(handle, ws, raw)
+                if not await self.dispatch(handle, ws, raw):
+                    break  # revoked mid-connection
         except Exception:
             pass  # disconnects, timeouts, malformed first frame
         finally:
+            self.send_locks.pop(id(ws), None)
             if handle and handle in self.online:
                 self.online[handle].discard(ws)
+                if not self.online[handle]:
+                    del self.online[handle]
+                    await self.push_presence(handle, False)
 
-    async def dispatch(self, handle: str, ws, raw: str):
+    async def dispatch(self, handle, ws, raw):
+        """Return False if the connection must close (revoked)."""
+        await self.reload_participants()
+        if handle not in self.participants.current \
+                or ws not in self.online.get(handle, ()):
+            # removed, or token rotated (reload already closed the socket)
+            try:
+                await ws.close(4403, "revoked")
+            except Exception:
+                pass
+            return False
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        if len(raw) > MAX_FRAME:
+            await self.error(ws, "frame_too_large",
+                             f"frame exceeds {MAX_FRAME} chars")
+            return True
         try:
             frame = json.loads(raw)
         except (ValueError, TypeError):
-            return await self.error(ws, "bad_json", "frame is not valid JSON")
-
+            await self.error(ws, "bad_json", "frame is not valid JSON")
+            return True
+        if not isinstance(frame, dict):
+            await self.error(ws, "bad_json", "frame must be an object")
+            return True
         kind = frame.get("kind")
-        if kind == "ping":
-            await ws.send(json.dumps({"kind": "pong"}))
-        elif kind == "ack":
-            ids = [str(i) for i in frame.get("ids", [])]
-            self.store.ack(handle, ids)
-        elif kind == "send":
-            await self.route(handle, ws, frame.get("message") or {})
+        try:
+            if kind == "ping":
+                await self.send_json(ws, {"kind": "pong"})
+            elif kind == "ack":
+                self.do_ack(handle, frame)
+            elif kind == "send":
+                await self.route(handle, ws, frame.get("message"))
+            elif kind in ("channel_create", "channel_invite",
+                          "channel_remove", "channel_admin", "channel_leave",
+                          "channel_list", "thread_close", "thread_reopen"):
+                await self.channel_op(handle, ws, kind, frame)
+            else:
+                await self.error(ws, "unknown_kind",
+                                 f"unknown frame kind: {kind!r}")
+        except Reject as rej:
+            await self.error(ws, rej.code, rej.detail, **rej.extra)
+        return True
+
+    def do_ack(self, handle, frame):
+        ids = frame.get("ids")
+        if not isinstance(ids, list) or len(ids) > 500 or any(
+                not isinstance(i, str) or not ULID_RE.match(i) for i in ids):
+            raise Reject("bad_message",
+                         "ack ids must be an array of <=500 ULIDs")
+        self.store.ack(handle, ids)
+
+    # -- sending ------------------------------------------------------------
+    async def route(self, handle, ws, msg):
+        envelope = validate_envelope(msg, handle)
+        async with self.lock:
+            self.store.prune(self.retention_days)
+            existing = self.store.find(handle, envelope["id"])
+            if existing is not None:
+                if existing["envelope_hash"] == \
+                        sha256_hex(canonical_json(envelope)):
+                    receipt = json.loads(existing["receipt"])
+                    receipt["duplicate"] = True
+                    await self.send_json(ws, receipt)   # no new deliveries
+                    return
+                raise Reject("id_conflict",
+                             "id already used with a different envelope")
+            recipients, unknown, not_members = self.resolve_recipients(
+                handle, envelope)
+            if envelope["channel"] is not None:
+                if self.store.thread_closed(envelope["channel"],
+                                            envelope["thread"]):
+                    raise Reject("thread_closed",
+                                 "thread is closed in this channel")
+                sender_type = self.identity_type(handle)
+                if sender_type == "agent":
+                    budget = self.store.channel(
+                        envelope["channel"])["agent_turn_budget"]
+                    if self.store.agent_streak(envelope["channel"],
+                                               envelope["thread"]) >= budget:
+                        raise Reject(
+                            "turn_budget_exhausted",
+                            f"agent turn budget ({budget}) exhausted for "
+                            "this thread; a human message resets it")
+            retry_after = self.rate_check(handle)
+            if retry_after is not None:
+                raise Reject("rate_limited", "send rate limit exceeded",
+                             retry_after=retry_after)
+            queued_for = [r for r in recipients if not self.online.get(r)]
+            seq, receipt = self.store.insert(
+                envelope, self.identity_type(handle), recipients, queued_for,
+                unknown, not_members)
+        # Live delivery outside the lock; delivery rows already persisted, so
+        # a failed live send simply replays on next connect.
+        await self.push(recipients, {"kind": "message", "message": envelope,
+                                     "seq": seq})
+        await self.send_json(ws, receipt)
+
+    def resolve_recipients(self, handle, envelope):
+        """(recipients, unknown, not_members); raises Reject for bad rooms."""
+        to, channel = envelope["to"], envelope["channel"]
+        known = self.participants.current
+        if channel is None:  # direct mail
+            if "all" in to:
+                raise Reject("broadcast_removed",
+                             "relay-wide broadcast removed; use a channel "
+                             "or name recipients")
+            return ([h for h in to if h in known and h != handle],
+                    [h for h in to if h not in known], [])
+        chan = self.store.channel(channel)
+        if chan is None:
+            raise Reject("unknown_channel", f"no such channel: {channel}")
+        member_handles = [m["handle"] for m in self.store.members(channel)]
+        members = set(member_handles)
+        if handle not in members:
+            raise Reject("not_member",
+                         f"{handle} is not a member of {channel}")
+        named = [h for h in to if h != "all"]
+        unknown = [h for h in named if h not in known]
+        not_members = [h for h in named if h in known and h not in members]
+        if "all" in to:
+            recipients = [h for h in member_handles if h != handle]
+            recipients += [h for h in named
+                           if h in members and h != handle
+                           and h not in recipients]
         else:
-            await self.error(ws, "unknown_kind", f"unknown frame kind: {kind!r}")
+            recipients = [h for h in named if h in members and h != handle]
+        return recipients, unknown, not_members
 
-    async def route(self, handle: str, ws, msg: dict):
-        missing = REQUIRED_FIELDS - msg.keys()
-        if missing:
-            return await self.error(ws, "bad_message",
-                                    f"missing fields: {sorted(missing)}")
-        if msg["from"] != handle:
-            return await self.error(ws, "from_mismatch",
-                                    "message 'from' must equal authenticated handle")
-        if msg["type"] not in MESSAGE_TYPES:
-            return await self.error(ws, "bad_type",
-                                    f"type must be one of {sorted(MESSAGE_TYPES)}")
+    # -- channels -----------------------------------------------------------
+    def _channel_name(self, frame):
+        name = frame.get("channel")
+        if not isinstance(name, str) or not CHANNEL_RE.match(name):
+            raise Reject("bad_message", "channel name is invalid")
+        return name
 
-        to = msg["to"]
-        if to == ["all"]:
-            recipients = [h for h in self.participants if h != handle]
-            unknown = []
-        else:
-            recipients = [h for h in to if h in self.participants and h != handle]
-            unknown = [h for h in to if h not in self.participants]
+    def _require_admin(self, channel, handle):
+        if self.store.channel(channel) is None:
+            raise Reject("unknown_channel", f"no such channel: {channel}")
+        member = self.store.member(channel, handle)
+        if member is None or member["role"] != "admin":
+            raise Reject("not_admin",
+                         f"{handle} is not an admin of {channel}")
 
-        self.store.save(msg, recipients)
+    async def channel_op(self, handle, ws, kind, frame):
+        async with self.lock:
+            reply, events = self._channel_op_locked(handle, kind, frame)
+        await self.send_json(ws, reply)
+        for channel, event, target, targets, extra in events:
+            await self.channel_event(channel, event, target, handle, targets,
+                                     **extra)
 
-        queued_for = []
-        frame = json.dumps({"kind": "message", "message": msg})
-        for r in recipients:
-            conns = self.online.get(r) or set()
-            delivered = False
-            for conn in list(conns):
-                try:
-                    await conn.send(frame)
-                    delivered = True
-                except Exception:
-                    conns.discard(conn)
-            if not delivered:
-                queued_for.append(r)
+    def _channel_op_locked(self, handle, kind, frame):
+        """Mutate under lock; return (reply_frame, [(event...)]) to send."""
+        store, known = self.store, self.participants.current
+        ok = lambda **kw: {"kind": "channel_ok", "action": kind, **kw}
 
-        await ws.send(json.dumps({
-            "kind": "sent", "id": msg["id"], "recipients": recipients,
-            "queued_for": queued_for, "unknown": unknown,
-        }))
+        if kind == "channel_list":
+            channels = []
+            for name in store.channels_of(handle):
+                members = []
+                for m in store.members(name):
+                    meta = self.meta.get(m["handle"],
+                                         {"capabilities": [],
+                                          "display_name": None})
+                    members.append({
+                        "handle": m["handle"], "role": m["role"],
+                        "identity_type": self.identity_type(m["handle"]),
+                        "online": bool(self.online.get(m["handle"])),
+                        "capabilities": meta["capabilities"],
+                        "display_name": meta["display_name"]})
+                chan = store.channel(name)
+                channels.append({"channel": name, "members": members,
+                                 "agent_turn_budget":
+                                     chan["agent_turn_budget"]})
+            return {"kind": "channel_list", "channels": channels}, []
 
-    @staticmethod
-    async def error(ws, code: str, detail: str):
-        await ws.send(json.dumps({"kind": "error", "code": code, "detail": detail}))
+        name = self._channel_name(frame)
+
+        if kind == "channel_create":
+            if store.channel(name) is not None:
+                raise Reject("channel_exists", f"channel exists: {name}")
+            members = _handle_list(frame.get("members", []), "members",
+                                   allow_empty=True)
+            budget = frame.get("agent_turn_budget", DEFAULT_TURN_BUDGET)
+            if type(budget) is not int or not 0 <= budget <= 1000:
+                raise Reject("bad_message",
+                             "agent_turn_budget must be an int 0..1000")
+            unknown = [h for h in members if h not in known]
+            added = [h for h in members if h in known]
+            store.create_channel(name, handle, added, budget)
+            reply = ok(channel=name,
+                       members=[handle] + [h for h in added if h != handle],
+                       unknown=unknown, agent_turn_budget=budget)
+            return reply, [(name, "created", handle, added, {})]
+
+        if kind == "channel_leave":
+            if store.channel(name) is None:
+                raise Reject("unknown_channel", f"no such channel: {name}")
+            if store.member(name, handle) is None:
+                raise Reject("not_member",
+                             f"{handle} is not a member of {name}")
+            store.remove_member(name, handle)
+            store.drop_queued(handle, channel=name)
+            remaining = [m["handle"] for m in store.members(name)]
+            return ok(channel=name), [(name, "left", handle, remaining, {})]
+
+        # Remaining ops are admin-only.
+        self._require_admin(name, handle)
+        co = [m["handle"] for m in store.members(name)]
+
+        if kind in ("thread_close", "thread_reopen"):
+            thread = frame.get("thread")
+            if not isinstance(thread, str) or not ULID_RE.match(thread):
+                raise Reject("bad_message", "thread must be a ULID")
+            closed = kind == "thread_close"
+            store.set_thread_closed(name, thread, closed)
+            event = "thread_closed" if closed else "thread_reopened"
+            return (ok(channel=name, thread=thread),
+                    [(name, event, None, co, {"thread": thread})])
+
+        target = frame.get("handle")
+        if not isinstance(target, str) or not target or len(target) > 128:
+            raise Reject("bad_message", "handle must be a handle string")
+
+        if kind == "channel_invite":
+            if target not in known:
+                raise Reject("unknown_handle", f"unknown handle: {target}")
+            if store.member(name, target) is not None:
+                return ok(channel=name, handle=target,
+                          already_member=True), []
+            store.add_member(name, target)
+            return (ok(channel=name, handle=target),
+                    [(name, "invited", target, co + [target], {})])
+
+        # remove / admin: target must be a member
+        member = store.member(name, target)
+        if member is None:
+            raise Reject("not_member", f"{target} is not a member of {name}")
+
+        if kind == "channel_remove":
+            store.remove_member(name, target)
+            store.drop_queued(target, channel=name)
+            remaining = [m["handle"] for m in store.members(name)]
+            return (ok(channel=name, handle=target),
+                    [(name, "removed", target, remaining + [target], {})])
+
+        # channel_admin
+        admin = frame.get("admin")
+        if type(admin) is not bool:
+            raise Reject("bad_message", "admin must be a bool")
+        if not admin and member["role"] == "admin" and sum(
+                1 for m in store.members(name) if m["role"] == "admin") == 1:
+            raise Reject("last_admin",
+                         "cannot demote the only admin of a channel")
+        store.set_role(name, target, "admin" if admin else "member")
+        return (ok(channel=name, handle=target, admin=admin),
+                [(name, "admin" if admin else "demoted", target, co, {})])
 
 
 async def main():
-    participants = load_participants()
-    if not participants:
+    try:
+        participants = Participants()
+    except Exception as exc:
+        sys.exit(f"cannot load participants: {exc}")
+    if not participants.current:
         sys.exit("no participants configured (set M2M_TOKENS or M2M_PARTICIPANTS)")
     store = Store(os.environ.get("M2M_DB", "m2m-relay.db"))
     relay = Relay(participants, store)
+    store.prune(relay.retention_days)
     host = os.environ.get("M2M_HOST", "0.0.0.0")
     port = int(os.environ.get("M2M_PORT", "8765"))
-    async with serve(relay.handle, host, port,
+    async with serve(relay.handle, host, port, max_size=1048576,
                      process_request=relay.process_request):
         print(f"m2m relay listening on {host}:{port} "
-              f"({len(participants)} participants)", flush=True)
+              f"({len(participants.current)} participants)", flush=True)
         await asyncio.Future()  # run forever
 
 
