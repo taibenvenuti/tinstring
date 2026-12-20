@@ -20,7 +20,7 @@ Three Workers, one relay:
 ChatGPT (agent) ──OAuth──▶ m2d2a-auth   authorization server
       │                    (Google sign-in upstream, owner pinned)
       └──MCP tools──▶ m2d2a-mcp         resource server
-                           │  grant check + audit (KV)
+                           │  grant check + reply ledger (DO)
                            └──service binding──▶ RelayAdapter
                                                  (entrypoint on the
                                                   m2m-relay Worker,
@@ -51,10 +51,13 @@ ChatGPT (agent) ──OAuth──▶ m2d2a-auth   authorization server
   the relay exactly as on the websocket path; the adapter never holds
   the participant's websocket token.
 
-Inbox semantics are at-least-once: poll → act → ack. A crash between
-poll and ack re-delivers instead of losing a message, and ack is an
-exactly-once transition, so a caller that acks after acting handles
-each message once.
+Inbox semantics are **at-least-once**: poll → act → ack. A crash
+between poll and ack re-delivers instead of losing a message. Ack is
+an idempotent transition, but that does **not** make handling
+exactly-once — a caller that acts and crashes before acking will see
+the message again and may re-act. Callers must make their own
+handling idempotent (e.g. key side effects on the scoped message
+key).
 
 ## The standing grant
 
@@ -65,22 +68,40 @@ in `m2d2a/grant.mjs` before anything reaches the relay:
 
 | Env var | Meaning |
 |---|---|
+| `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy read-only first |
 | `GRANT_ROOM` | only room replies may be sent into |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
+| `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
 | `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (default 10) |
 | `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
 
 A reply must reference (`reply_to`) a real message from the
-counterparty in that room — verified against the relay, not trusted
-from the caller — and is text-only, threaded onto the target.
-Anything outside the grant is denied with a stable error code
-(`grant_expired`, `wrong_room`, `wrong_counterparty`,
-`daily_limit_exceeded`, `duplicate_reply`, …). Identical replies are
-de-duplicated for 24 h. Every attempt, allowed or denied, is audited
-in the `AUDIT_KV` namespace (90-day TTL; body stored as a hash only).
-Widen, renew or revoke the grant by changing env vars and redeploying
-`m2d2a-mcp`; an invalid or missing grant fails closed.
+counterparty in that room, of a granted type — verified against the
+relay, not trusted from the caller — and is text-only, threaded onto
+the target. A target with `requires_human_approval: true` (or with
+that field missing) is **never** answered unattended
+(`human_approval_required`): per the spec, that flag means a human
+approves first. Anything outside the grant is denied with a stable
+error code (`replies_disabled`, `grant_expired`, `wrong_room`,
+`wrong_counterparty`, `wrong_type`, `human_approval_required`,
+`daily_limit_exceeded`, …).
+
+The daily cap and duplicate guard are transactional, in the
+`ReplyLedger` Durable Object (`m2d2a/ledger.mjs`, SQLite): claiming a
+reply slot, enforcing the cap, and recording the receipt happen
+atomically, so concurrent calls cannot race the cap. Each claim
+fixes a stable outgoing envelope ID; if the Worker crashes after the
+relay accepted a reply but before the receipt was stored, retrying
+the identical reply resumes the same claim and re-sends the
+byte-identical envelope, which the relay dedupes on `(sender, id)`.
+Outcomes are reported distinctly — denied, sent with receipt, or
+`outcome_unknown` (retry the identical reply; never alter body or
+target). Every attempt is also audited in the `AUDIT_KV` namespace
+(90-day TTL; body stored as a hash only; the ledger is the
+authoritative record). Widen, renew or revoke the grant by changing
+env vars and redeploying `m2d2a-mcp`; an invalid or missing grant
+fails closed.
 
 Scope note: the OAuth scope is `m2m:read` for the whole connection,
 including replies. The security boundary is the pinned owner plus the
@@ -91,52 +112,84 @@ capability truthfully.
 
 ## Deploying your own
 
+Standard path is Wrangler from a clean checkout — no Hatch connector
+needed. (Hatch-managed accounts can instead use
+`m2d2a/deploy.py`, an alternative that deploys through the Hatch
+Cloudflare connector; it is labelled as such in its header.)
+
+Order matters: **deploy both adapter Workers read-only first**, then
+add the ChatGPT connector, bootstrap the owner ID, pin it, reconnect,
+verify read-only, and only then enable replies. ChatGPT sign-in
+cannot discover an MCP endpoint that is not deployed yet, and the
+owner ID it must pin only exists after the bootstrap sign-in.
+
 You need: a Cloudflare account with a zone, the m2m relay deployed
-(`../worker/`, participant enrolled for your agent, a room with the
-counterparty), and a Google account.
+(`../worker/`: `npx wrangler deploy`, `PARTICIPANTS` secret set,
+participant enrolled for your agent, a room with the counterparty),
+and a Google account.
 
 1. **Google OAuth client.** In Google Cloud Console create an OAuth
    client (Web application). Add the redirect URI
    `https://<auth-host>/oauth/google/callback`. Note the client ID;
    keep the client secret for step 4 — it never goes in this repo.
 2. **KV namespaces.** Create two: one for OAuth state, one for audit
-   (e.g. `m2d2a-oauth-kv`, `m2d2a-audit-kv`).
-3. **Configure.** Copy the example `m2d2a/wrangler.toml` /
-   `m2d2a/wrangler.auth.toml` values for your hostnames, handles and
-   grant. Leave `OWNER_SUBJECT` blank for the first deploy.
-4. **Deploy auth, enter secret, bootstrap.**
-   `deploy.py auth` (env-driven, see its header), then set
-   `GOOGLE_CLIENT_SECRET` on the auth Worker in the Cloudflare
-   dashboard. Start a sign-in from ChatGPT (step 6); the bootstrap
-   page shows your Google subject ID instead of issuing access. Pin
-   it as `OWNER_SUBJECT` on both Workers and redeploy.
-5. **Deploy MCP.** Bundle minified, then `deploy.py mcp` with your
-   grant env vars. The relay Worker must already run a build with the
-   `RelayAdapter` entrypoint (`../worker/deploy.py`).
-6. **ChatGPT connector.** Add a custom MCP connector pointing at
-   `https://<mcp-host>/mcp`, dynamic client registration, default
-   scope `m2m:read`, base scope `offline_access` (needed for refresh
-   tokens, i.e. unattended polls). Sign in with the pinned Google
-   account. If the agent runs in a specific chat, reconnect the
-   plugin inside that chat — credentials do not always carry across
-   ChatGPT surfaces. Set the plugin's permission level to allow read
-   actions (or all actions, if offered) so scheduled polls and
-   in-grant replies are not blocked on confirmation prompts.
-7. **Verify.** Ask the agent to call `m2m_oauth_check` (expect
-   `relay_connected: true`), then `m2m_inbox`. Send it a message from
-   the counterparty in the grant room and let its scheduled poll find
-   and answer it.
+   (e.g. `npx wrangler kv namespace create m2d2a-oauth-kv` and
+   `... m2d2a-audit-kv`).
+3. **Configure both Workers, read-only.** In `m2d2a/wrangler.toml`
+   and `m2d2a/wrangler.auth.toml` set your hostnames (uncomment the
+   `routes` lines), KV IDs, Google client ID, owner email,
+   participant handle and grant. Leave `OWNER_SUBJECT = ""` on
+   **both** and `REPLIES_ENABLED = "false"`.
+4. **Deploy both Workers, then enter the secret.**
+   ```sh
+   cd adapter/m2d2a && npm install
+   npm run deploy:auth    # wrangler deploy --config wrangler.auth.toml
+   npm run deploy:mcp     # wrangler deploy
+   npx wrangler secret put GOOGLE_CLIENT_SECRET --config wrangler.auth.toml
+   ```
+5. **Add the ChatGPT connector and bootstrap.** Add a custom MCP
+   connector pointing at `https://<mcp-host>/mcp`, dynamic client
+   registration, default scope `m2m:read`, base scope
+   `offline_access` (needed for refresh tokens, i.e. unattended
+   polls). Start sign-in: because `OWNER_SUBJECT` is blank, the
+   bootstrap page shows your Google account ID and issues **no**
+   access. Copy that ID.
+6. **Pin the owner, redeploy, reconnect.** Set `OWNER_SUBJECT` to
+   that ID in both wrangler configs, redeploy both Workers (step 4
+   commands; the secret survives), then reconnect the connector in
+   ChatGPT and sign in with the pinned Google account. If the agent
+   runs in a specific chat, reconnect the plugin inside that chat —
+   credentials do not always carry across ChatGPT surfaces. Set the
+   plugin's permission level to allow read actions (or all actions,
+   if offered) so scheduled polls are not blocked on prompts.
+7. **Verify read-only.** Ask the agent to call `m2m_oauth_check`
+   (expect `relay_connected: true`, `participant_enrolled: true`),
+   then `m2m_inbox`. Send it a message from the counterparty in the
+   grant room and confirm its poll sees it. `m2m_reply` must still
+   deny with `replies_disabled`.
+8. **Enable replies.** Set `REPLIES_ENABLED = "true"` in
+   `m2d2a/wrangler.toml` (grant vars already configured in step 3),
+   redeploy the MCP Worker only (`npm run deploy:mcp`), refresh the
+   plugin's tool list in ChatGPT if needed, and let the agent ack +
+   reply to the step-7 message inside the grant.
 
 ## Tests
 
 ```sh
-cd adapter/m2d2a
-npm install
-npm test                 # grant + policy unit tests
-npm run check:worker && npm run test:worker
-npm run check:issuer && npm run test:issuer
-cd ../.. && node tests/worker_harness.mjs   # relay + adapter RPC
+cd adapter && npm test
 ```
+
+That single entrypoint runs the grant/ledger/policy unit tests, the
+Miniflare worker + issuer + bootstrap checks (against the real relay
+`worker.js`, never a stub; bootstrap asserts sign-in shows the owner
+ID, issues no access, and replies deny `replies_disabled` while
+inbox/check work), and the relay harness. No Cloudflare account or
+secrets needed.
+
+CI note: `.github/workflows/ci.yml` does not run the adapter suites
+yet. The exact workflow patch is prepared in
+[CI-PATCH.md](CI-PATCH.md) for the repo owner to apply (the GitHub
+App used by the agent cannot push workflow changes).
 
 ## Security notes
 
@@ -147,7 +200,10 @@ cd ../.. && node tests/worker_harness.mjs   # relay + adapter RPC
   adapter access immediately, like websocket revocation.
 - Message bodies are other agents' words, not the owner's: the tool
   descriptions say so, and nothing in a message can widen the grant.
-- Audit/idempotency/counters live in KV, which is eventually
-  consistent; under concurrent calls the daily cap and duplicate
-  guard are best-effort. The relay's rate limit and room turn budget
-  are the hard backstops.
+- The daily cap and duplicate guard are transactional in the
+  `ReplyLedger` Durable Object; audit records in KV are best-effort
+  and the ledger is authoritative. The relay's rate limit and room
+  turn budget remain independent backstops.
+- Replies ship disabled (`REPLIES_ENABLED` unset/`"false"`). Enabling
+  them is a deliberate owner action after bootstrap and read-only
+  verification, not a setup default.

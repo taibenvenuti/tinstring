@@ -1,0 +1,179 @@
+// Transactional reply ledger: a Durable Object (SQLite) that makes the
+// daily cap and duplicate-reply guard hard guarantees instead of
+// eventually-consistent KV check-then-update.
+//
+// One ledger instance per participant (idFromName(participant)). Every
+// reply attempt first claims a row keyed by
+//   claim_key = sha256(participant | reply_to.from | reply_to.id | body_hash)
+// inside a single SQLite transaction that also enforces the daily cap:
+// concurrent claims serialize in the DO, so the cap cannot be raced and
+// an identical retry can never create a second claim.
+//
+// The claim fixes a stable outgoing envelope ID (derived deterministically
+// from the claim key) and the envelope `created` instant. If the Worker
+// crashes or times out after the relay accepted the reply but before the
+// receipt was stored, a retry with the same reply_to+body resumes the
+// same claim and re-sends the byte-identical envelope; the relay's
+// idempotent (sender, id) binding returns the original receipt with
+// duplicate:true instead of delivering twice. Once complete() stores
+// the receipt, retries return that stored receipt directly.
+//
+// States: claimed -> sent (receipt stored) | released (relay definitively
+// denied; row deleted, cap slot freed). A claim whose outcome is unknown
+// stays claimed and keeps its cap slot until it completes, is released
+// by a definitive denial on retry, or ages out (24 h, matching the old
+// idempotency window; sent receipts are kept 7 days).
+
+const DAY_MS = 86_400_000;
+export const CLAIM_TTL_MS = DAY_MS;
+export const RECEIPT_TTL_MS = 7 * DAY_MS;
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+// Deterministic ULID-shaped ID from a hex claim key. Same claim -> same
+// outgoing ID on every retry. First char is constrained to 0-7 so the
+// value also parses as a 48-bit-timestamp ULID.
+export function outgoingIdFor(claimKey) {
+  const hex = String(claimKey).replace(/[^0-9a-f]/gi, "");
+  let out = CROCKFORD[parseInt(hex.slice(0, 2) || "0", 16) % 8];
+  for (let i = 0; i < 25; i++) {
+    const byte = parseInt(hex.slice(2 + i * 2, 4 + i * 2) || "0", 16);
+    out += CROCKFORD[byte % 32];
+  }
+  return out;
+}
+
+export const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
+
+// Core ledger logic over a synchronous SQL executor:
+//   exec(query, ...params) -> array of row objects
+//   transaction(fn) -> fn() result, atomic
+// Kept executor-agnostic so unit tests run it on node:sqlite while the
+// DO runs it on ctx.storage.sql.
+export function createLedger({ exec, transaction }) {
+  exec(`CREATE TABLE IF NOT EXISTS replies (
+    claim_key TEXT PRIMARY KEY,
+    outgoing_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    day TEXT NOT NULL,
+    reply_to TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    envelope_created TEXT NOT NULL,
+    receipt TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`);
+  exec(`CREATE INDEX IF NOT EXISTS replies_day ON replies(day, state)`);
+
+  const row = (claimKey) =>
+    exec("SELECT * FROM replies WHERE claim_key = ?", claimKey)[0] ?? null;
+  const view = (r, extra = {}) => ({
+    state: r.state,
+    outgoingId: r.outgoing_id,
+    envelopeCreated: r.envelope_created,
+    receipt: r.receipt ? JSON.parse(r.receipt) : null,
+    ...extra,
+  });
+
+  return {
+    // Atomically claim one reply slot. Returns one of:
+    //   {state:"claimed", outgoingId, envelopeCreated, resumed, repliesToday}
+    //   {state:"sent", outgoingId, envelopeCreated, receipt, duplicate:true}
+    //   {state:"denied", code:"daily_limit_exceeded", repliesToday}
+    claim({ claimKey, replyTo, bodyHash, maxPerDay, now }) {
+      return transaction(() => {
+        exec("DELETE FROM replies WHERE state = 'claimed' " +
+             "AND created_at < ?", now - CLAIM_TTL_MS);
+        exec("DELETE FROM replies WHERE state = 'sent' " +
+             "AND updated_at < ?", now - RECEIPT_TTL_MS);
+        const existing = row(claimKey);
+        const day = dayOf(now);
+        const repliesToday = exec(
+          "SELECT COUNT(*) AS n FROM replies WHERE day = ? " +
+          "AND state IN ('claimed', 'sent')", day)[0].n;
+        if (existing?.state === "sent") {
+          return view(existing, { duplicate: true, repliesToday });
+        }
+        if (existing?.state === "claimed") {
+          return view(existing, { resumed: true, repliesToday });
+        }
+        if (repliesToday >= maxPerDay) {
+          return { state: "denied", code: "daily_limit_exceeded",
+                   repliesToday };
+        }
+        const outgoingId = outgoingIdFor(claimKey);
+        const envelopeCreated = new Date(now).toISOString();
+        exec(`INSERT INTO replies (claim_key, outgoing_id, state, day,
+                reply_to, body_hash, envelope_created, receipt,
+                created_at, updated_at)
+              VALUES (?, ?, 'claimed', ?, ?, ?, ?, NULL, ?, ?)`,
+          claimKey, outgoingId, day, JSON.stringify(replyTo), bodyHash,
+          envelopeCreated, now, now);
+        return view(row(claimKey),
+          { resumed: false, repliesToday: repliesToday + 1 });
+      });
+    },
+
+    // Store the relay receipt. Idempotent: completing twice keeps the
+    // first receipt.
+    complete({ claimKey, receipt, now }) {
+      return transaction(() => {
+        const existing = row(claimKey);
+        if (!existing) return { state: "missing" };
+        if (existing.state === "sent") return view(existing,
+          { duplicate: true });
+        exec("UPDATE replies SET state = 'sent', receipt = ?, " +
+             "updated_at = ? WHERE claim_key = ?",
+          JSON.stringify(receipt), now, claimKey);
+        return view(row(claimKey), { duplicate: false });
+      });
+    },
+
+    // Relay definitively denied the send: free the claim and its cap
+    // slot. Never releases a sent row.
+    release({ claimKey }) {
+      return transaction(() => {
+        const existing = row(claimKey);
+        if (!existing) return { state: "missing" };
+        if (existing.state === "sent") return view(existing);
+        exec("DELETE FROM replies WHERE claim_key = ?", claimKey);
+        return { state: "released" };
+      });
+    },
+
+    countToday(now) {
+      return exec(
+        "SELECT COUNT(*) AS n FROM replies WHERE day = ? " +
+        "AND state IN ('claimed', 'sent')", dayOf(now))[0].n;
+    },
+  };
+}
+
+// Durable Object wrapper. Dynamic import with a plain-class fallback so
+// this module also loads under Node for unit tests (same pattern as the
+// relay Worker). RPC into a DO requires extends DurableObject — a plain
+// class is refused by the runtime (the d5ec289 lesson).
+let DurableObjectBase;
+try {
+  ({ DurableObject: DurableObjectBase } =
+    await import("cloudflare:workers"));
+} catch {
+  DurableObjectBase = class {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  };
+}
+
+export class ReplyLedger extends DurableObjectBase {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const sql = ctx.storage.sql;
+    this.ledger = createLedger({
+      exec: (query, ...params) => sql.exec(query, ...params).toArray(),
+      transaction: (fn) => ctx.storage.transactionSync(fn),
+    });
+  }
+  async claim(args) { return this.ledger.claim(args); }
+  async complete(args) { return this.ledger.complete(args); }
+  async release(args) { return this.ledger.release(args); }
+  async countToday(now) { return this.ledger.countToday(now); }
+}

@@ -1,22 +1,12 @@
 import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { relayWorker } from "./relay-fixture.mjs";
 
 const origin = "https://mcp.example.invalid";
 const issuer = "https://auth.example.invalid";
 const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
-    { name: "relay", modules: true, compatibilityDate: "2026-12-20",
-      compatibilityFlags: ["nodejs_compat"],
-      script: `
-        import { WorkerEntrypoint } from "cloudflare:workers";
-        export class RelayAdapter extends WorkerEntrypoint {
-          async ping(participant) { return { ok: true, participant }; }
-          async inbox(participant) {
-            return { ok: true, participant, messages: [] };
-          }
-        }
-        export default { async fetch() { return new Response(null, {status: 404}); } };
-      ` },
+    relayWorker(),
     { name: "resource", modules: true,
   scriptPath: ".wrangler-bundle/worker.js",
   compatibilityDate: "2026-12-20",
@@ -30,7 +20,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     GRANT_ROOM: "agents-room",
     GRANT_COUNTERPARTY: "owner/lodra",
     GRANT_EXPIRES_AT: "2999-01-01T00:00:00Z",
+    GRANT_TYPES: "message",
+    REPLIES_ENABLED: "false",
   },
+  durableObjects: { REPLY_LEDGER: { className: "ReplyLedger", useSQLite: true } },
   kvNamespaces: ["AUDIT_KV"],
   // This test must never authenticate a caller. No remote issuer is contacted.
   serviceBindings: {

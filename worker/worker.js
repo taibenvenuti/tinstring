@@ -1363,6 +1363,11 @@ export class M2MRelay extends DurableObjectBase {
       from: key.from,
       to: recipients,
       type: envelope?.type ?? null,
+      // Gate-relevant: adapters must not reply unattended when true
+      // (or when unknown — null fails closed on the adapter side).
+      requires_human_approval:
+        typeof envelope?.requires_human_approval === "boolean"
+          ? envelope.requires_human_approval : null,
       subject: envelope?.subject ?? null,
       reply_to: envelope?.reply_to ?? null,
       created: envelope?.created ??

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import { createHash } from "node:crypto";
+import { relayWorker } from "./relay-fixture.mjs";
 
 const issuer = "https://auth.localhost";
 const resource = "https://mcp.localhost/mcp";
@@ -41,18 +42,7 @@ async function fakeGoogle(outbound) {
 const flags=["nodejs_compat"];
 const mf = new Miniflare(convertV4MiniflareOptions({
   workers:[
-    { name: "relay", modules: true, compatibilityDate: "2026-12-20",
-      compatibilityFlags: ["nodejs_compat"],
-      script: `
-        import { WorkerEntrypoint } from "cloudflare:workers";
-        export class RelayAdapter extends WorkerEntrypoint {
-          async ping(participant) { return { ok: true, participant }; }
-          async inbox(participant) {
-            return { ok: true, participant, messages: [] };
-          }
-        }
-        export default { async fetch() { return new Response(null, {status: 404}); } };
-      ` },
+    relayWorker(),
     { name:"authority", modules:true, scriptPath:".wrangler-auth-bundle/authority.js",
       compatibilityDate:"2026-12-20", compatibilityFlags:flags,
       kvNamespaces:["OAUTH_KV"], outboundService:fakeGoogle,
@@ -66,9 +56,11 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       serviceBindings:{ OAUTH_AUTHORITY:"authority",
         RELAY:{ name:"relay", entrypoint:"RelayAdapter" } },
       kvNamespaces:["AUDIT_KV"],
+      durableObjects:{ REPLY_LEDGER:{ className:"ReplyLedger", useSQLite:true } },
       bindings:{ OAUTH_ISSUER:issuer, MCP_RESOURCE:resource, OWNER_SUBJECT:bootstrap ? "" : user, FIXTURE_REVISION:"issuer-verified",
         PARTICIPANT_HANDLE:"owner/dot", GRANT_ROOM:"agents-room",
-        GRANT_COUNTERPARTY:"owner/lodra", GRANT_EXPIRES_AT:"2999-01-01T00:00:00Z" },
+        GRANT_COUNTERPARTY:"owner/lodra", GRANT_EXPIRES_AT:"2999-01-01T00:00:00Z",
+        GRANT_TYPES:"message", REPLIES_ENABLED:"false" },
     },
   ],
 }));
@@ -159,6 +151,14 @@ try {
   },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
   assert.equal(inbox.status,200,await inbox.clone().text());
   assert.match(await inbox.text(),/owner\/dot/);
+  // Read-only deployment: inbox/check work, reply denies replies_disabled.
+  const reply = await mcp.fetch(resource,json({
+    jsonrpc:"2.0",id:5,method:"tools/call",params:{name:"m2m_reply",
+      arguments:{reply_to:{from:"owner/lodra",
+        id:"01ARZ3NDEKTSV4RRFFQ69G5FAV"},body:"hi"}},
+  },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
+  assert.equal(reply.status,200,await reply.clone().text());
+  assert.match(await reply.text(),/replies_disabled/);
   console.log("Both Workers passed a simulated Google sign-in, ChatGPT OAuth code exchange, refresh, tool listing and inbox/check MCP tool calls.");
   }
 } finally {

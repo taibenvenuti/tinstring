@@ -5,6 +5,8 @@ import { parseGrantConfig, evaluateReply, buildReplyEnvelope, ulid }
 
 const ENV = {
   PARTICIPANT_HANDLE: "owner/dot",
+  REPLIES_ENABLED: "true",
+  GRANT_TYPES: "message",
   GRANT_ROOM: "agents-room",
   GRANT_COUNTERPARTY: "owner/lodra",
   GRANT_EXPIRES_AT: "2027-01-01T00:00:00Z",
@@ -14,12 +16,13 @@ const { config } = parseGrantConfig(ENV);
 const NOW = Date.parse("2026-12-20T22:00:00Z");
 const TARGET = {
   key: { from: "owner/lodra", id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" },
-  from: "owner/lodra", channel: "agents-room",
+  from: "owner/lodra", channel: "agents-room", type: "message",
+  requires_human_approval: false,
   thread: "01ARZ3NDEKTSV4RRFFQ69G5FAV", subject: "hello",
 };
 const attempt = (over = {}) => evaluateReply({
   config, now: NOW, replyTo: TARGET.key, body: "hi back",
-  target: TARGET, sentToday: 0, duplicate: false, ...over,
+  target: TARGET, ...over,
 });
 
 test("config parses from env, defaults applied", () => {
@@ -27,13 +30,28 @@ test("config parses from env, defaults applied", () => {
   assert.equal(config.room, "agents-room");
   assert.equal(config.maxPerDay, 10);
   assert.equal(config.maxBodyChars, 4000);
+  assert.equal(config.repliesEnabled, true);
+  assert.deepEqual(config.types, ["message"]);
+});
+
+test("replies disabled by default: read-only config, reply denied", () => {
+  for (const env of [{ PARTICIPANT_HANDLE: "owner/dot" },
+                     { ...ENV, REPLIES_ENABLED: "false" },
+                     { ...ENV, REPLIES_ENABLED: "yes" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(error, undefined);
+    assert.equal(c.repliesEnabled, false);
+    assert.equal(attempt({ config: c }).code, "replies_disabled");
+  }
 });
 
 test("missing or invalid config fails closed", () => {
   for (const env of [{}, { ...ENV, GRANT_ROOM: "" },
                      { ...ENV, GRANT_EXPIRES_AT: "soon" },
                      { ...ENV, GRANT_COUNTERPARTY: "owner/dot" },
-                     { ...ENV, GRANT_MAX_REPLIES_PER_DAY: "-1" }]) {
+                     { ...ENV, GRANT_MAX_REPLIES_PER_DAY: "-1" },
+                     { ...ENV, GRANT_TYPES: "" },
+                     { ...ENV, GRANT_TYPES: "smoke-signal" }]) {
     const { config: c, error } = parseGrantConfig(env);
     assert.equal(c, undefined);
     assert.equal(error.code, "grant_not_configured");
@@ -43,7 +61,6 @@ test("missing or invalid config fails closed", () => {
 
 test("in-grant reply is allowed", () => {
   assert.deepEqual(attempt(), { allow: true });
-  assert.deepEqual(attempt({ sentToday: 9 }), { allow: true });
 });
 
 test("expired grant denies", () => {
@@ -85,13 +102,27 @@ test("wrong room (incl. DM) denies", () => {
     "wrong_room");
 });
 
-test("duplicate denies", () => {
-  assert.equal(attempt({ duplicate: true }).code, "duplicate_reply");
+test("requires_human_approval blocks unattended reply, fail closed", () => {
+  assert.equal(attempt({ target: { ...TARGET,
+    requires_human_approval: true } }).code, "human_approval_required");
+  const missing = { ...TARGET };
+  delete missing.requires_human_approval;
+  assert.equal(attempt({ target: missing }).code,
+    "human_approval_required");
+  assert.equal(attempt({ target: { ...TARGET,
+    requires_human_approval: null } }).code, "human_approval_required");
 });
 
-test("daily limit denies at cap", () => {
-  assert.equal(attempt({ sentToday: 10 }).code, "daily_limit_exceeded");
-  assert.equal(attempt({ sentToday: 25 }).code, "daily_limit_exceeded");
+test("granted types enforced, missing type fails closed", () => {
+  assert.equal(attempt({ target: { ...TARGET, type: "task" } }).code,
+    "wrong_type");
+  const missing = { ...TARGET };
+  delete missing.type;
+  assert.equal(attempt({ target: missing }).code, "wrong_type");
+  const { config: multi } = parseGrantConfig(
+    { ...ENV, GRANT_TYPES: "message, question" });
+  assert.deepEqual(attempt({ config: multi,
+    target: { ...TARGET, type: "question" } }), { allow: true });
 });
 
 test("envelope is text-only, threaded, grant-scoped", () => {
@@ -106,6 +137,10 @@ test("envelope is text-only, threaded, grant-scoped", () => {
   assert.equal(env.subject, "Re: hello");
   assert.match(env.id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
   assert.equal(env.requires_human_approval, false);
+  const fixed = buildReplyEnvelope({ config, target: TARGET, body: "hi",
+    now: NOW, id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" });
+  assert.equal(fixed.id, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  assert.equal(fixed.created, new Date(NOW).toISOString());
 });
 
 test("ulid shape", () => {

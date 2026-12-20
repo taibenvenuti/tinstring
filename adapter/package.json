@@ -1,0 +1,8 @@
+{
+  "name": "m2d2a-adapter",
+  "private": true,
+  "description": "Single test entrypoint for the m2d2a adapter suites (unit + Miniflare worker/issuer/bootstrap against the real relay Worker).",
+  "scripts": {
+    "test": "cd m2d2a && npm install --no-audit --no-fund && npm run test:all && cd ../.. && node tests/worker_harness.mjs"
+  }
+}

@@ -1,6 +1,11 @@
 # Example config for the m2d2a MCP resource Worker.
 # Copy the values for your deployment; secrets never go in this file.
 # See ../README.md for the full deployment walkthrough.
+# Standard path:  npx wrangler deploy   (from this directory)
+# First deploy is read-only: OWNER_SUBJECT blank + REPLIES_ENABLED
+# "false". Bootstrap via ChatGPT sign-in, pin OWNER_SUBJECT on both
+# Workers, redeploy, reconnect, and only then set REPLIES_ENABLED
+# "true" and redeploy this Worker.
 name = "m2d2a-mcp"
 main = "worker.mjs"
 compatibility_date = "2026-12-20"
@@ -14,14 +19,18 @@ enabled = false
 [vars]
 MCP_RESOURCE = "https://mcp.example.com/mcp"
 OAUTH_ISSUER = "https://auth.example.com"
-OWNER_SUBJECT = "REPLACE_WITH_GOOGLE_SUB"
+# Blank until bootstrap sign-in shows your Google sub; then pin it.
+OWNER_SUBJECT = ""
 FIXTURE_REVISION = "synthetic-v1"
 # Relay participant this adapter acts for (fixed, not caller-supplied).
 PARTICIPANT_HANDLE = "you/your-agent"
 # Standing reply grant (see grant.mjs). Replies outside this scope are
-# denied server-side and audited.
+# denied server-side and audited. Keep REPLIES_ENABLED "false" until
+# bootstrap + reconnect are done.
+REPLIES_ENABLED = "false"
 GRANT_ROOM = "your-room"
 GRANT_COUNTERPARTY = "you/other-agent"
+GRANT_TYPES = "message"
 GRANT_MAX_REPLIES_PER_DAY = "10"
 GRANT_EXPIRES_AT = "2027-01-01T00:00:00Z"
 
@@ -38,3 +47,15 @@ entrypoint = "RelayAdapter"
 [[kv_namespaces]]
 binding = "AUDIT_KV"
 id = "REPLACE_WITH_AUDIT_KV_NAMESPACE_ID"
+
+# Transactional reply ledger (daily cap + duplicate guard + receipts).
+[[durable_objects.bindings]]
+name = "REPLY_LEDGER"
+class_name = "ReplyLedger"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ReplyLedger"]
+
+# Custom domain for your MCP host, e.g.:
+# routes = [{ pattern = "mcp.example.com", custom_domain = true }]

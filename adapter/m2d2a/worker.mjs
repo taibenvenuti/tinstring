@@ -10,16 +10,22 @@
 //   m2m_reply        text reply, only inside the server-side standing
 //                    grant (see grant.mjs); every attempt is audited
 //
-// Inbox semantics: at-least-once. A poll returns every unacked message;
-// the caller acks the scoped keys it has handled. A crash between poll
-// and ack re-delivers rather than loses, and ack is idempotent, so the
-// pair gives exactly-once handling for a caller that acks after acting.
+// Inbox semantics: at-least-once poll -> act -> ack. A poll returns
+// every unacked message; a crash between poll and ack re-delivers
+// instead of losing it. Ack is an idempotent transition, but that does
+// NOT make handling exactly-once: a caller that acts and crashes
+// before acking will see (and may re-act on) the message again.
+// Callers must make their own handling idempotent.
 //
-// Reply safety: grant check -> idempotency reservation -> relay send ->
-// daily counter + audit, all recorded in AUDIT_KV. KV is eventually
-// consistent, so the daily cap and duplicate guard are best-effort under
-// concurrent calls; the relay's own rate limit and turn budget are the
-// hard backstops.
+// Reply safety: grant check (grant.mjs) -> transactional claim in the
+// ReplyLedger Durable Object (ledger.mjs: daily cap + duplicate guard
+// are atomic there, outgoing envelope ID is stable across retries) ->
+// relay send -> receipt stored in the ledger. Attempts are also
+// audited in AUDIT_KV (best-effort; the ledger is the authoritative
+// record). Outcomes are reported distinctly: denied (nothing sent),
+// sent with receipt, or outcome_unknown (relay may have accepted;
+// retry the identical reply to resume the same claim — never alter
+// the body or target).
 
 import { env } from "cloudflare:workers";
 import { OAuthResourceServer, insufficientScope }
@@ -30,8 +36,10 @@ import { z } from "zod";
 import { READ_SCOPE, ownerAllowed, checkResult } from "./policy.mjs";
 import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey }
   from "./grant.mjs";
+import { ReplyLedger } from "./ledger.mjs";
 
-const IDEMPOTENCY_TTL_SECONDS = 24 * 3600;
+export { ReplyLedger };
+
 const AUDIT_TTL_SECONDS = 90 * 24 * 3600;
 const INBOX_LIMIT = 50;
 
@@ -48,14 +56,16 @@ async function sha256Hex(text) {
     .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const dayKey = (now) =>
-  "count:" + new Date(now).toISOString().slice(0, 10);
-
 async function audit(record) {
-  const key = `audit:${new Date(record.ts).toISOString()}:` +
-    crypto.randomUUID();
-  await env.AUDIT_KV.put(key, JSON.stringify(record),
-    { expirationTtl: AUDIT_TTL_SECONDS });
+  // Best-effort: the ReplyLedger row is the transactional record; an
+  // audit KV outage must not turn a sent reply into a reported failure
+  // (or block a denial from being reported).
+  try {
+    const key = `audit:${new Date(record.ts).toISOString()}:` +
+      crypto.randomUUID();
+    await env.AUDIT_KV.put(key, JSON.stringify(record),
+      { expirationTtl: AUDIT_TTL_SECONDS });
+  } catch { /* ledger remains authoritative */ }
 }
 
 async function replyTool({ reply_to, body }) {
@@ -70,11 +80,22 @@ async function replyTool({ reply_to, body }) {
     await audit({ ...base, decision: "denied", code });
     return toolError(code, detail);
   };
+  // Phase tracking so error reporting never claims "failed closed"
+  // after the relay may have accepted the reply.
+  let claim = null;
+  let claimKey = null;
+  let sendAttempted = false;
   try {
     if (configError) return await deny(configError.code, configError.detail);
+    if (!config.repliesEnabled) {
+      return await deny("replies_disabled",
+        "replies are disabled on this deployment; the owner enables " +
+        "them after bootstrap (REPLIES_ENABLED)");
+    }
 
     // Verify the target with the relay before trusting caller claims:
-    // lookup only finds messages actually addressed to this participant.
+    // lookup only finds messages actually addressed to this participant
+    // and carries the gate fields (type, requires_human_approval).
     let target = null;
     if (isScopedKey(reply_to)) {
       const look = await env.RELAY.lookup(config.participant, reply_to);
@@ -82,67 +103,94 @@ async function replyTool({ reply_to, body }) {
       target = look.found ? look.message : null;
     }
 
-    const idemKey = isScopedKey(reply_to) && bodyHash
-      ? "idem:" + await sha256Hex(
-          `${reply_to.from}:${reply_to.id}:${bodyHash}`)
-      : null;
-    const [prior, sentTodayRaw] = await Promise.all([
-      idemKey ? env.AUDIT_KV.get(idemKey) : null,
-      env.AUDIT_KV.get(dayKey(now)),
-    ]);
-    const sentToday = Number(sentTodayRaw ?? 0) || 0;
-
-    const verdict = evaluateReply({
-      config, now, replyTo: reply_to, body, target,
-      sentToday, duplicate: prior !== null,
-    });
+    const verdict = evaluateReply({ config, now, replyTo: reply_to,
+                                    body, target });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
 
-    // Reserve the idempotency key before sending so a retry after a
-    // timeout sees the reservation instead of double-sending.
-    await env.AUDIT_KV.put(idemKey,
-      JSON.stringify({ state: "pending", ts: now }),
-      { expirationTtl: IDEMPOTENCY_TTL_SECONDS });
+    // Transactional claim: daily cap + duplicate guard, atomically.
+    claimKey = await sha256Hex(
+      `${config.participant}|${reply_to.from}|${reply_to.id}|${bodyHash}`);
+    const ledger = env.REPLY_LEDGER.get(
+      env.REPLY_LEDGER.idFromName(config.participant));
+    claim = await ledger.claim({ claimKey, replyTo: reply_to, bodyHash,
+                                 maxPerDay: config.maxPerDay, now });
+    if (claim.state === "denied") {
+      return await deny(claim.code,
+        `grant allows at most ${config.maxPerDay} replies per day`);
+    }
+    if (claim.state === "sent") {
+      await audit({ ...base, decision: "allowed", code: "duplicate_receipt",
+                    sent_key: { from: config.participant,
+                                id: claim.outgoingId },
+                    seq: claim.receipt?.seq ?? null });
+      return json({
+        sent: true, duplicate: true,
+        key: { from: config.participant, id: claim.outgoingId },
+        seq: claim.receipt?.seq ?? null,
+        room: config.room, reply_to,
+        recipients: claim.receipt?.recipients ?? [],
+        queued_for: claim.receipt?.queued_for ?? [],
+        replies_today: claim.repliesToday,
+        daily_limit: config.maxPerDay,
+      });
+    }
 
-    const envelope = buildReplyEnvelope({ config, target, body, now });
+    // Claimed (fresh or resumed): send the byte-identical envelope —
+    // stable outgoing ID and created instant from the claim — so a
+    // retry after a crash dedupes at the relay on (sender, id).
+    const envelope = buildReplyEnvelope({
+      config, target, body,
+      now: Date.parse(claim.envelopeCreated), id: claim.outgoingId,
+    });
+    sendAttempted = true;
     const sent = await env.RELAY.send(config.participant, envelope);
     if (!sent.ok) {
-      await env.AUDIT_KV.delete(idemKey);
+      // Definitive relay denial: nothing was accepted, free the slot.
+      await ledger.release({ claimKey });
       return await deny(sent.error.code, sent.error.detail);
     }
 
-    await Promise.all([
-      env.AUDIT_KV.put(idemKey, JSON.stringify({
-        state: "sent", ts: now,
-        sent_key: { from: config.participant, id: envelope.id },
-        seq: sent.receipt.seq,
-      }), { expirationTtl: IDEMPOTENCY_TTL_SECONDS }),
-      env.AUDIT_KV.put(dayKey(now), String(sentToday + 1),
-        { expirationTtl: 2 * 24 * 3600 }),
-    ]);
+    let receiptStored = true;
+    try {
+      await ledger.complete({ claimKey, receipt: sent.receipt,
+                              now: Date.now() });
+    } catch { receiptStored = false; }
     await audit({ ...base, decision: "allowed", code: "sent",
-                  sent_key: { from: config.participant, id: envelope.id },
+                  sent_key: { from: config.participant,
+                              id: claim.outgoingId },
                   seq: sent.receipt.seq,
                   recipients: sent.receipt.recipients,
-                  queued_for: sent.receipt.queued_for });
+                  queued_for: sent.receipt.queued_for,
+                  resumed: claim.resumed === true,
+                  relay_duplicate: sent.receipt.duplicate === true,
+                  receipt_stored: receiptStored });
     return json({
       sent: true,
-      key: { from: config.participant, id: envelope.id },
+      duplicate: sent.receipt.duplicate === true,
+      key: { from: config.participant, id: claim.outgoingId },
       seq: sent.receipt.seq,
       room: config.room,
       reply_to,
       recipients: sent.receipt.recipients,
       queued_for: sent.receipt.queued_for,
-      replies_today: sentToday + 1,
+      replies_today: claim.repliesToday,
       daily_limit: config.maxPerDay,
     });
   } catch (e) {
-    // Fail closed: no audit trail, no reply.
-    try {
-      await audit({ ...base, decision: "denied", code: "adapter_error" });
-    } catch { /* audit itself unavailable */ }
+    if (sendAttempted && claim) {
+      // The relay may have accepted; the claim stays for an identical
+      // retry, which resumes it and dedupes at the relay.
+      await audit({ ...base, decision: "unknown", code: "outcome_unknown",
+                    sent_key: { from: config.participant,
+                                id: claim.outgoingId } });
+      return toolError("outcome_unknown",
+        "the relay may have accepted this reply; retry the identical " +
+        "reply_to and body to resume the same claim and obtain the " +
+        "receipt — do not alter the body or target");
+    }
+    await audit({ ...base, decision: "denied", code: "adapter_error" });
     return toolError("adapter_error",
-      "reply failed closed: " + (e?.message ?? "unknown error"));
+      "reply failed before sending: " + (e?.message ?? "unknown error"));
   }
 }
 

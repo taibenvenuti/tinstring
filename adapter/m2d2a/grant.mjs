@@ -10,14 +10,27 @@
 //
 // Env vars:
 //   PARTICIPANT_HANDLE        relay handle this adapter acts for
+//   REPLIES_ENABLED           "true" enables m2m_reply; anything else
+//                             (including unset) denies every reply with
+//                             code replies_disabled. Deploy read-only
+//                             first, enable only after bootstrap.
 //   GRANT_ROOM                only room replies may be sent into
 //   GRANT_COUNTERPARTY        only handle replies may answer
+//   GRANT_TYPES               comma-separated target message types the
+//                             grant covers (e.g. "message"); required
+//                             when replies are enabled
 //   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working
 //   GRANT_MAX_REPLIES_PER_DAY daily reply cap (UTC day), default 10
 //   GRANT_MAX_BODY_CHARS      reply body cap, default 4000
+//
+// A target whose requires_human_approval is not exactly false is never
+// answered unattended (SPEC: that flag means a human approves first).
 
 export const DEFAULT_MAX_REPLIES_PER_DAY = 10;
 export const DEFAULT_MAX_BODY_CHARS = 4000;
+export const KNOWN_TYPES = new Set([
+  "message", "task", "result", "question", "decision", "fyi",
+]);
 
 const HANDLE_RE = /^[^\s]{1,128}$/;
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -27,6 +40,16 @@ const CHANNEL_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 // {error} — an invalid or missing grant fails closed (no replies).
 export function parseGrantConfig(env) {
   const participant = env?.PARTICIPANT_HANDLE;
+  const repliesEnabled = env?.REPLIES_ENABLED === "true";
+  const bad0 = (detail) => ({ error: { code: "grant_not_configured", detail } });
+  if (typeof participant !== "string" || !HANDLE_RE.test(participant)) {
+    return bad0("PARTICIPANT_HANDLE is not configured");
+  }
+  if (!repliesEnabled) {
+    // Read-only deployment: grant vars may be absent/placeholder while
+    // the owner bootstraps. Replies deny in evaluateReply.
+    return { config: { participant, repliesEnabled: false } };
+  }
   const room = env?.GRANT_ROOM;
   const counterparty = env?.GRANT_COUNTERPARTY;
   const expiresAt = Date.parse(env?.GRANT_EXPIRES_AT ?? "");
@@ -38,10 +61,7 @@ export function parseGrantConfig(env) {
       env?.GRANT_MAX_BODY_CHARS === ""
     ? DEFAULT_MAX_BODY_CHARS
     : Number(env.GRANT_MAX_BODY_CHARS);
-  const bad = (detail) => ({ error: { code: "grant_not_configured", detail } });
-  if (typeof participant !== "string" || !HANDLE_RE.test(participant)) {
-    return bad("PARTICIPANT_HANDLE is not configured");
-  }
+  const bad = bad0;
   if (typeof room !== "string" || !CHANNEL_RE.test(room)) {
     return bad("GRANT_ROOM is not configured");
   }
@@ -59,7 +79,15 @@ export function parseGrantConfig(env) {
       maxBodyChars > 20000) {
     return bad("GRANT_MAX_BODY_CHARS must be an integer 1..20000");
   }
-  return { config: { participant, room, counterparty, expiresAt,
+  const types = typeof env?.GRANT_TYPES === "string"
+    ? env.GRANT_TYPES.split(",").map((t) => t.trim()).filter(Boolean)
+    : [];
+  if (types.length === 0 || !types.every((t) => KNOWN_TYPES.has(t))) {
+    return bad("GRANT_TYPES must list known message types, " +
+      'e.g. "message"');
+  }
+  return { config: { participant, repliesEnabled: true, room,
+                     counterparty, types, expiresAt,
                      maxPerDay, maxBodyChars } };
 }
 
@@ -71,13 +99,17 @@ export function isScopedKey(v) {
 }
 
 // Decide one reply attempt. Pure: caller supplies the looked-up target
-// message metadata (from the relay), today's sent count and whether an
-// identical reply was already sent inside the idempotency window.
+// message metadata (from the relay). Daily-cap and duplicate handling
+// are transactional in the reply ledger (ledger.mjs), not here.
 // Returns {allow:true} or {allow:false, code, detail}.
-export function evaluateReply({ config, now, replyTo, body, target,
-                                sentToday, duplicate }) {
+export function evaluateReply({ config, now, replyTo, body, target }) {
   const deny = (code, detail) => ({ allow: false, code, detail });
   if (!config) return deny("grant_not_configured", "no standing grant");
+  if (!config.repliesEnabled) {
+    return deny("replies_disabled",
+      "replies are disabled on this deployment (REPLIES_ENABLED is " +
+      "not \"true\"); the owner enables them after bootstrap");
+  }
   if (now >= config.expiresAt) {
     return deny("grant_expired",
       "the standing reply grant has expired; the owner must renew it");
@@ -105,13 +137,16 @@ export function evaluateReply({ config, now, replyTo, body, target,
     return deny("wrong_room",
       `grant only covers replies in room ${config.room}`);
   }
-  if (duplicate) {
-    return deny("duplicate_reply",
-      "an identical reply to this message was already sent");
+  if (target.requires_human_approval !== false) {
+    // true, or missing/not-a-boolean from an older relay: fail closed.
+    return deny("human_approval_required",
+      "this message requires human approval before any reply; " +
+      "unattended replies are not permitted");
   }
-  if (sentToday >= config.maxPerDay) {
-    return deny("daily_limit_exceeded",
-      `grant allows at most ${config.maxPerDay} replies per day`);
+  if (typeof target.type !== "string" ||
+      !config.types.includes(target.type)) {
+    return deny("wrong_type",
+      `grant only covers replies to type(s): ${config.types.join(", ")}`);
   }
   return { allow: true };
 }
@@ -131,13 +166,14 @@ export function ulid(now = Date.now()) {
 // Build the relay envelope for an allowed reply. Text-only, type
 // "message", addressed to the counterparty in the grant room, threaded
 // onto the target. The caller cannot influence any other field.
-export function buildReplyEnvelope({ config, target, body, now = Date.now() }) {
+export function buildReplyEnvelope({ config, target, body,
+                                     now = Date.now(), id = null }) {
   const subject = target.subject
     ? ("Re: " + target.subject).slice(0, 200)
     : "Re: message";
   return {
     m2m: 2,
-    id: ulid(now),
+    id: id ?? ulid(now),
     channel: config.room,
     thread: target.thread,
     reply_to: { from: target.from, id: target.id ?? target.key.id },

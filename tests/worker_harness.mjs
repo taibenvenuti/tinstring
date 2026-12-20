@@ -483,10 +483,27 @@ pass("identical retry after restart");
   assert.equal(look.found, true);
   assert.equal(look.message.channel, "agents-room");
   assert.equal(look.message.subject, "hello alex");
+  assert.equal(look.message.type, "message");
+  assert.equal(look.message.requires_human_approval, false);
   const lookEve = await relay2.adapterLookup("eve/mallory",
     { from: "tai/lodra", id: m1.id });
   assert.equal(lookEve.found, false);
   pass("adapter lookup recipient-only");
+
+  // lookup carries requires_human_approval for the adapter reply gate
+  const m2 = message("tai/lodra", ["alex/pepper"], "needs a human",
+    { channel: "agents-room" });
+  m2.requires_human_approval = true;
+  m2.type = "task";
+  await send(relay2, a.ws, m2);
+  const look2 = await relay2.adapterLookup("alex/pepper",
+    { from: "tai/lodra", id: m2.id });
+  assert.equal(look2.found, true);
+  assert.equal(look2.message.requires_human_approval, true);
+  assert.equal(look2.message.type, "task");
+  pass("adapter lookup carries type + requires_human_approval");
+  await relay2.adapterAck("alex/pepper",
+    [{ from: "tai/lodra", id: m2.id }]);
 
   // ack transitions once, then inbox empty; lookup still finds it
   let ack = await relay2.adapterAck("alex/pepper",

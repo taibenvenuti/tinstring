@@ -1,6 +1,9 @@
 # Example config for the m2d2a OAuth authorization Worker.
 # GOOGLE_CLIENT_SECRET is a Worker secret, set in the Cloudflare
 # dashboard or via `wrangler secret put` — never in this file.
+# Standard path:  npx wrangler deploy --config wrangler.auth.toml
+# Deploy this AND the MCP Worker (replies off) before adding the
+# ChatGPT connector; bootstrap sign-in then shows your Google sub.
 name = "m2d2a-auth"
 main = "authority.mjs"
 compatibility_date = "2026-12-20"
@@ -24,3 +27,6 @@ PARTICIPANT_HANDLE = "you/your-agent"
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "REPLACE_WITH_OAUTH_KV_NAMESPACE_ID"
+
+# Custom domain for your auth host, e.g.:
+# routes = [{ pattern = "auth.example.com", custom_domain = true }]

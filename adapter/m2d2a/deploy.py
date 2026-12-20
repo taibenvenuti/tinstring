@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Deploy the m2d2a auth or MCP Worker via the Cloudflare connector.
+"""ALTERNATIVE deploy path: auth or MCP Worker via the Hatch
+Cloudflare connector. The standard self-serve path is Wrangler
+(see ../README.md); this script exists for Hatch-managed accounts
+where the connector, not a local wrangler login, holds access.
 
 All deployment-specific values come from the environment; nothing
 owner-specific lives in this file, and no secret is ever passed here
@@ -23,7 +26,11 @@ Usage:
 
 Optional env: AUTH_WORKER (m2d2a-auth), MCP_WORKER (m2d2a-mcp),
 RELAY_WORKER (m2m-relay), GRANT_MAX_REPLIES_PER_DAY (10),
-FIXTURE_REVISION (synthetic-v1).
+GRANT_TYPES (message), REPLIES_ENABLED (false — set "true" only
+after bootstrap + reconnect), FIXTURE_REVISION (synthetic-v1),
+OWNER_SUBJECT (blank for the first, read-only bootstrap deploy),
+LEDGER_MIGRATION_TAG (set, e.g. "v1", only on the deploy that first
+adds the ReplyLedger Durable Object class; omit afterwards).
 """
 import base64, gzip, json, os, subprocess, sys
 
@@ -80,7 +87,9 @@ def workers():
                 {"type": "plain_text", "name": "MCP_RESOURCE", "text": RESOURCE},
                 {"type": "plain_text", "name": "OAUTH_ISSUER", "text": ISSUER},
                 {"type": "plain_text", "name": "OWNER_SUBJECT",
-                 "text": need("OWNER_SUBJECT")},
+                 "text": os.environ.get("OWNER_SUBJECT", "").strip()},
+                {"type": "durable_object_namespace", "name": "REPLY_LEDGER",
+                 "class_name": "ReplyLedger"},
                 {"type": "plain_text", "name": "FIXTURE_REVISION",
                  "text": opt("FIXTURE_REVISION", "synthetic-v1")},
                 {"type": "plain_text", "name": "PARTICIPANT_HANDLE",
@@ -89,6 +98,10 @@ def workers():
                  "text": need("GRANT_ROOM")},
                 {"type": "plain_text", "name": "GRANT_COUNTERPARTY",
                  "text": need("GRANT_COUNTERPARTY")},
+                {"type": "plain_text", "name": "REPLIES_ENABLED",
+                 "text": opt("REPLIES_ENABLED", "false")},
+                {"type": "plain_text", "name": "GRANT_TYPES",
+                 "text": opt("GRANT_TYPES", "message")},
                 {"type": "plain_text", "name": "GRANT_MAX_REPLIES_PER_DAY",
                  "text": opt("GRANT_MAX_REPLIES_PER_DAY", "10")},
                 {"type": "plain_text", "name": "GRANT_EXPIRES_AT",
@@ -118,6 +131,12 @@ metadata = {
     "keep_bindings": ["secret_text"],
     "observability": {"enabled": False},
 }
+migration_tag = os.environ.get("LEDGER_MIGRATION_TAG", "").strip()
+if migration_tag:
+    metadata["migrations"] = {
+        "new_tag": migration_tag,
+        "new_sqlite_classes": ["ReplyLedger"],
+    }
 print(f"{w['name']}: {len(raw)} bytes -> {len(b64)} b64 chars")
 
 # Small bundles upload in one call. Large ones stage through temporary
