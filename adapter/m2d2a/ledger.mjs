@@ -34,6 +34,18 @@
 //     receipt. An attempted row leaves only via complete() (receipt
 //     stored, kept 7 days) or release() on a definitive relay denial.
 //
+// Upgrade note: ledgers created before attempt tracking have pending
+// claims with no attempted_at, and the old code may already have sent
+// those replies (receipt lost) — there is no record either way. The
+// one-time schema migration (ledger_meta schema_version < 2) therefore
+// backfills every pre-existing pending claim as possibly sent
+// (attempted_at = its created_at), giving it retained-claim
+// semantics. The gate is the schema version, never NULL values:
+// claims created after the migration start genuinely never-attempted
+// and are never backfilled on later restarts. A legacy claim that
+// turns out never to have been sent is merely retained longer than
+// strictly needed; it still completes or releases normally.
+//
 // Daily cap accounting is by UTC day the send is (re-)attempted and
 // its receipt confirmed, not the original claim day: a pending claim
 // resumed on a later UTC day is re-checked against today's cap inside
@@ -89,18 +101,42 @@ export function createLedger({ exec, transaction }) {
     attempted_at INTEGER,
     envelope_hash TEXT
   )`);
-  // Migration for ledgers created before attempt tracking: attempted
-  // state is what makes a reservation immutable, so existing claimed
-  // rows gain the columns (NULL = never attempted, the safe reading
-  // only for rows claimed before any send could be marked; rows
-  // claimed by current code are marked before sending).
-  const columns = exec("PRAGMA table_info(replies)")
-    .map((c) => c.name);
-  if (!columns.includes("attempted_at")) {
-    exec("ALTER TABLE replies ADD COLUMN attempted_at INTEGER");
-  }
-  if (!columns.includes("envelope_hash")) {
-    exec("ALTER TABLE replies ADD COLUMN envelope_hash TEXT");
+  // One-time migration to schema version 2 (attempt tracking),
+  // gated on the ledger_meta schema_version so it runs exactly once
+  // per ledger and never re-backfills claims created afterwards.
+  // (PRAGMA user_version is not usable: the Durable Object SQL
+  // authorizer refuses it.) Pre-upgrade pending claims may already
+  // have been sent by the old code with the receipt lost, so they
+  // are backfilled as possibly sent (attempted_at = created_at):
+  // retained on cap blocks, never aged out, byte-identical resume.
+  // Completed rows are untouched. envelope_hash stays NULL for
+  // legacy rows (the envelope is not reconstructable from the
+  // stored fields alone); attempted semantics do not depend on it,
+  // and markAttempted on resume fills the hash without overwriting
+  // the legacy attempted_at. This also covers ledgers already
+  // column-migrated by the interim code that added the columns
+  // without backfilling: they have no ledger_meta row either, so
+  // their pending claims get the same treatment.
+  exec(`CREATE TABLE IF NOT EXISTS ledger_meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const schemaVersion = Number(exec(
+    "SELECT value FROM ledger_meta WHERE key = 'schema_version'"
+  )[0]?.value ?? 0);
+  if (schemaVersion < 2) {
+    transaction(() => {
+      const columns = exec("PRAGMA table_info(replies)")
+        .map((c) => c.name);
+      if (!columns.includes("attempted_at")) {
+        exec("ALTER TABLE replies ADD COLUMN attempted_at INTEGER");
+      }
+      if (!columns.includes("envelope_hash")) {
+        exec("ALTER TABLE replies ADD COLUMN envelope_hash TEXT");
+      }
+      exec("UPDATE replies SET attempted_at = created_at " +
+           "WHERE state = 'claimed' AND attempted_at IS NULL");
+      exec("INSERT OR REPLACE INTO ledger_meta (key, value) " +
+           "VALUES ('schema_version', '2')");
+    });
   }
   exec(`CREATE INDEX IF NOT EXISTS replies_day ON replies(day, state)`);
 

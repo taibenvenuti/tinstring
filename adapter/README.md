@@ -108,7 +108,11 @@ resumes it byte-identical, the relay dedupes and returns the original
 receipt, and the reply counts against that resume day's cap, once.
 Outcomes are reported distinctly — denied, sent with receipt, or
 `outcome_unknown` (retry the identical reply; never alter body or
-target). Every attempt is also audited in the `AUDIT_KV` namespace
+target). Upgrade note: pending claims left by versions before
+attempt tracking may already have been sent with the receipt lost,
+so the one-time ledger schema migration backfills them as possibly
+sent (retained like attempted claims, never expired by ageing or
+cap blocks); claims created after the migration are unaffected. Every attempt is also audited in the `AUDIT_KV` namespace
 (90-day TTL; body stored as a hash only; the ledger is the
 authoritative record). Widen, renew or revoke the grant by changing
 env vars and redeploying `m2d2a-mcp`; an invalid or missing grant

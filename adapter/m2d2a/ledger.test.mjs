@@ -8,8 +8,7 @@ const sha = (t) => createHash("sha256").update(t).digest("hex");
 const NOW = Date.parse("2026-12-20T22:00:00Z");
 const KEY = { from: "owner/lodra", id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" };
 
-function makeLedger() {
-  const db = new DatabaseSync(":memory:");
+function makeLedger(db = new DatabaseSync(":memory:")) {
   return createLedger({
     exec: (query, ...params) => {
       if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
@@ -248,29 +247,36 @@ test("attempted claims never age out; markAttempted is idempotent", () => {
   assert.equal(resumed.envelopeCreated, first.envelopeCreated);
 });
 
-test("pre-attempt-tracking schema migrates in place", () => {
+// A ledger DB as the pre-attempt-tracking code left it: old schema,
+// one pending claim (possibly already sent, receipt lost), one
+// completed row. Returns the db and the pending claim's args.
+function legacyDb({ withColumns = false } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE replies (
     claim_key TEXT PRIMARY KEY, outgoing_id TEXT NOT NULL,
     state TEXT NOT NULL, day TEXT NOT NULL, reply_to TEXT NOT NULL,
     body_hash TEXT NOT NULL, envelope_created TEXT NOT NULL,
     receipt TEXT, created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL)`);
-  const ledger = createLedger({
-    exec: (query, ...params) => {
-      if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
-        return db.prepare(query).all(...params).map((r) => ({ ...r }));
-      }
-      if (params.length === 0 && query.includes(";")) db.exec(query);
-      else db.prepare(query).run(...params);
-      return [];
-    },
-    transaction: (fn) => {
-      db.exec("BEGIN IMMEDIATE");
-      try { const out = fn(); db.exec("COMMIT"); return out; }
-      catch (e) { db.exec("ROLLBACK"); throw e; }
-    },
-  });
+    updated_at INTEGER NOT NULL
+    ${withColumns ? ", attempted_at INTEGER, envelope_hash TEXT" : ""})`);
+  const pending = claimArgs("legacy", { maxPerDay: 1 });
+  const done = claimArgs("done", { maxPerDay: 1 });
+  const insert = db.prepare(`INSERT INTO replies (claim_key,
+      outgoing_id, state, day, reply_to, body_hash, envelope_created,
+      receipt, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  insert.run(pending.claimKey, outgoingIdFor(pending.claimKey),
+    "claimed", "2026-12-20", JSON.stringify(KEY), pending.bodyHash,
+    new Date(NOW).toISOString(), null, NOW, NOW);
+  insert.run(done.claimKey, outgoingIdFor(done.claimKey),
+    "sent", "2026-12-20", JSON.stringify(KEY), done.bodyHash,
+    new Date(NOW).toISOString(), JSON.stringify({ seq: 1 }), NOW, NOW);
+  return { db, pending, done };
+}
+
+test("pre-attempt-tracking schema migrates in place", () => {
+  const { db } = legacyDb();
+  const ledger = makeLedger(db);
   const claimed = ledger.claim(claimArgs("hi"));
   assert.equal(claimed.state, "claimed");
   assert.equal(claimed.attempted, false);
@@ -278,4 +284,76 @@ test("pre-attempt-tracking schema migrates in place", () => {
     claimKey: claimArgs("hi").claimKey,
     envelopeHash: sha("env"), now: NOW });
   assert.equal(marked.attempted, true);
+});
+
+test("migration backfills legacy pending claims as possibly sent", () => {
+  for (const withColumns of [false, true]) {
+    // withColumns: interim code added the columns without
+    // backfilling; still no schema_version stamp, same treatment.
+    const { db, pending, done } = legacyDb({ withColumns });
+    const ledger = makeLedger(db);
+    assert.equal(db.prepare(
+      "SELECT value FROM ledger_meta WHERE key = 'schema_version'")
+      .get().value, "2");
+    // Pending legacy claim: attempted, at its creation time, no hash.
+    const cappedDay = Date.parse("2026-12-21T00:01:00Z");
+    const uncappedDay = Date.parse("2026-12-22T00:01:00Z");
+    ledger.claim(claimArgs("filler",
+      { maxPerDay: 1, now: cappedDay }));
+    const denied = ledger.claim({ ...pending, now: cappedDay + 1000 });
+    assert.equal(denied.state, "denied");
+    assert.equal(denied.claimRetained, true,
+      "legacy claim retained, not expired");
+    assert.equal(denied.claimExpired, undefined);
+    assert.equal(denied.attempted, true);
+    assert.equal(denied.attemptedAt, NOW);
+    assert.equal(denied.envelopeHash, null);
+    assert.equal(denied.outgoingId, outgoingIdFor(pending.claimKey));
+    // Completed legacy row untouched by the backfill.
+    const doneRow = db.prepare(
+      "SELECT attempted_at FROM replies WHERE claim_key = ?")
+      .get(done.claimKey);
+    assert.equal(doneRow.attempted_at, null);
+    // Uncapped resume is byte-identical; markAttempted fills the
+    // hash without overwriting the legacy attempted_at.
+    const resumed = ledger.claim({ ...pending, now: uncappedDay });
+    assert.equal(resumed.state, "claimed");
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.envelopeCreated,
+      new Date(NOW).toISOString());
+    const marked = ledger.markAttempted({
+      claimKey: pending.claimKey, envelopeHash: sha("env"),
+      now: uncappedDay + 1000 });
+    assert.equal(marked.attemptedAt, NOW);
+    assert.equal(marked.envelopeHash, sha("env"));
+    // Legacy claims never age out either.
+    const muchLater = NOW + 30 * 24 * 3600 * 1000;
+    const stillThere = ledger.claim({ ...pending, now: muchLater });
+    assert.equal(stillThere.state, "claimed");
+    assert.equal(stillThere.resumed, true);
+  }
+});
+
+test("migration runs once: post-migration claims are not backfilled", () => {
+  const { db, pending } = legacyDb();
+  let ledger = makeLedger(db); // migration runs here
+  // A claim created after the migration, never attempted.
+  const fresh = ledger.claim(claimArgs("fresh",
+    { maxPerDay: 10, now: NOW + 1000 }));
+  assert.equal(fresh.attempted, false);
+  // Restart: createLedger again on the same DB. The fresh claim must
+  // stay never-attempted (gate is schema version, not NULL values),
+  // and the legacy claim keeps its backfilled attempted_at.
+  ledger = makeLedger(db);
+  const cappedDay = Date.parse("2026-12-21T00:01:00Z");
+  ledger.claim(claimArgs("filler", { maxPerDay: 1, now: cappedDay }));
+  const freshDenied = ledger.claim(claimArgs("fresh",
+    { maxPerDay: 1, now: cappedDay + 1000 }));
+  assert.equal(freshDenied.state, "denied");
+  assert.equal(freshDenied.claimExpired, true,
+    "never-attempted post-migration claim still expires");
+  const legacyDenied = ledger.claim(
+    { ...pending, now: cappedDay + 2000 });
+  assert.equal(legacyDenied.claimRetained, true);
+  assert.equal(legacyDenied.attemptedAt, NOW);
 });
