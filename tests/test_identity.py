@@ -431,12 +431,20 @@ def rename_resolution_tests():
     queue_mail(store, src, other, G1, "pinned")
     queue_mail(store, src, other, None, "pre-column")
     assert [i["from_guid"] for i in store.queued_for(other)] == [G1, G1]
+    # Provenance: acceptance-captured is verified; the NULL row's
+    # registry-resolved GUID is inferred, explicitly unverified.
+    assert [i["from_guid_verified"]
+            for i in store.queued_for(other)] == [True, False]
     relay, _ = make_relay(
         tmp, {src: entry("tok-a2", guid=G9, display_name="New Holder"),
               other: entry("tok-x", guid=G3)}, store=store)
     assert store.identity_rows()[src]["guid"] == G9
     assert [i["from_guid"] for i in store.queued_for(other)] == [G1, G9]
-    identity = relay.sender_identity(src, G1)
+    assert [i["from_guid_verified"]
+            for i in store.queued_for(other)] == [True, False]
+    identity = relay.sender_identity(src, G1, verified=True)
+    assert identity["from_guid_verified"] is True, identity
+    assert relay.sender_identity(src)["from_guid_verified"] is False
     assert identity["from_guid"] == G1, identity
     assert identity["from_display_name"] != "New Holder", identity
     print("PASS identity: sender_guid pinned at acceptance, registry "
@@ -478,12 +486,27 @@ def rename_resolution_tests():
     store = Store(db_path)
     cols = [r[1] for r in store.db.execute("PRAGMA table_info(messages)")]
     assert "sender_guid" in cols, cols
-    stored = store.db.execute(
-        "SELECT sender_guid FROM messages").fetchone()[0]
+    assert "sender_guid_verified" in cols, cols
+    stored, verified = store.db.execute(
+        "SELECT sender_guid, sender_guid_verified FROM messages"
+    ).fetchone()
     assert stored == G1, stored
+    # Backfilled attribution is inferred: readable, never proof.
+    assert verified == 0, verified
     queued = store.queued_for(other)
     assert len(queued) == 1 and queued[0]["from_guid"] == G1, queued
-    print("PASS identity: sender_guid column migration + backfill")
+    assert queued[0]["from_guid_verified"] is False, queued
+    # Reopening never silently upgrades provenance; a fresh accept
+    # (sender_guid supplied at insert) is verified.
+    store = Store(db_path)
+    assert store.db.execute(
+        "SELECT sender_guid_verified FROM messages").fetchone()[0] == 0
+    queue_mail(store, src, other, G1, "fresh")
+    fresh = [i for i in store.queued_for(other)
+             if i["message"]["subject"] == "fresh"]
+    assert fresh and fresh[0]["from_guid_verified"] is True, fresh
+    print("PASS identity: sender_guid migration backfill unverified, "
+          "fresh accept verified")
 
 async def main():
     unit_tests()

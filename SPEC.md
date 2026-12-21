@@ -125,19 +125,30 @@ entry is kept).
 members carry `guid` and `display_name` next to the handle. The Worker
 relay's adapter RPC (§11) returns `ping -> {participant, guid,
 display_name, identity_type, enrolled}`, and its inbox/lookup message
-objects add `from_guid` and `from_display_name` for the sender.
-Historical messages keep their original `from` handle. The relay
-captures the sender's guid at acceptance (`sender_guid`) and reports
-that as `from_guid`, so a historical message pins to who actually
-sent it even if the handle is later renamed or re-held by a different
+objects add `from_guid`, `from_guid_verified` and
+`from_display_name` for the sender; websocket `message` frames carry
+the same provenance fields. Historical messages keep their original
+`from` handle. The relay captures the sender's guid at acceptance
+(`sender_guid`, with `sender_guid_verified=1`) and reports that as
+`from_guid`, so a historical message pins to who actually sent it
+even if the handle is later renamed or re-held by a different
 identity; the display name resolves through the registry, so mail
 sent before a rename reports the identity's current display name.
-Adapter RPC callers may pass GUID expectations
-(`{participant_guid, counterparty_handle, counterparty_guid}`) which
-the relay enforces inside the operation itself — for `send`, again at
-the insert boundary; for `lookup`, against the acceptance-time
+Provenance: rows that predate acceptance capture (or the provenance
+column) may carry a guid backfilled/resolved from the registry —
+attribution inferred from whoever holds the handle at upgrade/read
+time. Those report `from_guid_verified: false`, stay readable, and
+are never upgraded retroactively. Adapter RPC callers may pass GUID
+expectations (`{participant_guid, counterparty_handle,
+counterparty_guid}`) which the relay enforces inside the operation
+itself — for `send`, again at the insert boundary; for `inbox`,
+rechecked immediately before reading the queue after any awaited
+housekeeping; for `lookup`, against the acceptance-time
 `sender_guid` — never via a separate earlier check, so an identity
 swapped between check and operation fails closed (`guid_mismatch`).
+An inferred sender guid never satisfies a counterparty pin, even
+when it matches: `lookup` denies `sender_identity_unverified`, so
+pre-capture mail cannot be answered unattended under a pin.
 
 **Rename and tombstone.** Renaming a handle must not lose memberships,
 queued mail or identity — and must never transfer them to a different

@@ -1063,5 +1063,142 @@ pass("identical retry after restart");
   }
 }
 
+
+// ---- stale-pin inbox + sender GUID provenance regressions -------------
+{
+  const G1 = "11111111-1111-4111-8111-111111111111";
+  const G2 = "22222222-2222-4222-8222-222222222222";
+  const G9 = "99999999-9999-4999-8999-999999999999";
+  const entry = (token, extra = {}) =>
+    ({ token_sha256: sha256(token), identity_type: "agent", ...extra });
+  async function connectAs(relay, ctx, handle, token) {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify(
+      { kind: "auth", handle, token }));
+    return { ws, authOk: ws.take("auth_ok") };
+  }
+  const envFor = (dotGuid = G2, dotTok = "tok-b") => ({
+    PARTICIPANTS: JSON.stringify({
+      "tai/muse/1": entry("tok-a", { guid: G1, display_name: "Lödra" }),
+      "tai/dot/1": entry(dotTok, { guid: dotGuid, display_name: "Törla" }),
+    }),
+    RATE_PER_HOUR: "10000", RATE_BURST: "1000",
+  });
+  const pinBoth = { participant_guid: G2,
+                    counterparty_handle: "tai/muse/1",
+                    counterparty_guid: G1 };
+
+  // 1. Identity swapped during the prune await: inbox rechecks the
+  // pin immediately before reading the queue and leaks no mail.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = envFor();
+    const relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    const hello = message("tai/muse/1", "tai/dot/1", "hello");
+    await send(relay, tai.ws, hello);
+    const origPrune = relay.prune.bind(relay);
+    relay.prune = async () => {
+      await origPrune();
+      // Swap tai/dot/1 to a different identity mid-operation.
+      env.PARTICIPANTS = envFor(G9, "tok-evil").PARTICIPANTS;
+    };
+    const inbox = await relay.adapterInbox("tai/dot/1",
+      { participant_guid: G2 });
+    assert.equal(inbox.ok, false, "stale pin must not read mail");
+    assert.equal(inbox.error.code, "guid_mismatch");
+    assert.equal(inbox.messages, undefined, "no mail leaked");
+    relay.prune = origPrune;
+    env.PARTICIPANTS = envFor().PARTICIPANTS;
+    const okInbox = await relay.adapterInbox("tai/dot/1",
+      { participant_guid: G2 });
+    assert.equal(okInbox.ok, true);
+    assert.equal(okInbox.messages.length, 1);
+    assert.equal(okInbox.messages[0].from_guid_verified, true,
+      "acceptance-captured sender guid is verified");
+    pass("identity: inbox pin rechecked after prune await, swap denied");
+  }
+
+  // 2. Inferred (backfilled) sender GUID matching the pin: readable
+  // in inbox, lookup for unattended reply denied distinctly.
+  // Verified row passes.
+  {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = envFor();
+    const relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    const old = message("tai/muse/1", "tai/dot/1", "pre-capture");
+    await send(relay, tai.ws, old);
+    // Simulate a pre-capture row whose GUID was backfilled from the
+    // registry: same GUID value, no provenance.
+    db.prepare("UPDATE messages SET sender_guid_verified=0 WHERE id=?")
+      .run(old.id);
+    const inbox = await relay.adapterInbox("tai/dot/1",
+      { participant_guid: G2 });
+    const item = inbox.messages.find((m) => m.key.id === old.id);
+    assert.ok(item, "inferred row stays readable in inbox");
+    assert.equal(item.from_guid, G1);
+    assert.equal(item.from_guid_verified, false);
+    const denied = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: old.id }, pinBoth);
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, "sender_identity_unverified");
+    const unpinned = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: old.id });
+    assert.equal(unpinned.ok, true);
+    assert.equal(unpinned.message.from_guid_verified, false);
+    // Fresh acceptance-captured row: verified, pin passes.
+    const fresh = message("tai/muse/1", "tai/dot/1", "fresh");
+    await send(relay, tai.ws, fresh);
+    assert.equal(db.prepare(
+      "SELECT sender_guid_verified v FROM messages WHERE id=?")
+      .get(fresh.id).v, 1, "new accepts store verified=1");
+    const look = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: fresh.id }, pinBoth);
+    assert.equal(look.ok, true);
+    assert.equal(look.message.from_guid_verified, true);
+    pass("identity: inferred sender guid readable, reply pin denied " +
+         "sender_identity_unverified; verified passes");
+  }
+
+  // 3. Migration provenance: pre-provenance DB (sender_guid present,
+  // backfilled by an earlier build) and pre-column DB both migrate
+  // to verified=0; backfill fills attribution, never proof.
+  for (const dropGuid of [false, true]) {
+    const db = new DatabaseSync(":memory:");
+    const ctx = mockCtx(db);
+    const env = envFor();
+    let relay = new M2MRelay(ctx, env);
+    const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
+    const hello = message("tai/muse/1", "tai/dot/1", "legacy");
+    await send(relay, tai.ws, hello);
+    db.exec("ALTER TABLE messages DROP COLUMN sender_guid_verified");
+    if (dropGuid) db.exec("ALTER TABLE messages DROP COLUMN sender_guid");
+    relay = new M2MRelay(ctx, env);  // migration on reopen
+    const row = db.prepare(
+      "SELECT sender_guid, sender_guid_verified v FROM messages " +
+      "WHERE id=?").get(hello.id);
+    assert.equal(row.sender_guid, G1,
+      dropGuid ? "backfilled from registry" : "existing guid kept");
+    assert.equal(row.v, 0, "migrated rows are unverified");
+    const inbox = await relay.adapterInbox("tai/dot/1",
+      { participant_guid: G2 });
+    assert.equal(inbox.messages[0].from_guid_verified, false);
+    const denied = await relay.adapterLookup("tai/dot/1",
+      { from: "tai/muse/1", id: hello.id }, pinBoth);
+    assert.equal(denied.error.code, "sender_identity_unverified");
+    // Restart again: provenance does not silently upgrade.
+    relay = new M2MRelay(ctx, env);
+    assert.equal(db.prepare(
+      "SELECT sender_guid_verified v FROM messages WHERE id=?")
+      .get(hello.id).v, 0);
+  }
+  pass("identity: migration marks backfilled/pre-provenance rows " +
+       "unverified, never upgrades on restart");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
 

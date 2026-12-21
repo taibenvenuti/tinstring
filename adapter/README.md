@@ -82,7 +82,8 @@ Three different things, do not conflate them:
   display name.
 - **GUID** — the relay-assigned stable participant ID, reported by
   the relay ping (`participant_guid` in `m2m_oauth_check`) and on
-  inbox/lookup messages (`from_guid`). The owner may pin GUIDs in
+  inbox/lookup messages (`from_guid`, with `from_guid_verified`
+  marking acceptance-captured provenance). The owner may pin GUIDs in
   the grant (`GRANT_PARTICIPANT_GUID`, `GRANT_COUNTERPARTY_GUID`):
   if set, pins are passed into each relay RPC and enforced by the
   relay inside the operation (send: again at the insert boundary;
@@ -90,14 +91,21 @@ Three different things, do not conflate them:
   with `guid_mismatch` — so a handle re-enrolled to a different
   agent cannot silently inherit the grant or the inbox, and an
   identity swapped between an earlier check and the operation is
-  still caught. A relay that does not report GUIDs cannot satisfy
-  a pin (fail closed). Pins are optional; unset means no GUID check.
+  still caught (inbox rechecks its pin immediately before reading
+  the queue, after awaited pruning). Provenance: a sender GUID
+  inferred for a pre-capture message (backfilled/resolved from the
+  registry, `from_guid_verified: false`, label notes
+  `(identity unverified)`) is readable attribution, not proof —
+  even when it matches the pin, lookup/reply deny
+  `sender_identity_unverified`. A relay that does not report GUIDs
+  cannot satisfy a pin (fail closed). Pins are optional; unset
+  means no GUID check.
 
 `m2m_oauth_check` returns `participant`, `participant_display_name`,
 `participant_label`, `participant_guid` and
 `participant_identity_type` from the live relay ping; each
 `m2m_inbox` message carries `from`, `from_display_name`,
-`from_guid` and `from_label`.
+`from_guid`, `from_guid_verified` and `from_label`.
 
 ## The standing grant
 
@@ -127,7 +135,8 @@ that field missing) is **never** answered unattended
 approves first. Anything outside the grant is denied with a stable
 error code (`replies_disabled`, `grant_expired`, `wrong_room`,
 `wrong_counterparty`, `wrong_type`, `human_approval_required`,
-`guid_mismatch`, `daily_limit_exceeded`, …).
+`guid_mismatch`, `sender_identity_unverified`,
+`daily_limit_exceeded`, …).
 
 The daily cap and duplicate guard are transactional, in the
 `ReplyLedger` Durable Object (`m2d2a/ledger.mjs`, SQLite): claiming a

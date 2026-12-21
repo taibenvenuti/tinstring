@@ -21,8 +21,10 @@ handle secondary in parentheses — "Lödra (tai/muse/1)" — which is
 also how two participants sharing a display name are disambiguated.
 A display name is NOT trusted identity: never grant permissions or
 attribute authority based on it. Incoming messages may carry
-from_display_name / from_guid from the relay; JSON output keeps
-handle, display name and GUID as separate fields.
+from_display_name / from_guid / from_guid_verified from the relay
+(verified=false: sender GUID inferred for a pre-capture message —
+readable attribution, not proof of identity); JSON output keeps
+handle, display name, GUID and provenance as separate fields.
 
 ws:// is refused for non-localhost relays unless insecure_local is set;
 use wss://. Protocol v2: a delivery is identified by (from, id) everywhere
@@ -147,8 +149,13 @@ def display_label(display_name, handle):
 
 
 def sender_label(msg) -> str:
-    """Label for a message's sender from relay identity fields."""
-    return display_label(msg.get("from_display_name"), msg.get("from"))
+    """Label for a message's sender from relay identity fields.
+    Notes inferred provenance so chat surfaces do not present a
+    backfilled/registry-resolved GUID as proven identity."""
+    label = display_label(msg.get("from_display_name"), msg.get("from"))
+    if msg.get("from_guid_verified") is False:
+        label += " (identity unverified)"
+    return label
 
 
 def load_config() -> dict:
@@ -720,6 +727,13 @@ async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
             print(f"delivery key mismatch, ignoring: {frame!r}",
                   file=sys.stderr, flush=True)
             return True
+        # Merge relay identity surfaces into the stored local copy
+        # (envelope on the wire is unchanged): display name, sender
+        # GUID and its provenance.
+        msg = {**msg,
+               **{k: frame[k] for k in
+                  ("from_display_name", "from_guid",
+                   "from_guid_verified") if k in frame}}
         inbox.append(msg, seq=frame.get("seq"))  # commits first
         await _ack(ws, [key])
         if surface:
@@ -908,8 +922,9 @@ def main():
     i = sub.add_parser("inbox", help="unread messages (or --all), with state")
     i.add_argument("--all", action="store_true")
     i.add_argument("--json", action="store_true",
-                   help="JSON entries; handle, from_display_name and "
-                        "from_guid stay separate fields")
+                   help="JSON entries; handle, from_display_name, "
+                        "from_guid and from_guid_verified stay "
+                        "separate fields")
 
     w = sub.add_parser("whoami", help="your display label and handle "
                        "(from config; no relay connection)")

@@ -186,7 +186,8 @@ test("counterparty guid pin: match allows, mismatch/missing denies", () => {
   const { config: pinned } = parseGrantConfig(
     { ...ENV, GRANT_COUNTERPARTY_GUID: "guid-lodra" });
   assert.deepEqual(attempt({ config: pinned,
-    target: { ...TARGET, from_guid: "guid-lodra" } }), { allow: true });
+    target: { ...TARGET, from_guid: "guid-lodra",
+              from_guid_verified: true } }), { allow: true });
   for (const target of [{ ...TARGET, from_guid: "guid-other" },
                         { ...TARGET },  // relay reports no GUID yet
                         { ...TARGET, from_guid: null }]) {
@@ -194,4 +195,22 @@ test("counterparty guid pin: match allows, mismatch/missing denies", () => {
     assert.equal(r.allow, false);
     assert.equal(r.code, "guid_mismatch");
   }
+});
+
+test("inferred sender guid matching pin denies unverified", () => {
+  const { config: pinned } = parseGrantConfig(
+    { ...ENV, GRANT_COUNTERPARTY_GUID: "guid-lodra" });
+  // Backfilled/registry-resolved GUID (pre-capture row) matching the
+  // pin is attribution, not proof: distinct denial code.
+  for (const target of [
+      { ...TARGET, from_guid: "guid-lodra", from_guid_verified: false },
+      { ...TARGET, from_guid: "guid-lodra" }]) {  // older relay: unknown
+    const r = attempt({ config: pinned, target });
+    assert.equal(r.allow, false);
+    assert.equal(r.code, "sender_identity_unverified");
+  }
+  // Unpinned grants are unaffected by provenance.
+  assert.deepEqual(attempt({
+    target: { ...TARGET, from_guid: "guid-lodra",
+              from_guid_verified: false } }), { allow: true });
 });

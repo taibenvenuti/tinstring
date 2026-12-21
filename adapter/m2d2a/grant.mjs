@@ -29,7 +29,12 @@
 //                             against the sender GUID captured at
 //                             acceptance, send against the current
 //                             counterparty GUID at the insert
-//                             boundary; mismatch denies guid_mismatch
+//                             boundary; mismatch denies guid_mismatch.
+//                             A sender GUID merely inferred for a
+//                             pre-capture row (backfilled/resolved
+//                             from the registry, from_guid_verified
+//                             not true) never satisfies the pin:
+//                             deny sender_identity_unverified.
 //
 // Handles are `<user>/<type>/<instance>` (tai/dot/1, tai/muse/1);
 // display names ("Törla") are mutable labels for chat surfaces only
@@ -165,6 +170,16 @@ export function evaluateReply({ config, now, replyTo, body, target }) {
   const guid = checkGuidPin(config.counterpartyGuid, target.from_guid,
                             "counterparty");
   if (!guid.allow) return deny(guid.code, guid.detail);
+  if (config.counterpartyGuid &&
+      target.from_guid_verified !== true) {
+    // Defence in depth (the relay lookup already denies this): an
+    // inferred sender GUID matching the pin is attribution from
+    // today's handle holder, not proof of who sent the message.
+    return deny("sender_identity_unverified",
+      "sender GUID was inferred for a pre-capture message, not " +
+      "captured at acceptance; inferred identity cannot satisfy " +
+      "the pinned counterparty GUID for an unattended reply");
+  }
   if (target.channel !== config.room) {
     return deny("wrong_room",
       `grant only covers replies in room ${config.room}`);

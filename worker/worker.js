@@ -546,6 +546,7 @@ export class M2MRelay extends DurableObjectBase {
         sender TEXT NOT NULL,
         sender_identity TEXT NOT NULL DEFAULT 'agent',
         sender_guid TEXT,
+        sender_guid_verified INTEGER NOT NULL DEFAULT 0,
         channel TEXT,
         thread TEXT,
         payload TEXT,
@@ -862,16 +863,33 @@ export class M2MRelay extends DurableObjectBase {
 
   // sender_guid: the sender identity GUID captured at acceptance, so
   // historical messages keep pinning to who sent them even if the
-  // handle is later renamed/re-held. Added to predecessor DBs here;
-  // NULLs backfill best-effort from the identity registry (the best
-  // available record for pre-column messages).
+  // handle is later renamed/re-held. sender_guid_verified records
+  // provenance: 1 only when the GUID was captured at acceptance.
+  // Rows that predate capture (or the provenance column itself) may
+  // carry a GUID backfilled/resolved from the identity registry —
+  // that is inference from whoever holds the handle at upgrade/read
+  // time, not proof of who sent the message, so those rows stay
+  // verified=0 forever: readable, but an inferred GUID never
+  // satisfies a counterparty GUID pin (adapterLookup denies with
+  // sender_identity_unverified). Existing rows cannot be upgraded
+  // retroactively: captured and backfilled values are
+  // indistinguishable once stored without provenance.
   ensureSenderGuidColumn() {
     const cols = this.tableCols("messages");
     if (!cols.includes("sender_guid")) {
       this.sql.exec(
         "ALTER TABLE messages ADD COLUMN sender_guid TEXT");
     }
+    if (!cols.includes("sender_guid_verified")) {
+      // DEFAULT 0 marks every pre-existing row unverified, including
+      // any whose sender_guid an earlier build backfilled.
+      this.sql.exec(
+        "ALTER TABLE messages ADD COLUMN sender_guid_verified " +
+        "INTEGER NOT NULL DEFAULT 0");
+    }
     this.ensureIdentityTable();
+    // Best-effort attribution for display/readability only; the
+    // backfill deliberately does not set sender_guid_verified.
     this.sql.exec(
       `UPDATE messages SET sender_guid =
          (SELECT guid FROM identity_registry
@@ -1391,7 +1409,13 @@ export class M2MRelay extends DurableObjectBase {
     const handle = typeof frame.handle === "string" ? frame.handle : "";
     const enrolled = this.participants().get(handle);
     const given = await sha256Hex(String(frame.token ?? ""));
-    if (!enrolled || !timingSafeEqual(enrolled.token_sha256, given)) {
+    // Re-resolve after the await: an identity swapped while hashing
+    // must not authenticate against the stale enrolment snapshot.
+    const currentEnrolled = this.participants().get(handle);
+    if (!enrolled || !currentEnrolled ||
+        currentEnrolled.guid !== enrolled.guid ||
+        currentEnrolled.token_sha256 !== enrolled.token_sha256 ||
+        !timingSafeEqual(enrolled.token_sha256, given)) {
       return this.closeAuth(ws, "bad handle or token");
     }
     const current = ws.deserializeAttachment() ?? {};
@@ -1416,6 +1440,11 @@ export class M2MRelay extends DurableObjectBase {
     });
     this.reconcileDeprovisioned();
     await this.prune();
+    // Recheck the credential immediately before reading the queue:
+    // no await between this check and queuedFor/auth_ok below.
+    if (!this.socketCredentialOk(ws.deserializeAttachment() ?? {})) {
+      return this.closeStale(ws);
+    }
     const queued = this.queuedFor(handle);
     this.send(ws, {
       kind: "auth_ok",
@@ -1436,6 +1465,8 @@ export class M2MRelay extends DurableObjectBase {
       this.send(ws, {
         kind: "message", key: item.key, message: item.message,
         seq: item.seq,
+        from_guid: item.from_guid ?? null,
+        from_guid_verified: item.from_guid_verified === true,
       });
     }
     this.notifyPresence(handle, true);
@@ -1487,6 +1518,10 @@ export class M2MRelay extends DurableObjectBase {
       if (!identical) {
         return { error: { code: "id_conflict", detail: "a different message with this id was already sent" } };
       }
+      // The identical-hash path awaited; recheck pins before handing
+      // back the original receipt to a possibly swapped identity.
+      const dupPinError = this.adapterPinError(handle, expect, envelope);
+      if (dupPinError) return { error: dupPinError };
       let receipt;
       try { receipt = JSON.parse(prior.receipt); } catch { receipt = null; }
       if (!isObject(receipt)) {
@@ -1587,9 +1622,10 @@ export class M2MRelay extends DurableObjectBase {
     // captures the sender identity at acceptance for historical pins.
     this.sql.exec(
       `INSERT INTO messages
-         (id, sender, sender_identity, sender_guid, channel, thread,
+         (id, sender, sender_identity, sender_guid,
+          sender_guid_verified, channel, thread,
           payload, recipients, received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       envelope.id, handle, identity,
       this.participants().get(handle)?.guid ??
         this.identityFor(handle).guid,
@@ -1663,6 +1699,11 @@ export class M2MRelay extends DurableObjectBase {
           kind: "message",
           key: { from: envelope.from, id: envelope.id },
           message: envelope, seq,
+          // Live delivery happens at acceptance, so this GUID is the
+          // captured sender identity, not a later registry lookup.
+          from_guid: this.participants().get(envelope.from)?.guid ??
+            this.identityFor(envelope.from).guid ?? null,
+          from_guid_verified: true,
         });
         delivered = true;
       } catch { /* dead socket; queue row remains for next connect */ }
@@ -1674,6 +1715,7 @@ export class M2MRelay extends DurableObjectBase {
     const rows = this.sql.exec(
       `SELECT m.seq AS seq, m.sender AS sender, m.id AS id,
               m.sender_guid AS sender_guid,
+              m.sender_guid_verified AS sender_guid_verified,
               m.channel AS channel, m.payload AS payload
        FROM deliveries d JOIN messages m ON m.seq = d.message_seq
        WHERE d.recipient = ? AND d.acked_at IS NULL AND m.payload IS NOT NULL
@@ -1685,6 +1727,10 @@ export class M2MRelay extends DurableObjectBase {
           message: JSON.parse(r.payload), seq: r.seq, channel: r.channel,
           key: { from: r.sender, id: r.id },
           from_guid: r.sender_guid ?? null,
+          // Verified only when captured at acceptance; a backfilled
+          // or registry-resolved GUID is inferred, never proof.
+          from_guid_verified: r.sender_guid != null &&
+            Number(r.sender_guid_verified) === 1,
         });
       } catch { /* skip unparseable legacy payload */ }
     }
@@ -1836,6 +1882,10 @@ export class M2MRelay extends DurableObjectBase {
   // swapped between check and operation fails closed with
   // guid_mismatch. Historical messages pin to sender_guid captured
   // at acceptance, not to whoever holds the sender handle today.
+  // Provenance matters: a sender GUID backfilled/resolved from the
+  // registry for a pre-capture row is inferred identity — readable
+  // in inbox (from_guid_verified:false), but it never satisfies a
+  // counterparty pin; lookup denies sender_identity_unverified.
 
   adapterEnrolled(handle) {
     return isHandle(handle) ? this.participants().get(handle) ?? null : null;
@@ -1952,6 +2002,14 @@ export class M2MRelay extends DurableObjectBase {
     if (denial) return denial;
     this.reconcileDeprovisioned();
     await this.prune();
+    // Recheck enrolment + participant pin immediately before reading
+    // the queue: prune awaited, and an identity swapped during that
+    // await must not read the previous holder's mail. No await
+    // between this gate and queuedFor below, so check+read are
+    // atomic with respect to other frames in this DO. (Ping/ack/
+    // lookup have no await between gate and operation at all.)
+    const { denial: staleDenial } = this.adapterGate(handle, expect);
+    if (staleDenial) return staleDenial;
     const senders = new Map();
     const messages = this.queuedFor(handle)
       .filter((item) => item.channel === null ||
@@ -1963,8 +2021,11 @@ export class M2MRelay extends DurableObjectBase {
         const sender = senders.get(item.key.from);
         return { key: item.key, seq: item.seq, message: item.message,
                  // Historical pin: GUID captured at acceptance;
-                 // registry resolution only for pre-column rows.
+                 // registry resolution only for pre-column rows,
+                 // and then explicitly unverified (inferred).
                  from_guid: item.from_guid ?? sender.guid,
+                 from_guid_verified:
+                   item.from_guid_verified === true,
                  from_display_name: sender.display_name };
       });
     return { ok: true, participant: handle, messages };
@@ -2001,6 +2062,7 @@ export class M2MRelay extends DurableObjectBase {
     const row = this.sql.exec(
       `SELECT m.seq AS seq, m.channel AS channel, m.thread AS thread,
               m.sender_guid AS sender_guid,
+              m.sender_guid_verified AS sender_guid_verified,
               m.payload AS payload, m.recipients AS recipients,
               m.received_at AS received_at
        FROM messages m
@@ -2025,17 +2087,35 @@ export class M2MRelay extends DurableObjectBase {
       try { envelope = JSON.parse(row.payload); } catch { /* pruned/legacy */ }
     }
     // Counterparty pin against the sender GUID captured at
-    // acceptance — not whoever holds key.from today.
+    // acceptance — not whoever holds key.from today. Provenance:
+    // only a GUID captured at acceptance (sender_guid_verified=1)
+    // can satisfy the pin. A backfilled/registry-resolved GUID is
+    // inferred from today's handle holder; even when it matches the
+    // pin it is not proof this message came from that identity, so
+    // unattended reply fails closed with a distinct code. The row
+    // itself stays readable via inbox.
     const exp = this.adapterExpect(expect);
+    const fromGuidVerified = row.sender_guid != null &&
+      Number(row.sender_guid_verified) === 1;
     const fromGuid = row.sender_guid ??
       this.senderIdentity(key.from).guid;
     if (exp.counterparty_guid &&
         (!exp.counterparty_handle ||
-         exp.counterparty_handle === key.from) &&
-        fromGuid !== exp.counterparty_guid) {
-      return this.adapterDenied(handle, "guid_mismatch",
-        "sender GUID captured at acceptance does not match the " +
-        "pinned counterparty GUID; refusing");
+         exp.counterparty_handle === key.from)) {
+      if (fromGuid !== exp.counterparty_guid) {
+        return this.adapterDenied(handle, "guid_mismatch",
+          "sender GUID captured at acceptance does not match the " +
+          "pinned counterparty GUID; refusing");
+      }
+      if (!fromGuidVerified) {
+        return this.adapterDenied(handle,
+          "sender_identity_unverified",
+          "sender GUID for this message was inferred (backfilled " +
+          "or registry-resolved for a pre-capture row), not " +
+          "captured at acceptance; inferred identity cannot " +
+          "satisfy the pinned counterparty GUID for an unattended " +
+          "reply; refusing");
+      }
     }
     return { ok: true, participant: handle, found: true, message: {
       key: { from: key.from, id: key.id },
@@ -2044,6 +2124,7 @@ export class M2MRelay extends DurableObjectBase {
       thread: row.thread,
       from: key.from,
       from_guid: fromGuid,
+      from_guid_verified: fromGuidVerified,
       from_display_name: this.senderIdentity(key.from).display_name,
       to: recipients,
       type: envelope?.type ?? null,

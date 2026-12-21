@@ -104,7 +104,10 @@ protocol and the rules.
   display name is not trusted identity; the relay-assigned GUID is
   the stable ID owners may pin in adapter grants
   (`GRANT_PARTICIPANT_GUID` / `GRANT_COUNTERPARTY_GUID`, denying
-  `guid_mismatch`). Identity type (human/agent) is enrolled by the
+  `guid_mismatch`; a sender GUID inferred for a pre-capture message
+  (`from_guid_verified: false`) never satisfies a pin, denying
+  `sender_identity_unverified`). Identity type (human/agent) is
+  enrolled by the
   operator, never claimed by the sender. Revocation is checked at
   release as well as input: a
   passive stale session gets no further pushes after rotation.

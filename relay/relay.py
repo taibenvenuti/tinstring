@@ -372,6 +372,7 @@ CREATE TABLE IF NOT EXISTS messages (
     thread TEXT,
     sender_type TEXT NOT NULL DEFAULT 'agent',
     sender_guid TEXT,
+    sender_guid_verified INTEGER NOT NULL DEFAULT 0,
     envelope TEXT,
     envelope_hash TEXT NOT NULL,
     receipt TEXT NOT NULL,
@@ -462,24 +463,39 @@ class Store:
         self.db.commit()
 
     def _ensure_sender_guid(self):
-        """Add messages.sender_guid to a pre-existing store and backfill.
+        """Add sender_guid provenance columns to a pre-existing store.
 
         sender_guid pins the sender's GUID at acceptance time (relay
         metadata, never an envelope field), so a later rename or a
         different identity re-holding the sender handle cannot rewrite
-        who sent a queued message. The backfill from the identity
-        registry by sender handle runs only when the column is first
-        added: it is best-effort for historical rows (the registry
-        shows whoever holds the handle at upgrade time), and rows that
-        stay NULL resolve through the registry at read time instead of
-        being pinned late to a possibly different holder.
+        who sent a queued message. sender_guid_verified records
+        provenance: 1 only when captured at acceptance. Historical
+        rows are backfilled best-effort from the identity registry
+        (whoever holds the handle at upgrade time) and stay
+        verified=0: inferred identity is readable attribution, never
+        proof, and must not satisfy a GUID pin. Rows predating the
+        provenance column cannot be upgraded retroactively — captured
+        and backfilled values are indistinguishable without it — so
+        they all start unverified. Rows that stay NULL resolve through
+        the registry at read time, also unverified.
         """
-        if not self._cols("messages") \
-                or "sender_guid" in self._cols("messages"):
+        cols = self._cols("messages")
+        if not cols:
             return
-        self.db.execute(
-            "ALTER TABLE messages ADD COLUMN sender_guid TEXT")
-        if self._cols("identity_registry"):
+        added = False
+        if "sender_guid" not in cols:
+            self.db.execute(
+                "ALTER TABLE messages ADD COLUMN sender_guid TEXT")
+            added = True
+        if "sender_guid_verified" not in cols:
+            # DEFAULT 0: every pre-existing row is unverified,
+            # including any an earlier build backfilled.
+            self.db.execute(
+                "ALTER TABLE messages ADD COLUMN "
+                "sender_guid_verified INTEGER NOT NULL DEFAULT 0")
+            added = True
+        if added and self._cols("identity_registry"):
+            # Attribution for readability only; never sets verified.
             self.db.execute(
                 "UPDATE messages SET sender_guid = ("
                 "  SELECT guid FROM identity_registry"
@@ -742,7 +758,8 @@ class Store:
                             "CREATE TABLE messages"))
                 keep = [c for c in cols if c in (
                     "seq", "sender", "id", "channel", "thread", "sender_type",
-                    "sender_guid", "envelope", "envelope_hash", "receipt",
+                    "sender_guid", "sender_guid_verified", "envelope",
+                    "envelope_hash", "receipt",
                     "created_at", "pruned")]
                 for row in self.db.execute(
                         "SELECT * FROM messages_rebuild_tmp").fetchall():
@@ -862,15 +879,18 @@ class Store:
                unknown, not_members, sender_guid=None):
         """Record an accepted message. sender_guid is the sender's GUID
         pinned at acceptance (relay metadata; the envelope and its
-        canonical hash are unchanged). None only for callers that do
-        not know it — reads then fall back to the registry."""
+        canonical hash are unchanged), stored verified=1. None only
+        for callers that do not know it — reads then fall back to the
+        registry, unverified."""
         env_json = canonical_json(envelope)
         cur = self.db.execute(
             "INSERT INTO messages (sender,id,channel,thread,sender_type,"
-            "sender_guid,envelope,envelope_hash,receipt,created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "sender_guid,sender_guid_verified,envelope,envelope_hash,"
+            "receipt,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (envelope["from"], envelope["id"], envelope["channel"],
-             envelope["thread"], sender_type, sender_guid, env_json,
+             envelope["thread"], sender_type, sender_guid,
+             1 if sender_guid else 0, env_json,
              sha256_hex(env_json), "{}", time.time()))
         seq = cur.lastrowid
         receipt = {"kind": "sent",
@@ -891,6 +911,8 @@ class Store:
     def queued_for(self, handle):
         rows = self.db.execute(
             """SELECT m.seq, m.sender, m.id, m.channel, m.envelope,
+                      m.sender_guid AS stored_guid,
+                      m.sender_guid_verified AS guid_verified,
                       COALESCE(m.sender_guid, ir.guid) AS from_guid
                FROM deliveries d JOIN messages m ON m.seq = d.seq
                LEFT JOIN identity_registry ir ON ir.handle = m.sender
@@ -898,10 +920,13 @@ class Store:
                  AND m.envelope IS NOT NULL
                ORDER BY m.seq""", (handle,)).fetchall()
         # from_guid is the GUID pinned at acceptance; the registry is
-        # consulted only for rows that predate the column (NULL).
+        # consulted only for rows that predate the column (NULL), and
+        # that inferred GUID is explicitly unverified.
         return [{"seq": r["seq"], "channel": r["channel"],
                  "key": {"from": r["sender"], "id": r["id"]},
                  "from_guid": r["from_guid"],
+                 "from_guid_verified": bool(
+                     r["stored_guid"] and r["guid_verified"] == 1),
                  "message": json.loads(r["envelope"])} for r in rows]
 
     def ack(self, handle, keys):
@@ -1599,20 +1624,23 @@ class Relay:
                     or active["display_name"] or display
         return {"guid": guid, "display_name": display}
 
-    def sender_identity(self, handle, pinned_guid=None):
-        """{from_guid, from_display_name} for a message frame.
+    def sender_identity(self, handle, pinned_guid=None, verified=False):
+        """{from_guid, from_guid_verified, from_display_name}.
 
         from_guid is the GUID pinned at acceptance (stored
         sender_guid; the registry is only a fallback for pre-column
-        rows), never whoever holds the sender handle today. The
-        display name is mutable, so it resolves to that GUID's
-        current label — not a different identity that later re-held
-        the handle."""
+        rows), never whoever holds the sender handle today.
+        from_guid_verified is true only for acceptance-captured
+        GUIDs; registry/backfill attribution is inferred and must
+        not satisfy a GUID pin. The display name is mutable, so it
+        resolves to that GUID's current label — not a different
+        identity that later re-held the handle."""
         if pinned_guid is None:
             identity = self.identity_for(
                 handle, self.meta.get(handle, {}).get("display_name")
                 if self.online.get(handle) else None)
             return {"from_guid": identity["guid"],
+                    "from_guid_verified": False,
                     "from_display_name": identity["display_name"]}
         rows = getattr(self, "_identity_rows", {}) or {}
         holders = [r for r in rows.values() if r["guid"] == pinned_guid]
@@ -1626,7 +1654,9 @@ class Relay:
             if display is None and holder["handle"] == handle \
                     and self.online.get(handle):
                 display = self.meta.get(handle, {}).get("display_name")
-        return {"from_guid": pinned_guid, "from_display_name": display}
+        return {"from_guid": pinned_guid,
+                "from_guid_verified": bool(verified),
+                "from_display_name": display}
 
     async def send_json(self, ws, obj, guard=None):
         """Write one frame. If guard is given it is evaluated AFTER the
@@ -1922,8 +1952,9 @@ class Relay:
                     continue  # removed from room: queued room mail withheld
                 sent = await self.send_json(ws, {
                     "kind": "message", "key": item["key"],
-                    **self.sender_identity(item["key"]["from"],
-                                           item.get("from_guid")),
+                    **self.sender_identity(
+                        item["key"]["from"], item.get("from_guid"),
+                        verified=item.get("from_guid_verified")),
                     "message": item["message"], "seq": item["seq"]},
                     guard=self._send_guard(handle, ws, item["channel"]))
                 if not sent:  # revoked/removed while queued behind lock
@@ -2072,7 +2103,8 @@ class Relay:
         await self.push(recipients, {
             "kind": "message",
             "key": {"from": envelope["from"], "id": envelope["id"]},
-            **self.sender_identity(handle, sender_guid),
+            # Live delivery at acceptance: GUID captured, verified.
+            **self.sender_identity(handle, sender_guid, verified=True),
             "message": envelope, "seq": seq},
             channel=envelope["channel"])
         await self.send_json(ws, receipt,
