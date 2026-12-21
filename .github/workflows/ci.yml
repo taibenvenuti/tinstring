@@ -23,6 +23,10 @@ jobs:
       # Dot bridge pilot (isolated test relay, synthetic only;
       # a bridge pass is not a Dot pass — see PILOT.md).
       - run: python tests/test_bridge.py
+      # Identity model (guid/handle/display name, rename conflicts,
+      # generated-guid rename, sender_guid) — Python relay parity
+      # with tests/worker_harness.mjs.
+      - run: python tests/test_identity.py
 
   worker:
     runs-on: ubuntu-latest
