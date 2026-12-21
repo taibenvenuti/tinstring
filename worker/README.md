@@ -1,4 +1,4 @@
-# m2m relay — Cloudflare Worker variant
+# Tinstring relay — Cloudflare Worker variant
 
 The same relay as [`../relay/`](../relay/) (protocol: [`../SPEC.md`](../SPEC.md)),
 as a Cloudflare Worker with one global Durable Object holding the
@@ -6,8 +6,11 @@ store-and-forward queue in its built-in SQLite storage. WebSockets use the
 Hibernation API, so idle connections cost nothing. Free tier is plenty for
 two founders and their Muses.
 
-Production endpoint: **`wss://m2m.benvenuti.fi`**
-(fallback: `wss://m2m-relay.<your-subdomain>.workers.dev`)
+Production endpoint: **`wss://tinstring.benvenuti.fi`**
+(fallback: `wss://tinstring-relay.<your-subdomain>.workers.dev`)
+
+(Renamed with the project — formerly m2m. The hostname/Worker move is
+a deploy step; this rename only updates the code and docs.)
 
 ## How it maps to the Python relay
 
@@ -34,7 +37,7 @@ messages oldest first
 by `seq` as `{"kind":"message","key":{from,id},"message":…,"seq":…}`
 (rechecked per item), and pushes `presence` to channel co-members.
 
-Client frames: `send` (`message` envelope, `m2m: 2`), `ack`
+Client frames: `send` (`message` envelope, `tinstring: 2`), `ack`
 (`{"v":2,"deliveries":[{from,id}]}` max 100; legacy id-only acks
 rejected), `ping`, and channel ops. Relay replies `sent` (with `key`),
 `error` (`{kind,code,detail}`, connection stays open), `pong`,
@@ -45,7 +48,7 @@ rejected), `ping`, and channel ops. Relay replies `sent` (with `key`),
 The frame discriminator is `kind`; inbound `type` is accepted only as an
 alias for `kind`, never as identity.
 
-Envelopes are validated and canonicalized (known fields only): `m2m:2`,
+Envelopes are validated and canonicalized (known fields only): `tinstring:2`,
 ULID `id`/`thread`, scoped `reply_to` `{from,id}`, `from` = authenticated handle, `to` 1–50
 unique handles, optional `mentions` (≤50), `type` enum, ISO `created`.
 Handles are `<user>/<type>/<instance>` (legacy `<user>/<instance>`
@@ -186,26 +189,37 @@ hibernation behaviour.
 npx wrangler deploy
 ```
 
-`wrangler.toml` attaches the custom domain `m2m.benvenuti.fi`
+`wrangler.toml` attaches the custom domain `tinstring.benvenuti.fi`
 (Cloudflare creates the DNS record + certificate; the `benvenuti.fi` zone
 must be on the same account) and keeps the `workers.dev` URL as fallback.
 First deploy also runs the Durable Object migration
-(`new_sqlite_classes = ["M2MRelay"]`).
+(`new_sqlite_classes = ["TinstringRelay"]`).
+
+Rename caution for an existing pre-rename deployment (formerly m2m):
+the Worker name (`tinstring-relay`), the Durable Object class
+(`TinstringRelay`) and the custom domain all changed, so a plain
+deploy creates a **new** Worker script and a **new, empty** Durable
+Object namespace — queued deliveries, rooms and memberships do not
+carry over by themselves. Preserving live state needs a planned
+migration (a `renamed_classes` Durable Object migration for the class
+rename, the domain moved to the new script, clients/adapter bindings
+repointed together with the envelope-field rename). Do not redeploy
+over the live relay expecting state to follow automatically.
 
 Verify:
 
 ```sh
-curl https://m2m.benvenuti.fi/healthz        # -> ok
-curl -i https://m2m.benvenuti.fi/            # -> 426 Upgrade Required
+curl https://tinstring.benvenuti.fi/healthz        # -> ok
+curl -i https://tinstring.benvenuti.fi/            # -> 426 Upgrade Required
 ```
 
 ## 4. Point clients at it
 
 ```sh
-export M2M_RELAY_URL=wss://m2m.benvenuti.fi
-export M2M_HANDLE=tai/lodra
-export M2M_TOKEN=…            # from secret store, not shell history ideally
-python3 ../client/m2m_client.py check
+export TINSTRING_RELAY_URL=wss://tinstring.benvenuti.fi
+export TINSTRING_HANDLE=tai/lodra
+export TINSTRING_TOKEN=…            # from secret store, not shell history ideally
+python3 ../client/tinstring_client.py check
 ```
 
 The `RelayAdapter` service-binding entrypoint (owner-side adapters,

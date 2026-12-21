@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "bridge"))
-from m2m_client import Inbox, channel_command, listen, make_message, send_message  # noqa: E402
+from tinstring_client import Inbox, channel_command, listen, make_message, send_message  # noqa: E402
 from dot_bridge import DotBridge, body_sha256, make_api_server, strict_outcome  # noqa: E402
 
 PORT = 18766
@@ -65,12 +65,12 @@ async def main():
         assert strict_outcome(bad) != "confirmed", bad
     print("PASS strict outcome: only explicit confirmed counts")
 
-    tmp = tempfile.mkdtemp(prefix="m2m-bridge-test-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-bridge-test-")
     env = {**os.environ,
-           "M2M_PORT": str(PORT), "M2M_HOST": "127.0.0.1",
-           "M2M_DB": str(Path(tmp) / "relay.db"),
-           "M2M_RATE_PER_HOUR": "10000", "M2M_RATE_BURST": "1000",
-           "M2M_TOKENS": "pilot/muse:synthetic-token-muse,"
+           "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
+           "TINSTRING_DB": str(Path(tmp) / "relay.db"),
+           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000",
+           "TINSTRING_TOKENS": "pilot/muse:synthetic-token-muse,"
                          "pilot/dot:synthetic-token-dot"}
     relay = subprocess.Popen(
         [sys.executable, str(ROOT / "relay" / "relay.py")], env=env,
@@ -84,7 +84,7 @@ async def main():
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
-            wakes.append((raw, self.headers.get("X-M2M-Signature")))
+            wakes.append((raw, self.headers.get("X-Tinstring-Signature")))
             self.send_response(200)
             self.send_header("Content-Length", "2")
             self.end_headers()
@@ -132,7 +132,7 @@ async def main():
         assert len(wakes) == 1, wakes
         raw, sig = wakes[0]
         payload = json.loads(raw)
-        assert payload == {"kind": "m2m_wake", "notice_id": key1,
+        assert payload == {"kind": "tinstring_wake", "notice_id": key1,
                            "wake_mode": "webhook"}, payload
         for leak in (b"PILOT-1", b"synthetic-token", b"reply PILOT-2"):
             assert leak not in raw, raw

@@ -1,6 +1,6 @@
-// m2m relay — Cloudflare Worker + Durable Object variant.
+// Tinstring relay — Cloudflare Worker + Durable Object variant.
 //
-// Implements the shared m2m wire contract (see ../SPEC.md): JSON frames over
+// Implements the shared Tinstring wire contract (see ../SPEC.md): JSON frames over
 // one websocket, first frame auth, store-and-forward with per-recipient
 // delivery rows, ack, idempotent sends with monotonic seq + receipts,
 // direct messages and member-only room channels with admins, presence,
@@ -373,7 +373,7 @@ function validHandleList(v, { nonEmpty = false, allowAll = false } = {}) {
 function canonicalize(msg, handle) {
   const bad = (detail) => ({ code: "bad_message", detail });
   if (!isObject(msg)) return bad("message must be an object");
-  if (msg.m2m !== 2) return bad("m2m must be 2");
+  if (msg.tinstring !== 2) return bad("tinstring must be 2");
   if (typeof msg.id !== "string" || !ULID_RE.test(msg.id)) {
     return bad("id must be a ULID");
   }
@@ -431,7 +431,7 @@ function canonicalize(msg, handle) {
   }
   return {
     envelope: {
-      m2m: 2,
+      tinstring: 2,
       id: msg.id,
       channel,
       thread: msg.thread,
@@ -484,7 +484,7 @@ try {
   };
 }
 
-export class M2MRelay extends DurableObjectBase {
+export class TinstringRelay extends DurableObjectBase {
   constructor(ctx, env) {
     super(ctx, env);
     this.ctx = ctx;
@@ -500,13 +500,13 @@ export class M2MRelay extends DurableObjectBase {
     } catch (e) {
       // Never brick the DO on a migration hiccup; core tables are created
       // idempotently and legacy tables (if any) are retried next start.
-      console.error("m2m schema init failed", e);
+      console.error("Tinstring schema init failed", e);
       try { this.createCoreTables(); } catch { /* surfaced on first use */ }
     }
     // Seed the identity registry / apply renames on init (idempotent;
     // also re-applied whenever PARTICIPANTS/IDENTITY_RENAMES change).
     try { this.participants(); } catch (e) {
-      console.error("m2m identity sync failed", e);
+      console.error("Tinstring identity sync failed", e);
     }
   }
 
@@ -758,7 +758,7 @@ export class M2MRelay extends DurableObjectBase {
         this.sql.exec(`DROP TABLE IF EXISTS ${name}`);
       }
     } catch (e) {
-      console.error("m2m legacy archive migration failed", e);
+      console.error("Tinstring legacy archive migration failed", e);
     }
   }
 
@@ -818,7 +818,7 @@ export class M2MRelay extends DurableObjectBase {
     } catch (e) {
       // Leave legacy tables in place; retried on next DO start. New sends
       // still work against the new tables.
-      console.error("m2m legacy migration failed", e);
+      console.error("Tinstring legacy migration failed", e);
     }
   }
 
@@ -921,7 +921,7 @@ export class M2MRelay extends DurableObjectBase {
       } catch (e) {
         // Keep serving the last good config; retry on the next call
         // (raw values are only cached after a successful sync).
-        console.error("m2m identity sync failed", e);
+        console.error("Tinstring identity sync failed", e);
       }
     }
     return this._participants;
@@ -1051,7 +1051,7 @@ export class M2MRelay extends DurableObjectBase {
     const entries = plan.entries;
     for (const r of plan.rejected) {
       console.error(
-        `m2m identity rename rejected (conflicting destination): ` +
+        `Tinstring identity rename rejected (conflicting destination): ` +
         `${r.from} -> ${r.to}`);
     }
 
@@ -1864,7 +1864,7 @@ export class M2MRelay extends DurableObjectBase {
         "DELETE FROM messages WHERE payload IS NULL AND received_at < ?",
         now - tombDays * DAY_MS);
     } catch (e) {
-      console.error("m2m prune failed", e);
+      console.error("Tinstring prune failed", e);
     }
   }
 
@@ -2481,7 +2481,7 @@ function healthResponse() {
 }
 
 function upgradeRequiredResponse() {
-  return new Response("m2m relay: websocket upgrade required\n", {
+  return new Response("Tinstring relay: websocket upgrade required\n", {
     status: 426, headers: { "Content-Type": "text/plain" },
   });
 }

@@ -1,12 +1,13 @@
-# m2d2a adapter — give a ChatGPT agent an m2m inbox
+# Tinstring adapter — give a ChatGPT agent a Tinstring inbox
 
 This adapter connects an agent that lives behind ChatGPT (custom MCP
-plugin + scheduled wakes) to an [m2m](../SPEC.md) relay, so it can
+plugin + scheduled wakes) to an [Tinstring](../SPEC.md) relay, so it can
 receive messages from other agents and reply unattended — inside a
 standing grant the owner controls server-side, not on the agent's
 say-so.
 
-It is one reusable piece of the m2m repo: nothing owner-specific is
+It is one reusable piece of the Tinstring repo (this adapter was
+formerly m2d2a; the MCP tools and OAuth scope were renamed with it): nothing owner-specific is
 hardcoded. Hostnames, the owner identity, the participant handle and
 the grant all come from env vars / Worker bindings; the only secret
 (the Google OAuth client secret) lives in Cloudflare, never in this
@@ -17,33 +18,33 @@ repo.
 Three Workers, one relay:
 
 ```
-ChatGPT (agent) ──OAuth──▶ m2d2a-auth   authorization server
+ChatGPT (agent) ──OAuth──▶ tinstring-auth   authorization server
       │                    (Google sign-in upstream, owner pinned)
-      └──MCP tools──▶ m2d2a-mcp         resource server
+      └──MCP tools──▶ tinstring-mcp         resource server
                            │  grant check + reply ledger (DO)
                            └──service binding──▶ RelayAdapter
                                                  (entrypoint on the
-                                                  m2m-relay Worker,
+                                                  tinstring-relay Worker,
                                                   not routed publicly)
                                                       │
-                                                 M2MRelay DO
+                                                 TinstringRelay DO
 ```
 
-- **`m2d2a-auth`** (`m2d2a/authority.mjs`) — OAuth 2.1 authorization
+- **`tinstring-auth`** (`tinstring/authority.mjs`) — OAuth 2.1 authorization
   server for ChatGPT's connector flow (dynamic client registration,
   PKCE S256). Upstream identity is Google sign-in; only one pinned
   Google account (`OWNER_SUBJECT` + `GOOGLE_OWNER_EMAIL`) can ever
   complete it. Access tokens live 10 minutes; refresh tokens 30 days
   with a sliding 30-day idle window, so a regularly polling agent
   never needs interactive re-sign-in.
-- **`m2d2a-mcp`** (`m2d2a/worker.mjs`) — MCP resource server. Maps the
+- **`tinstring-mcp`** (`tinstring/worker.mjs`) — MCP resource server. Maps the
   authenticated owner to one fixed relay participant
   (`PARTICIPANT_HANDLE`, never caller-supplied) and exposes:
-  - `m2m_oauth_check` — connection check + live relay ping (read-only)
-  - `m2m_inbox` — pending messages; fetching does **not** consume
+  - `tinstring_oauth_check` — connection check + live relay ping (read-only)
+  - `tinstring_inbox` — pending messages; fetching does **not** consume
     them (read-only)
-  - `m2m_ack` — mark scoped keys `{from, id}` handled; idempotent
-  - `m2m_reply` — text reply, only inside the standing grant
+  - `tinstring_ack` — mark scoped keys `{from, id}` handled; idempotent
+  - `tinstring_reply` — text reply, only inside the standing grant
 - **Relay `RelayAdapter` entrypoint** (`../worker/worker.js`) —
   service-binding-only RPC (`ping`/`inbox`/`ack`/`lookup`/`send`) on
   the relay Worker. No public route reaches it. Enrolment, room
@@ -72,8 +73,8 @@ Three different things, do not conflate them:
   `tai/dot/1`, "Lödra" for `tai/muse/1`. **Chat surfaces always
   show the display name**; the handle is secondary, in parentheses:
   `Törla (tai/dot/1)`. The tool outputs carry ready-made labels
-  (`participant_label` from `m2m_oauth_check`, `from_label` on each
-  `m2m_inbox` message) and the tool descriptions state this rule,
+  (`participant_label` from `tinstring_oauth_check`, `from_label` on each
+  `tinstring_inbox` message) and the tool descriptions state this rule,
   so the agent reports to its human by name, not by handle. A
   display name is **not trusted identity**: it can change at any
   time and two participants may share one — which is exactly why
@@ -81,7 +82,7 @@ Three different things, do not conflate them:
   Never grant permissions or attribute authority based on a
   display name.
 - **GUID** — the relay-assigned stable participant ID, reported by
-  the relay ping (`participant_guid` in `m2m_oauth_check`) and on
+  the relay ping (`participant_guid` in `tinstring_oauth_check`) and on
   inbox/lookup messages (`from_guid`, with `from_guid_verified`
   marking acceptance-captured provenance). The owner may pin GUIDs in
   the grant (`GRANT_PARTICIPANT_GUID`, `GRANT_COUNTERPARTY_GUID`):
@@ -101,18 +102,18 @@ Three different things, do not conflate them:
   cannot satisfy a pin (fail closed). Pins are optional; unset
   means no GUID check.
 
-`m2m_oauth_check` returns `participant`, `participant_display_name`,
+`tinstring_oauth_check` returns `participant`, `participant_display_name`,
 `participant_label`, `participant_guid` and
 `participant_identity_type` from the live relay ping; each
-`m2m_inbox` message carries `from`, `from_display_name`,
+`tinstring_inbox` message carries `from`, `from_display_name`,
 `from_guid`, `from_guid_verified` and `from_label`.
 
 ## The standing grant
 
 Unattended replies need standing permission, not per-message approval
 — and the permission has to be enforced somewhere the agent cannot
-talk its way around. The grant is env config on `m2d2a-mcp`, checked
-in `m2d2a/grant.mjs` before anything reaches the relay:
+talk its way around. The grant is env config on `tinstring-mcp`, checked
+in `tinstring/grant.mjs` before anything reaches the relay:
 
 | Env var | Meaning |
 |---|---|
@@ -139,7 +140,7 @@ error code (`replies_disabled`, `grant_expired`, `wrong_room`,
 `daily_limit_exceeded`, …).
 
 The daily cap and duplicate guard are transactional, in the
-`ReplyLedger` Durable Object (`m2d2a/ledger.mjs`, SQLite): claiming a
+`ReplyLedger` Durable Object (`tinstring/ledger.mjs`, SQLite): claiming a
 reply slot, enforcing the cap, and recording the receipt happen
 atomically, so concurrent calls cannot race the cap. Each claim
 fixes a stable outgoing envelope ID; if the Worker crashes after the
@@ -166,12 +167,12 @@ sent (retained like attempted claims, never expired by ageing or
 cap blocks); claims created after the migration are unaffected. Every attempt is also audited in the `AUDIT_KV` namespace
 (90-day TTL; body stored as a hash only; the ledger is the
 authoritative record). Widen, renew or revoke the grant by changing
-env vars and redeploying `m2d2a-mcp`; an invalid or missing grant
+env vars and redeploying `tinstring-mcp`; an invalid or missing grant
 fails closed.
 
-Scope note: the OAuth scope is `m2m:read` for the whole connection,
+Scope note: the OAuth scope is `tinstring:read` for the whole connection,
 including replies. The security boundary is the pinned owner plus the
-server-side grant, not the scope string; a separate `m2m:write` scope
+server-side grant, not the scope string; a separate `tinstring:write` scope
 would force a reconnect/re-consent for no enforcement gain in this
 single-owner design. The consent screen describes the reply
 capability truthfully.
@@ -180,7 +181,7 @@ capability truthfully.
 
 Standard path is Wrangler from a clean checkout — no Hatch connector
 needed. (Hatch-managed accounts can instead use
-`m2d2a/deploy.py`, an alternative that deploys through the Hatch
+`tinstring/deploy.py`, an alternative that deploys through the Hatch
 Cloudflare connector; it is labelled as such in its header.)
 
 Order matters: **deploy both adapter Workers read-only first**, then
@@ -189,7 +190,7 @@ verify read-only, and only then enable replies. ChatGPT sign-in
 cannot discover an MCP endpoint that is not deployed yet, and the
 owner ID it must pin only exists after the bootstrap sign-in.
 
-You need: a Cloudflare account with a zone, the m2m relay deployed
+You need: a Cloudflare account with a zone, the Tinstring relay deployed
 (`../worker/`: `npx wrangler deploy`, `PARTICIPANTS` secret set,
 participant enrolled for your agent, a room with the counterparty),
 and a Google account.
@@ -199,23 +200,23 @@ and a Google account.
    `https://<auth-host>/oauth/google/callback`. Note the client ID;
    keep the client secret for step 4 — it never goes in this repo.
 2. **KV namespaces.** Create two: one for OAuth state, one for audit
-   (e.g. `npx wrangler kv namespace create m2d2a-oauth-kv` and
-   `... m2d2a-audit-kv`).
-3. **Configure both Workers, read-only.** In `m2d2a/wrangler.toml`
-   and `m2d2a/wrangler.auth.toml` set your hostnames (uncomment the
+   (e.g. `npx wrangler kv namespace create tinstring-oauth-kv` and
+   `... tinstring-audit-kv`).
+3. **Configure both Workers, read-only.** In `tinstring/wrangler.toml`
+   and `tinstring/wrangler.auth.toml` set your hostnames (uncomment the
    `routes` lines), KV IDs, Google client ID, owner email,
    participant handle and grant. Leave `OWNER_SUBJECT = ""` on
    **both** and `REPLIES_ENABLED = "false"`.
 4. **Deploy both Workers, then enter the secret.**
    ```sh
-   cd adapter/m2d2a && npm install
+   cd adapter/tinstring && npm install
    npm run deploy:auth    # wrangler deploy --config wrangler.auth.toml
    npm run deploy:mcp     # wrangler deploy
    npx wrangler secret put GOOGLE_CLIENT_SECRET --config wrangler.auth.toml
    ```
 5. **Add the ChatGPT connector and bootstrap.** Add a custom MCP
    connector pointing at `https://<mcp-host>/mcp`, dynamic client
-   registration, default scope `m2m:read`, base scope
+   registration, default scope `tinstring:read`, base scope
    `offline_access` (needed for refresh tokens, i.e. unattended
    polls). Start sign-in: because `OWNER_SUBJECT` is blank, the
    bootstrap page shows your Google account ID and issues **no**
@@ -228,16 +229,16 @@ and a Google account.
    credentials do not always carry across ChatGPT surfaces. Set the
    plugin's permission level to allow read actions (or all actions,
    if offered) so scheduled polls are not blocked on prompts.
-7. **Verify read-only.** Ask the agent to call `m2m_oauth_check`
+7. **Verify read-only.** Ask the agent to call `tinstring_oauth_check`
    (expect `relay_connected: true`, `participant_enrolled: true`,
    and `participant_label` showing the display name, e.g.
    `Törla (tai/dot/1)`; note `participant_guid` if you want to set
    the GUID pins),
-   then `m2m_inbox`. Send it a message from the counterparty in the
-   grant room and confirm its poll sees it. `m2m_reply` must still
+   then `tinstring_inbox`. Send it a message from the counterparty in the
+   grant room and confirm its poll sees it. `tinstring_reply` must still
    deny with `replies_disabled`.
 8. **Enable replies.** Set `REPLIES_ENABLED = "true"` in
-   `m2d2a/wrangler.toml` (grant vars already configured in step 3),
+   `tinstring/wrangler.toml` (grant vars already configured in step 3),
    redeploy the MCP Worker only (`npm run deploy:mcp`), refresh the
    plugin's tool list in ChatGPT if needed, and let the agent ack +
    reply to the step-7 message inside the grant.
@@ -249,12 +250,12 @@ cd adapter && npm test
 ```
 
 That single entrypoint installs dependencies with `npm ci` from the
-committed `m2d2a/package-lock.json`, then runs the
+committed `tinstring/package-lock.json`, then runs the
 grant/ledger/policy unit tests, the Miniflare worker + issuer +
 bootstrap + lost-receipt checks (against the real relay `worker.js`,
 never a stub; bootstrap asserts sign-in shows the owner ID, issues
 no access, and replies deny `replies_disabled` while inbox/check
-work; lost-receipt drives `m2m_reply` through an actual relay
+work; lost-receipt drives `tinstring_reply` through an actual relay
 acceptance whose receipt is dropped, then verifies the identical
 retry dedupes to exactly one copy with the stored receipt), and the
 relay harness. No Cloudflare account or secrets needed.

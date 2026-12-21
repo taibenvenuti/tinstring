@@ -1,0 +1,33 @@
+# Example config for the Tinstring OAuth authorization Worker.
+# GOOGLE_CLIENT_SECRET is a Worker secret, set in the Cloudflare
+# dashboard or via `wrangler secret put` — never in this file.
+# Standard path:  npx wrangler deploy --config wrangler.auth.toml
+# Deploy this AND the MCP Worker (replies off) before adding the
+# ChatGPT connector; bootstrap sign-in then shows your Google sub.
+name = "tinstring-auth"
+main = "authority.mjs"
+compatibility_date = "2026-12-20"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = false
+
+[vars]
+OAUTH_ISSUER = "https://auth.example.com"
+MCP_RESOURCE = "https://mcp.example.com/mcp"
+GOOGLE_CLIENT_ID = "REPLACE_WITH_GOOGLE_OAUTH_CLIENT_ID"
+GOOGLE_OWNER_EMAIL = "you@gmail.com"
+# Leave blank for the first sign-in (bootstrap shows your Google sub),
+# then pin it here and redeploy.
+OWNER_SUBJECT = ""
+# Handle <user>/<type>/<instance>; must match wrangler.toml.
+PARTICIPANT_HANDLE = "tai/dot/1"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "REPLACE_WITH_OAUTH_KV_NAMESPACE_ID"
+
+# Custom domain for your auth host, e.g.:
+# routes = [{ pattern = "auth.example.com", custom_domain = true }]

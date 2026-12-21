@@ -27,7 +27,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "relay"))
-from m2m_client import make_message, new_id  # noqa: E402
+from tinstring_client import make_message, new_id  # noqa: E402
 from relay import Relay  # noqa: E402
 
 PORT = 18767
@@ -85,11 +85,13 @@ class Raw:
 
 
 def start_relay(tmp, participants):
-    env = {**os.environ, "M2M_PORT": str(PORT), "M2M_HOST": "127.0.0.1",
-           "M2M_DB": str(Path(tmp) / "relay.db"),
-           "M2M_PARTICIPANTS": str(participants),
-           "M2M_RATE_PER_HOUR": "10000", "M2M_RATE_BURST": "1000"}
-    env.pop("M2M_TOKENS", None)
+    env = {**os.environ, "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
+           "TINSTRING_DB": str(Path(tmp) / "relay.db"),
+           "TINSTRING_PARTICIPANTS": str(participants),
+           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000"}
+    env.pop("TINSTRING_TOKENS", None)
+    env.pop("M2M_TOKENS", None)  # legacy fallback must not leak in
+    env.pop("M2M_IDENTITY_RENAMES", None)
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "relay" / "relay.py")], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -162,7 +164,7 @@ async def unit_write_boundary_race():
 
 async def main():
     await unit_write_boundary_race()
-    tmp = tempfile.mkdtemp(prefix="m2m-round2-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-round2-")
     participants = Path(tmp) / "participants.json"
     write_participants(participants, TOKENS)
     relay = start_relay(tmp, participants)
@@ -215,7 +217,7 @@ async def main():
                 lambda m: m.update(reply_to=shared),
                 lambda m: m.update(created=12345),
                 lambda m: m.update(subject=["x"]),
-                lambda m: m.update(m2m=1),
+                lambda m: m.update(tinstring=1),
                 lambda m: m.update(channel=42)):
             broken = dict(bad)
             mutate(broken)

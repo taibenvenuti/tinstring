@@ -11,7 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
-import { M2MRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
+import { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
 const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -105,7 +105,7 @@ async function connect(relay, ctx, handle, token) {
 }
 function message(from, to, subject, extra = {}) {
   const id = extra.id ?? ulid();
-  return { m2m: 2, id, channel: extra.channel ?? null,
+  return { tinstring: 2, id, channel: extra.channel ?? null,
            thread: extra.thread ?? id, reply_to: extra.reply_to ?? null,
            from, to: Array.isArray(to) ? to : [to],
            mentions: [], type: "message",
@@ -140,7 +140,7 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
       .run(m.id, "alex/pepper", ack);
   }
   const ctx = mockCtx(db);
-  const relay = new M2MRelay(ctx, makeEnv());
+  const relay = new TinstringRelay(ctx, makeEnv());
   const { ws } = await connect(relay, ctx, "alex/pepper");
   const got = ws.take("message");
   assert.equal(got.key.id, pending.id);
@@ -178,8 +178,8 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
       db.prepare("INSERT INTO deliveries VALUES (?,?,?)")
         .run(m.id, "alex/pepper", ack);
     }
-    let relay = new M2MRelay(mockCtx(db), makeEnv());
-    relay = new M2MRelay(mockCtx(db), makeEnv());  // reopen
+    let relay = new TinstringRelay(mockCtx(db), makeEnv());
+    relay = new TinstringRelay(mockCtx(db), makeEnv());  // reopen
     const ackRow = db.prepare(
       "SELECT acked_at, typeof(acked_at) t FROM deliveries d " +
       "JOIN messages m ON m.seq=d.message_seq WHERE m.id=?").get(acked.id);
@@ -239,9 +239,9 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
         .run(m.id, "alex/pepper",
              ack === null ? null : new Date(old).toISOString());
     }
-    let relay = new M2MRelay(mockCtx(db), makeEnv());
-    relay = new M2MRelay(mockCtx(db), makeEnv());  // reopen: no reset
-    relay = new M2MRelay(mockCtx(db), makeEnv());  // and again
+    let relay = new TinstringRelay(mockCtx(db), makeEnv());
+    relay = new TinstringRelay(mockCtx(db), makeEnv());  // reopen: no reset
+    relay = new TinstringRelay(mockCtx(db), makeEnv());  // and again
     const ackRow = db.prepare(
       "SELECT acked_at, typeof(acked_at) t FROM deliveries d " +
       "JOIN messages m ON m.seq=d.message_seq WHERE m.id=?").get(acked.id);
@@ -271,7 +271,7 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
 const db = new DatabaseSync(":memory:");
 const ctx = mockCtx(db);
 const env = makeEnv();
-let relay = new M2MRelay(ctx, env);
+let relay = new TinstringRelay(ctx, env);
 const tai = await connect(relay, ctx, "tai/lodra");
 const eve = await connect(relay, ctx, "eve/mallory");
 
@@ -312,7 +312,7 @@ for (const mutate of [
   (m) => { m.reply_to = shared; },
   (m) => { m.created = 12345; },
   (m) => { m.subject = ["x"]; },
-  (m) => { m.m2m = 1; },
+  (m) => { m.tinstring = 1; },
   (m) => { m.channel = 42; },
 ]) {
   const bad = message("tai/lodra", "alex/pepper", "x");
@@ -411,7 +411,7 @@ pass("deprovisioning drops queued deliveries");
 const retryMsg = message("tai/lodra", "alex/pepper", "retry me");
 const r1 = await send(relay, tai.ws, retryMsg);
 ctx.sockets.clear();
-relay = new M2MRelay(ctx, env);
+relay = new TinstringRelay(ctx, env);
 const tai2 = await connect(relay, ctx, "tai/lodra");
 const r2 = await send(relay, tai2.ws, { ...retryMsg });
 assert.equal(r2.duplicate, true);
@@ -460,7 +460,7 @@ pass("identical retry after restart");
   const db2 = new DatabaseSync(":memory:");
   const ctx2 = mockCtx(db2);
   const env2 = makeEnv();
-  const relay2 = new M2MRelay(ctx2, env2);
+  const relay2 = new TinstringRelay(ctx2, env2);
   const a = await connect(relay2, ctx2, "tai/lodra");
   await relay2.webSocketMessage(a.ws, JSON.stringify(
     { kind: "channel_create", channel: "agents-room",
@@ -626,7 +626,7 @@ pass("identical retry after restart");
     } }),
     RATE_PER_HOUR: "10000", RATE_BURST: "1000",
   };
-  let relayI = new M2MRelay(ctxI, envI);
+  let relayI = new TinstringRelay(ctxI, envI);
   const taiI = await connectAs(relayI, ctxI, "tai/muse/lodra", "tok-a",
     { display_name: "Impostor" });
   assert.equal(taiI.authOk.guid, G1);
@@ -720,7 +720,7 @@ pass("identical retry after restart");
   assert.match(joPing.guid,
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   assert.equal(joPing.display_name, null);
-  relayI = new M2MRelay(ctxI, envI);
+  relayI = new TinstringRelay(ctxI, envI);
   assert.equal((await relayI.adapterPing("jo/pepper")).guid, joPing.guid);
   assert.equal((await relayI.adapterPing("tai/muse/lodra")).guid, G1);
   pass("identity: legacy handle compat, generated guid stable across restart");
@@ -743,7 +743,7 @@ pass("identical retry after restart");
   };
   const envR = { PARTICIPANTS: JSON.stringify(baseR),
                  RATE_PER_HOUR: "10000", RATE_BURST: "1000" };
-  let relayR = new M2MRelay(ctxR, envR);
+  let relayR = new TinstringRelay(ctxR, envR);
   const taiR = await connectAs(relayR, ctxR, "tai/lodra", "tok-a");
   const alexR = await connectAs(relayR, ctxR, "alex/pepper", "tok-b");
   await relayR.webSocketMessage(taiR.ws, JSON.stringify(
@@ -796,7 +796,7 @@ pass("identical retry after restart");
   pass("identity: rename migrates membership+queue, tombstones old handle");
 
   // rename is idempotent across restart with the same env
-  relayR = new M2MRelay(ctxR, envR);
+  relayR = new TinstringRelay(ctxR, envR);
   assert.equal((await relayR.adapterPing("tai/muse/lodra")).guid, G1);
   assert.equal((await relayR.adapterPing("tai/lodra")).enrolled, false);
 
@@ -866,7 +866,7 @@ pass("identical retry after restart");
       }),
       RATE_PER_HOUR: "10000", RATE_BURST: "1000",
     };
-    const relay = new M2MRelay(ctx, env);
+    const relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const alex = await connectAs(relay, ctx, "alex/pepper", "tok-c");
     await relay.webSocketMessage(tai.ws, JSON.stringify(
@@ -926,7 +926,7 @@ pass("identical retry after restart");
       }),
       RATE_PER_HOUR: "10000", RATE_BURST: "1000",
     };
-    let relay = new M2MRelay(ctx, env);
+    let relay = new TinstringRelay(ctx, env);
     const generated = (await relay.adapterPing("jo/pepper")).guid;
     assert.match(generated,
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
@@ -941,7 +941,7 @@ pass("identical retry after restart");
       "WHERE handle='jo/pepper'").get();
     assert.deepEqual({ guid: tomb.guid, retired: tomb.retired },
       { guid: generated, retired: 1 });
-    relay = new M2MRelay(ctx, env);  // restart: still the same guid
+    relay = new TinstringRelay(ctx, env);  // restart: still the same guid
     assert.equal((await relay.adapterPing("jo/muse/1")).guid, generated);
     pass("identity: generated guid travels with explicit rename");
   }
@@ -957,7 +957,7 @@ pass("identical retry after restart");
       }),
       RATE_PER_HOUR: "10000", RATE_BURST: "1000",
     };
-    const relay = new M2MRelay(ctx, env);
+    const relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/lodra", "tok-a");
     await relay.webSocketMessage(tai.ws, JSON.stringify(
       { kind: "channel_create", channel: "atomic-room",
@@ -1000,7 +1000,7 @@ pass("identical retry after restart");
       }),
       RATE_PER_HOUR: "10000", RATE_BURST: "1000",
     };
-    const relay = new M2MRelay(ctx, env);
+    const relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const hello = message("tai/muse/1", "tai/dot/1", "hello");
     await send(relay, tai.ws, hello);
@@ -1095,7 +1095,7 @@ pass("identical retry after restart");
     const db = new DatabaseSync(":memory:");
     const ctx = mockCtx(db);
     const env = envFor();
-    const relay = new M2MRelay(ctx, env);
+    const relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const hello = message("tai/muse/1", "tai/dot/1", "hello");
     await send(relay, tai.ws, hello);
@@ -1128,7 +1128,7 @@ pass("identical retry after restart");
     const db = new DatabaseSync(":memory:");
     const ctx = mockCtx(db);
     const env = envFor();
-    const relay = new M2MRelay(ctx, env);
+    const relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const old = message("tai/muse/1", "tai/dot/1", "pre-capture");
     await send(relay, tai.ws, old);
@@ -1171,13 +1171,13 @@ pass("identical retry after restart");
     const db = new DatabaseSync(":memory:");
     const ctx = mockCtx(db);
     const env = envFor();
-    let relay = new M2MRelay(ctx, env);
+    let relay = new TinstringRelay(ctx, env);
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const hello = message("tai/muse/1", "tai/dot/1", "legacy");
     await send(relay, tai.ws, hello);
     db.exec("ALTER TABLE messages DROP COLUMN sender_guid_verified");
     if (dropGuid) db.exec("ALTER TABLE messages DROP COLUMN sender_guid");
-    relay = new M2MRelay(ctx, env);  // migration on reopen
+    relay = new TinstringRelay(ctx, env);  // migration on reopen
     const row = db.prepare(
       "SELECT sender_guid, sender_guid_verified v FROM messages " +
       "WHERE id=?").get(hello.id);
@@ -1191,7 +1191,7 @@ pass("identical retry after restart");
       { from: "tai/muse/1", id: hello.id }, pinBoth);
     assert.equal(denied.error.code, "sender_identity_unverified");
     // Restart again: provenance does not silently upgrade.
-    relay = new M2MRelay(ctx, env);
+    relay = new TinstringRelay(ctx, env);
     assert.equal(db.prepare(
       "SELECT sender_guid_verified v FROM messages WHERE id=?")
       .get(hello.id).v, 0);

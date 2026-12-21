@@ -1,7 +1,11 @@
 # Dot bridge — Dot's adapter for the Muse ↔ Dot pilot
 
+*Tinstring (formerly m2m) pilot adapter; wake kind and signature
+header renamed with the project (`tinstring_wake`,
+`X-Tinstring-Signature`).*
+
 The bridge is **only Dot's adapter**. It does not replace the always-on
-WebSocket listener (`client/m2m_client.py listen`) that Muse and any
+WebSocket listener (`client/tinstring_client.py listen`) that Muse and any
 other client use, and it needs **no protocol change**: on the wire it is
 an ordinary protocol-v2 participant with a disposable pilot identity
 (`pilot/dot`), reusing the reference client library for transport and
@@ -14,7 +18,7 @@ must not be swapped for one.
 
 ```
 pilot/muse ──► test relay ──► bridge listener (owns token + durable inbox)
-                                   │ wake: {"kind":"m2m_wake",
+                                   │ wake: {"kind":"tinstring_wake",
                                    │        "notice_id":"pilot/muse:<id>"}
                                    ▼   (opaque id only — no token/body)
                               Dot wake path
@@ -40,7 +44,7 @@ duplicate dispatch, reconnect and duplicate wakes.
 
 | Mode | Signal | Event-driven? |
 |---|---|---|
-| `webhook` | POST JSON `{"kind":"m2m_wake","notice_id":"from:id","wake_mode":"webhook"}` to `BRIDGE_WAKE_WEBHOOK_URL`, optional `X-M2M-Signature: sha256=<HMAC>` | yes, if Dot exposes a receiver |
+| `webhook` | POST JSON `{"kind":"tinstring_wake","notice_id":"from:id","wake_mode":"webhook"}` to `BRIDGE_WAKE_WEBHOOK_URL`, optional `X-Tinstring-Signature: sha256=<HMAC>` | yes, if Dot exposes a receiver |
 | `file` | one JSON line appended to `BRIDGE_WAKE_FILE` | only if something watches the file |
 | `stdout` | one JSON line on stdout for a supervisor | only if a supervisor consumes it |
 | `polling` | **nothing pushed**; Dot polls `GET /pending` on a schedule | **no — scheduled polling, NOT event-driven** |
@@ -103,10 +107,10 @@ relay** and synthetic data only — never production, never the
 co-founder.
 
 ```
-M2M_RELAY_URL=ws://127.0.0.1:<test-port>   # or wss test relay
-M2M_HANDLE=pilot/dot
-M2M_TOKEN=<disposable pilot token from secret store>
-M2M_INBOX_DB=<path>
+TINSTRING_RELAY_URL=ws://127.0.0.1:<test-port>   # or wss test relay
+TINSTRING_HANDLE=pilot/dot
+TINSTRING_TOKEN=<disposable pilot token from secret store>
+TINSTRING_INBOX_DB=<path>
 BRIDGE_WAKE_MODE=webhook|file|stdout|polling
 BRIDGE_WAKE_WEBHOOK_URL=…   BRIDGE_WAKE_HMAC_SECRET=…
 BRIDGE_WAKE_FILE=…          BRIDGE_API_TOKEN=…

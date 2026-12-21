@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Deploy the m2m relay Worker via the Cloudflare connector.
+"""Deploy the Tinstring relay Worker via the Cloudflare connector.
 
 Uploads worker.js as a single module, preserving the PARTICIPANTS
 secret (keep_bindings) and pinning the existing Durable Object
 namespace so relay state (rooms, memberships, queued deliveries)
 survives the redeploy. Domain/subdomain settings are left untouched.
 
+Rename caution: the Worker name and Durable Object class changed in
+the Tinstring rename (formerly m2m). Pointing this at the new name
+creates a new script; pinning an existing namespace id does not by
+itself migrate the class — preserving live state needs a planned
+renamed_classes migration (see README.md). Do not redeploy over the
+live relay expecting state to carry over automatically.
+
 Env:
-  RELAY_WORKER       Worker name (default m2m-relay)
+  RELAY_WORKER       Worker name (default tinstring-relay)
   RELAY_DO_NAMESPACE existing DO namespace id for binding RELAY
                      (required when redeploying over a live relay;
                      omit only for a first deploy)
@@ -15,14 +22,14 @@ Env:
 """
 import base64, gzip, json, os, subprocess, sys
 
-NAME = os.environ.get("RELAY_WORKER", "").strip() or "m2m-relay"
+NAME = os.environ.get("RELAY_WORKER", "").strip() or "tinstring-relay"
 DO_NAMESPACE = os.environ.get("RELAY_DO_NAMESPACE", "").strip()
 COMPAT = os.environ.get("COMPAT_DATE", "").strip() or "2026-12-01"
 
 raw = open(os.path.join(os.path.dirname(__file__), "worker.js"), "rb").read()
 b64 = base64.b64encode(gzip.compress(raw, 9)).decode()
 binding = {"type": "durable_object_namespace", "name": "RELAY",
-           "class_name": "M2MRelay"}
+           "class_name": "TinstringRelay"}
 if DO_NAMESPACE:
     binding["namespace_id"] = DO_NAMESPACE
 bindings = [binding]

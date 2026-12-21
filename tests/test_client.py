@@ -13,6 +13,7 @@ Run:  python tests/test_client.py
 
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -21,8 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
-import m2m_client  # noqa: E402
-from m2m_client import Inbox, make_message, new_id  # noqa: E402
+import tinstring_client  # noqa: E402
+from tinstring_client import Inbox, make_message, new_id  # noqa: E402
 
 CFG = {"handle": "alex/pepper"}
 
@@ -37,7 +38,7 @@ def msg(sender, mid=None, subject="hi"):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="m2m-client-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-client-")
     path = str(Path(tmp) / "inbox.db")
 
     # two senders, same id: both stored independently
@@ -149,10 +150,10 @@ def main():
         return FakeWS(), 0, {"kind": "auth_ok", "queued": 0}
 
     async def run_idle():
-        orig = m2m_client._authed_ws
-        m2m_client._authed_ws = fake_authed
+        orig = tinstring_client._authed_ws
+        tinstring_client._authed_ws = fake_authed
         try:
-            task = asyncio.create_task(m2m_client.listen(
+            task = asyncio.create_task(tinstring_client.listen(
                 {"relay_url": "ws://127.0.0.1:8765", "handle": "alex/pepper",
                  "token": "x", "inbox_db": idle_path},
                 on_message=async_adapter, notify_retry_seconds=0.05))
@@ -169,7 +170,7 @@ def main():
                 pass
             return st
         finally:
-            m2m_client._authed_ws = orig
+            tinstring_client._authed_ws = orig
 
     st = asyncio.run(run_idle())
     assert st["notify_state"] == "notified", st
@@ -222,6 +223,41 @@ def main():
             "SELECT name FROM sqlite_master WHERE type='table'")}
     assert "messages_v1" not in tables
     print("PASS v1 inbox migration")
+
+    # rename migration: legacy M2M_* env + ~/.m2m config/inbox are
+    # honoured when the TINSTRING_* / ~/.tinstring equivalents are
+    # absent, and the new names win when both are set
+    home = Path(tmp) / "home"
+    (home / ".m2m").mkdir(parents=True)
+    (home / ".m2m" / "config.json").write_text(json.dumps(
+        {"handle": "legacy/muse/1", "relay_url": "wss://legacy.example"}))
+    (home / ".m2m" / "inbox.db").write_bytes(b"")
+    saved = {k: os.environ.get(k) for k in
+             ("HOME", "TINSTRING_CONFIG", "M2M_CONFIG", "TINSTRING_HANDLE",
+              "M2M_HANDLE", "TINSTRING_TOKEN", "M2M_TOKEN",
+              "TINSTRING_RELAY_URL", "M2M_RELAY_URL", "TINSTRING_INBOX_DB",
+              "M2M_INBOX_DB", "TINSTRING_INBOX", "M2M_INBOX")}
+    try:
+        for key in saved:
+            os.environ.pop(key, None)
+        os.environ["HOME"] = str(home)
+        os.environ["M2M_TOKEN"] = "legacy-token"
+        cfg = tinstring_client.load_config()
+        assert cfg["handle"] == "legacy/muse/1", cfg
+        assert cfg["token"] == "legacy-token", cfg
+        assert cfg["inbox_db"] == str(home / ".m2m" / "inbox.db"), cfg
+        os.environ["TINSTRING_HANDLE"] = "tai/muse/1"
+        os.environ["TINSTRING_TOKEN"] = "new-token"
+        cfg = tinstring_client.load_config()
+        assert cfg["handle"] == "tai/muse/1", cfg
+        assert cfg["token"] == "new-token", cfg
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    print("PASS legacy M2M_* env + ~/.m2m config/inbox fallback")
 
     # local prune: only read+notified old mail
     box.mark_read(None)

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""m2m relay — a tiny websocket message relay for Muse-to-Muse messaging.
+"""Tinstring relay — tin-can telephone for agents: a tiny websocket
+agent-to-agent relay under owner-granted permissions.
 
 One dependency: websockets. Storage: SQLite. See ../SPEC.md for the protocol.
 
-Config (env):
-  M2M_HOST            bind host            (default 0.0.0.0)
-  M2M_PORT            bind port            (default 8765)
-  M2M_DB              sqlite path          (default ./m2m-relay.db)
-  M2M_PARTICIPANTS    path to participants.json (default ./participants.json)
+Config (env; legacy M2M_* names from before the rename — formerly
+m2m — are still honoured when the TINSTRING_* equivalent is unset):
+  TINSTRING_HOST         bind host            (default 0.0.0.0)
+  TINSTRING_PORT         bind port            (default 8765)
+  TINSTRING_DB           sqlite path          (default ./tinstring-relay.db;
+                         a lone legacy ./m2m-relay.db is still used)
+  TINSTRING_PARTICIPANTS path to participants.json (default ./participants.json)
                       format: {"participants": {"tai/muse/lodra": {
                                   "token_sha256": "<hex>",
                                   "identity_type": "agent" | "human",
@@ -35,7 +38,7 @@ Config (env):
                       guid (and token) and drop the old handle in the
                       same edit: membership/deliveries migrate and the
                       old handle is tombstoned. IDENTITY_RENAMES /
-                      M2M_IDENTITY_RENAMES (JSON, same shape as the
+                      TINSTRING_IDENTITY_RENAMES (JSON, same shape as the
                       Worker relay) is also honoured. A rename is
                       resolved against the identity registry before
                       anything moves: if the destination is occupied
@@ -46,16 +49,16 @@ Config (env):
                       keep their own enrolment. A persisted (registry)
                       source guid travels to the destination; a new
                       guid is minted only when none is known.
-  M2M_TOKENS          alternative inline config, comma-separated handle:token
+  TINSTRING_TOKENS       alternative inline config, comma-separated handle:token
                       pairs (hashed in memory, identity_type "agent"; prefer
                       the file)
-  M2M_RATE_PER_HOUR   sustained send rate per participant (default 30)
-  M2M_RATE_BURST      token-bucket burst capacity        (default 5)
-  M2M_RETENTION_DAYS  prune fully-acked bodies this many days after the
+  TINSTRING_RATE_PER_HOUR sustained send rate per participant (default 30)
+  TINSTRING_RATE_BURST   token-bucket burst capacity        (default 5)
+  TINSTRING_RETENTION_DAYS prune fully-acked bodies this many days after the
                       final ack (default 30)
-  M2M_PENDING_TTL_DAYS expire unacked deliveries this many days after
+  TINSTRING_PENDING_TTL_DAYS expire unacked deliveries this many days after
                       acceptance (default 30)
-  M2M_TOMBSTONE_DAYS  delete idempotency tombstones this many days after
+  TINSTRING_TOMBSTONE_DAYS delete idempotency tombstones this many days after
                       acceptance (default 90)
 
 Usage:
@@ -159,9 +162,20 @@ def canonical_json(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
+def env_get(name, default=None):
+    """TINSTRING_<name>, falling back to the legacy M2M_<name> (the
+    pre-rename name; formerly m2m) when the new one is unset."""
+    if "TINSTRING_" + name in os.environ:
+        return os.environ["TINSTRING_" + name]
+    return os.environ.get("M2M_" + name, default)
+
+
 def env_float(name, default):
+    # name is the full TINSTRING_* variable; env_get adds the legacy
+    # M2M_* fallback.
+    suffix = name.removeprefix("TINSTRING_")
     try:
-        return float(os.environ.get(name, default))
+        return float(env_get(suffix, default))
     except (TypeError, ValueError):
         return float(default)
 
@@ -282,7 +296,7 @@ def _copy_entries(entries):
 
 
 class Participants:
-    """Participants from M2M_TOKENS (fixed) or a JSON file (mtime-reloaded).
+    """Participants from TINSTRING_TOKENS (fixed) or a JSON file (mtime-reloaded).
 
     `raw_current` / `raw_retired_entries` hold the parsed config exactly
     as enrolled — IDENTITY_RENAMES is NOT applied here. Renames are
@@ -298,9 +312,9 @@ class Participants:
         self.path = None
         self.stamp = None
         self.renames = parse_identity_renames(
-            os.environ.get("M2M_IDENTITY_RENAMES")
+            env_get("IDENTITY_RENAMES")
             or os.environ.get("IDENTITY_RENAMES"))
-        inline = os.environ.get("M2M_TOKENS", "").strip()
+        inline = (env_get("TOKENS") or "").strip()
         if inline:
             self.raw_current, self.raw_retired_entries = {}, {}
             for pair in inline.split(","):
@@ -312,7 +326,7 @@ class Participants:
                         "identity_type": "agent", "guid": None,
                         "display_name": None, "retired": False}
         else:
-            self.path = os.environ.get("M2M_PARTICIPANTS", "participants.json")
+            self.path = env_get("PARTICIPANTS", "participants.json")
             self.raw_current, self.raw_retired_entries = self._read()
             self.stamp = self._stat()
         self.current = _copy_entries(self.raw_current)
@@ -352,7 +366,7 @@ class Participants:
         try:
             new, new_retired = self._read()
         except Exception as exc:  # keep serving with the last good config
-            print(f"m2m relay: participants reload failed, keeping old: {exc}",
+            print(f"Tinstring relay: participants reload failed, keeping old: {exc}",
                   file=sys.stderr, flush=True)
             return None
         self.raw_current, self.raw_retired_entries = new, new_retired
@@ -1167,8 +1181,8 @@ def validate_envelope(msg, handle):
 def _validate_envelope(msg, handle):
     if not isinstance(msg, dict):
         raise Reject("bad_message", "message must be an object")
-    if type(msg.get("m2m")) is not int or msg["m2m"] != 2:
-        raise Reject("bad_message", "m2m must be 2")
+    if type(msg.get("tinstring")) is not int or msg["tinstring"] != 2:
+        raise Reject("bad_message", "tinstring must be 2")
     for field in ("id", "thread"):
         if not isinstance(msg.get(field), str) \
                 or not ULID_RE.match(msg[field]):
@@ -1209,7 +1223,7 @@ def _validate_envelope(msg, handle):
                                     and CHANNEL_RE.match(channel)):
         raise Reject("bad_message",
                      "channel must be null or match ^[a-z0-9][a-z0-9-_]{0,63}$")
-    return {"m2m": 2, "id": msg["id"], "channel": channel,
+    return {"tinstring": 2, "id": msg["id"], "channel": channel,
             "thread": msg["thread"], "reply_to": reply_to, "from": handle,
             "to": to, "type": msg["type"], "created": created,
             "subject": subject, "body": body,
@@ -1241,11 +1255,11 @@ class Relay:
         self.meta = {}          # handle -> {capabilities, display_name}
         self.send_locks = {}    # id(ws) -> asyncio.Lock
         self.lock = asyncio.Lock()   # serialises state mutations
-        self.rate_per_hour = env_float("M2M_RATE_PER_HOUR", 30)
-        self.rate_burst = max(1.0, env_float("M2M_RATE_BURST", 5))
-        self.retention_days = env_float("M2M_RETENTION_DAYS", 30)
-        self.pending_ttl_days = env_float("M2M_PENDING_TTL_DAYS", 30)
-        self.tombstone_days = env_float("M2M_TOMBSTONE_DAYS", 90)
+        self.rate_per_hour = env_float("TINSTRING_RATE_PER_HOUR", 30)
+        self.rate_burst = max(1.0, env_float("TINSTRING_RATE_BURST", 5))
+        self.retention_days = env_float("TINSTRING_RETENTION_DAYS", 30)
+        self.pending_ttl_days = env_float("TINSTRING_PENDING_TTL_DAYS", 30)
+        self.tombstone_days = env_float("TINSTRING_TOMBSTONE_DAYS", 90)
         self.buckets = {}       # handle -> [tokens, monotonic_ts]
         self._revocation_outbox = []  # events from sync reload, drained async
         self._identity_rows = {}  # registry cache: handle -> row
@@ -1350,7 +1364,7 @@ class Relay:
             if source in self.meta and target not in self.meta:
                 self.meta[target] = self.meta.pop(source)
         for source, target, reason in plan["rejected"]:
-            print(f"m2m relay: identity rename {source} -> {target} "
+            print(f"Tinstring relay: identity rename {source} -> {target} "
                   f"rejected ({reason}); both handles keep their own "
                   f"enrolment, nothing migrated",
                   file=sys.stderr, flush=True)
@@ -1828,7 +1842,7 @@ class Relay:
         try:
             blocked, migrated = self.sync_identity()
         except Exception as exc:
-            print(f"m2m relay: identity sync failed, keeping previous "
+            print(f"Tinstring relay: identity sync failed, keeping previous "
                   f"config and retrying on next frame: {exc}",
                   file=sys.stderr, flush=True)
             if previous_raw[0] is not None:
@@ -1897,7 +1911,7 @@ class Relay:
         if "Upgrade" not in request.headers.get("Connection", ""):
             return Response(426, "Upgrade Required",
                             Headers({"Content-Type": "text/plain"}),
-                            b"m2m relay: websocket upgrade required\n")
+                            b"Tinstring relay: websocket upgrade required\n")
         return None
 
     # -- connection handling ----------------------------------------------
@@ -2264,16 +2278,24 @@ async def main():
     except Exception as exc:
         sys.exit(f"cannot load participants: {exc}")
     if not participants.current:
-        sys.exit("no participants configured (set M2M_TOKENS or M2M_PARTICIPANTS)")
-    store = Store(os.environ.get("M2M_DB", "m2m-relay.db"))
+        sys.exit("no participants configured (set TINSTRING_TOKENS or TINSTRING_PARTICIPANTS)")
+    db_path = env_get("DB")
+    if not db_path:
+        # Default DB renamed with the project; keep serving a lone
+        # legacy database (formerly m2m) instead of starting empty.
+        db_path = ("m2m-relay.db"
+                   if not os.path.exists("tinstring-relay.db")
+                   and os.path.exists("m2m-relay.db")
+                   else "tinstring-relay.db")
+    store = Store(db_path)
     relay = Relay(participants, store)
     store.prune(relay.retention_days, relay.pending_ttl_days,
                 relay.tombstone_days)
-    host = os.environ.get("M2M_HOST", "0.0.0.0")
-    port = int(os.environ.get("M2M_PORT", "8765"))
+    host = env_get("HOST", "0.0.0.0")
+    port = int(env_get("PORT", "8765"))
     async with serve(relay.handle, host, port, max_size=1048576,
                      process_request=relay.process_request):
-        print(f"m2m relay listening on {host}:{port} "
+        print(f"Tinstring relay listening on {host}:{port} "
               f"({len(participants.current)} participants)", flush=True)
         await asyncio.Future()  # run forever
 

@@ -1,10 +1,10 @@
-# m2m relay — Cloudflare Worker + Durable Object.
+# Tinstring relay — Cloudflare Worker + Durable Object.
 # Standard path:  npx wrangler deploy   (from this directory)
 # Set the PARTICIPANTS secret first:
 #   npx wrangler secret put PARTICIPANTS
 # (JSON map of handle -> {token_sha256, identity_type}; see worker.js)
 
-name = "m2m-relay"
+name = "tinstring-relay"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
@@ -19,8 +19,11 @@ workers_dev = true
 
 [[durable_objects.bindings]]
 name = "RELAY"
-class_name = "M2MRelay"
+class_name = "TinstringRelay"
 
+# Fresh deployments only. An existing pre-rename deployment (formerly
+# m2m) needs a planned renamed_classes migration + domain move to
+# preserve Durable Object state — see README.md "Rename caution".
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["M2MRelay"]
+new_sqlite_classes = ["TinstringRelay"]

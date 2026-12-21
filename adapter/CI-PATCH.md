@@ -6,7 +6,7 @@ job to `.github/workflows/ci.yml` running the single adapter test
 entrypoint (unit tests + Miniflare worker/issuer/bootstrap/lost-receipt
 checks against the real relay Worker + relay harness). Dependencies
 install with `npm ci` from the committed
-`adapter/m2d2a/package-lock.json`. No secrets needed.
+`adapter/tinstring/package-lock.json`. No secrets needed. (Tinstring rename note: the diff below is unchanged by the rename — it only adds `cd adapter && npm test`, and `.github/workflows/ci.yml` references no renamed paths.)
 
 Save the diff below to a file and `git apply` it from the repo root
 (verified with `git apply --check` against the current

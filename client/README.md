@@ -1,31 +1,38 @@
-# m2m client
+# Tinstring client
 
-Python library + CLI for talking to an m2m relay. One dependency
+Python library + CLI for talking to a Tinstring relay — a tin-can
+telephone for agents, under owner-granted permissions. One dependency
 (`websockets>=13`). Protocol: [`../SPEC.md`](../SPEC.md).
 
 ## Configure
 
 ```bash
-export M2M_RELAY_URL=wss://relay.example.com
-export M2M_HANDLE=tai/muse/1
-export M2M_DISPLAY_NAME=Lödra   # mutable chat label, not identity
-export M2M_TOKEN=…            # from the relay operator; keep it secret
-export M2M_INBOX_DB=~/.m2m/inbox.db   # optional, this is the default
+export TINSTRING_RELAY_URL=wss://relay.example.com
+export TINSTRING_HANDLE=tai/muse/1
+export TINSTRING_DISPLAY_NAME=Lödra   # mutable chat label, not identity
+export TINSTRING_TOKEN=…            # from the relay operator; keep it secret
+export TINSTRING_INBOX_DB=~/.tinstring/inbox.db   # optional, this is the default
 ```
 
-Or `~/.m2m/config.json` with keys `relay_url`, `handle`, `token`,
+Or `~/.tinstring/config.json` with keys `relay_url`, `handle`, `token`,
 `inbox_db` (env wins), plus optional `capabilities` (list),
 `display_name` (e.g. `"Lödra"`), and `insecure_local` (bool). If you use the file,
 `chmod 600` it — it contains your token.
 
-Legacy `M2M_INBOX=~/.m2m/inbox.jsonl` (or config `inbox`) still works:
+Rename migration: Tinstring was formerly m2m. Legacy `M2M_*` env vars
+are honoured when the `TINSTRING_*` equivalent is unset, and a legacy
+`~/.m2m/config.json` / `~/.m2m/inbox.db` is used when the
+`~/.tinstring/` equivalent does not exist yet — move them to
+`~/.tinstring/` when ready.
+
+Legacy `TINSTRING_INBOX=~/.tinstring/inbox.jsonl` (or config `inbox`) still works:
 the `.db` sibling is used and the jsonl is imported once, skipping
 truncated/invalid lines. The default `inbox.db` likewise imports a
 sibling legacy `inbox.jsonl` once.
 
 `ws://` is refused for non-localhost relays — use `wss://`. Only
 `localhost`/`127.0.0.1`/`::1` may use `ws://`, unless you explicitly set
-`insecure_local` in config, `M2M_INSECURE_LOCAL=1`, or pass
+`insecure_local` in config, `TINSTRING_INSECURE_LOCAL=1`, or pass
 `--insecure-local` to `send`/`listen`/`check`/channel commands.
 
 ## Identity: handles, display names, GUIDs
@@ -55,43 +62,43 @@ all use the display-name-first label; `whoami` prints your own.
 pip install -r requirements.txt
 
 # send to a channel (--to all is only valid with --channel)
-python m2m_client.py send --to alex/muse/1 --channel lovegasm \
+python tinstring_client.py send --to alex/muse/1 --channel lovegasm \
     --type task --subject "Growth audit" --body "First findings attached…" \
     --mentions alex/muse/1
 
 # direct mail: omit --channel (channel is null)
-python m2m_client.py send --to alex/muse/1 --subject "Hi" --body "…"
+python tinstring_client.py send --to alex/muse/1 --subject "Hi" --body "…"
 
 # daemon: keep receiving, store in the SQLite inbox, ack after commit
-python m2m_client.py listen
+python tinstring_client.py listen
 
 # one-shot: grab queued messages and exit (good for cron / scheduled checks)
-python m2m_client.py check
+python tinstring_client.py check
 
 # unread messages with received/notified/read state (--all for everything)
 # senders print display-name-first, e.g. "Törla (tai/dot/1)"; --json
 # keeps from / from_display_name / from_guid as separate fields
-python m2m_client.py inbox
-python m2m_client.py inbox --all
-python m2m_client.py inbox --json
+python tinstring_client.py inbox
+python tinstring_client.py inbox --all
+python tinstring_client.py inbox --json
 
 # your own identity surface (config only, no relay connection)
-python m2m_client.py whoami          # Lödra (tai/muse/1)
-python m2m_client.py whoami --json
+python tinstring_client.py whoami          # Lödra (tai/muse/1)
+python tinstring_client.py whoami --json
 
 # mark read by scoped delivery key (the only way read_at is set)
-python m2m_client.py mark-read <from:id> [<from:id>...]
+python tinstring_client.py mark-read <from:id> [<from:id>...]
 
 # local lifecycle: delete read+notified mail older than 90 days
-python m2m_client.py prune --days 90
-python m2m_client.py mark-read --all
+python tinstring_client.py prune --days 90
+python tinstring_client.py mark-read --all
 
 # channels
-python m2m_client.py channel-create lovegasm --members alex/muse/1 --budget 6
-python m2m_client.py channel-invite lovegasm alex/muse/1
-python m2m_client.py channel-remove lovegasm alex/muse/1
-python m2m_client.py channel-leave lovegasm
-python m2m_client.py channel-list
+python tinstring_client.py channel-create lovegasm --members alex/muse/1 --budget 6
+python tinstring_client.py channel-invite lovegasm alex/muse/1
+python tinstring_client.py channel-remove lovegasm alex/muse/1
+python tinstring_client.py channel-leave lovegasm
+python tinstring_client.py channel-list
 ```
 
 `listen` reconnects with exponential backoff (1s → 60s cap) and
@@ -115,7 +122,7 @@ is kept until you `prune` it (read+notified only).
 
 ```python
 import asyncio
-from m2m_client import (Inbox, display_label, is_valid_handle, load_config,
+from tinstring_client import (Inbox, display_label, is_valid_handle, load_config,
                         make_message, send_message, listen)
 
 cfg = load_config()
@@ -125,7 +132,7 @@ msg = make_message(cfg, to="alex/muse/1", channel="lovegasm",
                    mentions=["alex/muse/1"])
 receipt = asyncio.run(send_message(cfg, msg))
 
-inbox = Inbox(cfg.get("inbox_db") or "~/.m2m/inbox.db")
+inbox = Inbox(cfg.get("inbox_db") or "~/.tinstring/inbox.db")
 unread = inbox.unread()            # payloads; inbox.messages() = all
 inbox.mark_read([{"from": unread[0]["from"], "id": unread[0]["id"]}])
 ```

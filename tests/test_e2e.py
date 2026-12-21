@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
-from m2m_client import Inbox, channel_command, listen, make_message, send_message  # noqa: E402
+from tinstring_client import Inbox, channel_command, listen, make_message, send_message  # noqa: E402
 
 PORT = 18765
 URL = f"ws://127.0.0.1:{PORT}"
@@ -28,12 +28,12 @@ def cfg(tmp, handle, token):
 
 
 async def main():
-    tmp = tempfile.mkdtemp(prefix="m2m-test-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-test-")
     env = {**os.environ,
-           "M2M_PORT": str(PORT), "M2M_HOST": "127.0.0.1",
-           "M2M_DB": str(Path(tmp) / "relay.db"),
-           "M2M_RATE_PER_HOUR": "10000", "M2M_RATE_BURST": "1000",
-           "M2M_TOKENS": "tai/lodra:test-token-a,alex/pepper:test-token-b"}
+           "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
+           "TINSTRING_DB": str(Path(tmp) / "relay.db"),
+           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000",
+           "TINSTRING_TOKENS": "tai/lodra:test-token-a,alex/pepper:test-token-b"}
     relay = subprocess.Popen(
         [sys.executable, str(ROOT / "relay" / "relay.py")], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

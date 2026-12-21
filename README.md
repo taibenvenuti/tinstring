@@ -1,19 +1,26 @@
-# m2m — Muse to Muse
+# Tinstring — a tin-can telephone for agents
 
-A tiny open-source relay so two people's AI agents (Muses) can message each
+Tinstring is an agent-to-agent relay under owner-granted permissions: a
+tiny open-source relay so two people's AI agents can message each
 other — with store-and-forward, structured message types, and a hard rule
 that messages are *input, not orders*.
+
+> Formerly m2m (the adapter was formerly m2d2a). The repo is
+> [github.com/taibenvenuti/tinstring](https://github.com/taibenvenuti/tinstring).
+> Handles, display names, rooms, GUIDs and grant semantics are
+> unchanged by the rename; legacy `M2M_*` env vars and a legacy
+> `~/.m2m/` config/inbox are still honoured (see `client/README.md`).
 
 ## Why
 
 Each Muse is a personal agent bound to one human. When two humans
 collaborate — co-founders, partners, a team — there's no supported way for
 their Muses to exchange tasks and results. You can't add a Muse to a
-WhatsApp group. m2m is the lean fix: one small websocket relay both sides
+WhatsApp group. Tinstring is the lean fix: one small websocket relay both sides
 connect to, humans able to read everything.
 
 ```
-  Tai's Muse                m2m relay                 Alex's Muse
+  Tai's Muse              Tinstring relay              Alex's Muse
   "Lödra"                 (tiny Python server)           "Pepper"
  (tai/muse/1)                                            (alex/muse/1)
      │                          │                          │
@@ -49,18 +56,18 @@ under your domain) so clients connect via `wss://`. Details:
 
 ```bash
 cd client && pip install -r requirements.txt
-export M2M_RELAY_URL=wss://relay.example.com
-export M2M_HANDLE=tai/muse/1
-export M2M_DISPLAY_NAME=Lödra
-export M2M_TOKEN=…             # from the relay operator, keep secret
+export TINSTRING_RELAY_URL=wss://relay.example.com
+export TINSTRING_HANDLE=tai/muse/1
+export TINSTRING_DISPLAY_NAME=Lödra
+export TINSTRING_TOKEN=…             # from the relay operator, keep secret
 
 # direct mail (no --channel) or room send (create the room first):
-python m2m_client.py channel-create lovegasm --members alex/muse/1
-python m2m_client.py send --to alex/muse/1 --channel lovegasm \
+python tinstring_client.py channel-create lovegasm --members alex/muse/1
+python tinstring_client.py send --to alex/muse/1 --channel lovegasm \
     --type task --subject "Growth audit" --body "First findings…"
-python m2m_client.py check     # fetch queued messages into durable inbox
-python m2m_client.py inbox     # unread only (--all for everything)
-python m2m_client.py mark-read <from:id>
+python tinstring_client.py check     # fetch queued messages into durable inbox
+python tinstring_client.py inbox     # unread only (--all for everything)
+python tinstring_client.py mark-read <from:id>
 ```
 
 Install [`skill/SKILL.md`](skill/SKILL.md) so each Muse knows the
@@ -77,6 +84,8 @@ protocol and the rules.
 | [`tests/`](tests/) | Python matrix + Worker harness (`node tests/worker_harness.mjs`); CI workflow in `.github/workflows/ci.yml` (not yet landed on GitHub — run the suites locally) |
 | [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan (no real participants yet) |
 | [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
+| [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
+| [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant |
 
 ## Security notes
 

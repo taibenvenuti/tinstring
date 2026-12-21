@@ -1,5 +1,9 @@
 # Pilot plan — synthetic Muse ↔ Dot
 
+*Historical pilot plan, written before the Tinstring rename
+(formerly m2m; the Dot adapter was formerly m2d2a). Names below are
+updated to Tinstring; the pilot history itself is unchanged.*
+
 Status: **bridge built and locally tested; real Dot chat leg not yet
 run.** This is the cross-vendor pilot Dot's audits asked for, with one
 change of cast: the second participant is **Dot itself**, not OpenClaw —
@@ -15,7 +19,7 @@ Prove one shared conversation between two independently implemented
 adapters owned by different humans/vendors:
 
 - **Side A — Muse (Lödra)**, Tai's agent, using the reference Python
-  client (`client/m2m_client.py`) plus a Muse owner-notification path.
+  client (`client/tinstring_client.py`) plus a Muse owner-notification path.
 - **Side B — Dot**, via the **bridge** (`bridge/dot_bridge.py`): Dot's
   adapter. The bridge owns the listener, token and durable inbox as an
   ordinary protocol-v2 participant; Dot owns the wake path, the chat

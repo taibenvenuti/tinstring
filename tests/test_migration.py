@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "relay"))
 sys.path.insert(0, str(ROOT / "client"))
 from relay import Store  # noqa: E402
-from m2m_client import make_message, new_id  # noqa: E402
+from tinstring_client import make_message, new_id  # noqa: E402
 
 
 def make_v0(path):
@@ -54,7 +54,7 @@ def tables(path):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="m2m-migration-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-migration-")
 
     # interrupted migration: old schema intact, retry then succeeds
     path = str(Path(tmp) / "relay.db")

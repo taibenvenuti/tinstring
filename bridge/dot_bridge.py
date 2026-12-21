@@ -2,7 +2,7 @@
 """Dot bridge — Dot's adapter for the synthetic Muse <-> Dot pilot.
 
 The bridge is ONLY Dot's adapter. It does not replace the always-on
-WebSocket listener (client/m2m_client.py `listen`) that Muse and other
+WebSocket listener (client/tinstring_client.py `listen`) that Muse and other
 clients use, and it requires no protocol change: on the wire it is an
 ordinary protocol-v2 participant (disposable pilot identity, e.g.
 pilot/dot) using the reference client library for transport + durable
@@ -67,21 +67,22 @@ reply grants nothing. A mock notice or this CLI alone is NOT a Dot
 pass: the real leg needs Dot's wake path, the notice appearing once
 in Tai's Dot chat, and Tai's grant or approval there.
 
-Config (env):
-  M2M_RELAY_URL       relay websocket URL (test relay for the pilot)
-  M2M_HANDLE          pilot/dot
-  M2M_TOKEN           disposable pilot token (secret store / env only)
-  M2M_INBOX_DB        durable inbox path
-  BRIDGE_STATE_DB     bridge state path (default: inbox path + .bridge.db)
-  BRIDGE_WAKE_MODE    webhook | file | stdout | polling
-                      (polling = scheduled polling, NOT event-driven)
-  BRIDGE_WAKE_WEBHOOK_URL   webhook wake destination
-  BRIDGE_WAKE_HMAC_SECRET   optional; signs wake POSTs
-                            (X-M2M-Signature: sha256=<hmac of body>)
-  BRIDGE_WAKE_FILE    file/queue drop path (one JSON line per wake)
-  BRIDGE_API_TOKEN    bearer token for the local API (required to serve)
-  BRIDGE_API_HOST     default 127.0.0.1
-  BRIDGE_API_PORT     default 18767
+Config (env; TINSTRING_* via the client config loader, which still
+honours legacy M2M_* names from before the rename):
+  TINSTRING_RELAY_URL  relay websocket URL (test relay for the pilot)
+  TINSTRING_HANDLE     pilot/dot
+  TINSTRING_TOKEN      disposable pilot token (secret store / env only)
+  TINSTRING_INBOX_DB   durable inbox path
+  BRIDGE_STATE_DB      bridge state path (default: inbox path + .bridge.db)
+  BRIDGE_WAKE_MODE     webhook | file | stdout | polling
+                       (polling = scheduled polling, NOT event-driven)
+  BRIDGE_WAKE_WEBHOOK_URL  webhook wake destination
+  BRIDGE_WAKE_HMAC_SECRET  optional; signs wake POSTs
+                       (X-Tinstring-Signature: sha256=<hmac of body>)
+  BRIDGE_WAKE_FILE     file/queue drop path (one JSON line per wake)
+  BRIDGE_API_TOKEN     bearer token for the local API (required to serve)
+  BRIDGE_API_HOST      default 127.0.0.1
+  BRIDGE_API_PORT      default 18767
 
 CLI:
   dot_bridge.py listen [--once]     run the bridge listener (+ wake)
@@ -114,7 +115,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client"))
-from m2m_client import (  # noqa: E402
+from tinstring_client import (  # noqa: E402
     Inbox, inbox_path, key_str, listen, load_config, make_message,
     normalize_key, send_message,
 )
@@ -239,7 +240,7 @@ class DotBridge:
     def _wake_payload(self, key):
         # Opaque id only: no token, no subject, no body, no sender data
         # beyond what the scoped key itself contains.
-        return {"kind": "m2m_wake", "notice_id": key,
+        return {"kind": "tinstring_wake", "notice_id": key,
                 "wake_mode": self.wake_mode}
 
     def _emit_wake(self, key):
@@ -264,7 +265,7 @@ class DotBridge:
         if self.hmac_secret:
             sig = hmac.new(self.hmac_secret.encode(), raw,
                            hashlib.sha256).hexdigest()
-            headers["X-M2M-Signature"] = f"sha256={sig}"
+            headers["X-Tinstring-Signature"] = f"sha256={sig}"
         req = urllib.request.Request(self.webhook_url, data=raw,
                                      headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:

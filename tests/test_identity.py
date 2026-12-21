@@ -39,7 +39,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "relay"))
-from m2m_client import make_message  # noqa: E402
+from tinstring_client import make_message  # noqa: E402
 from relay import (KNOWN_HANDLE_TYPES, Participants, Relay, Store,  # noqa: E402
                    parse_participants_detailed, valid_handle)
 
@@ -127,12 +127,15 @@ async def auth_rejected(handle, token):
 
 
 def start_relay(tmp, participants, extra_env=None):
-    env = {**os.environ, "M2M_PORT": str(PORT), "M2M_HOST": "127.0.0.1",
-           "M2M_DB": str(Path(tmp) / "relay.db"),
-           "M2M_PARTICIPANTS": str(participants),
-           "M2M_RATE_PER_HOUR": "10000", "M2M_RATE_BURST": "1000"}
-    env.pop("M2M_TOKENS", None)
+    env = {**os.environ, "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
+           "TINSTRING_DB": str(Path(tmp) / "relay.db"),
+           "TINSTRING_PARTICIPANTS": str(participants),
+           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000"}
+    env.pop("TINSTRING_TOKENS", None)
     env.pop("IDENTITY_RENAMES", None)
+    env.pop("TINSTRING_IDENTITY_RENAMES", None)
+    # Legacy pre-rename fallback names must not leak into the test relay.
+    env.pop("M2M_TOKENS", None)
     env.pop("M2M_IDENTITY_RENAMES", None)
     env.update(extra_env or {})
     proc = subprocess.Popen(
@@ -186,10 +189,15 @@ def unit_tests():
 def make_participants(tmp, entries, renames=None):
     path = Path(tmp) / "participants.json"
     write_participants(path, entries)
-    keys = ("M2M_PARTICIPANTS", "M2M_TOKENS", "IDENTITY_RENAMES",
-            "M2M_IDENTITY_RENAMES")
+    keys = ("TINSTRING_PARTICIPANTS", "TINSTRING_TOKENS", "IDENTITY_RENAMES",
+            "TINSTRING_IDENTITY_RENAMES",
+            # Legacy pre-rename fallback names, isolated likewise.
+            "M2M_PARTICIPANTS", "M2M_TOKENS", "M2M_IDENTITY_RENAMES")
     saved = {k: os.environ.get(k) for k in keys}
-    os.environ["M2M_PARTICIPANTS"] = str(path)
+    os.environ["TINSTRING_PARTICIPANTS"] = str(path)
+    os.environ.pop("TINSTRING_TOKENS", None)
+    os.environ.pop("TINSTRING_IDENTITY_RENAMES", None)
+    os.environ.pop("M2M_PARTICIPANTS", None)
     os.environ.pop("M2M_TOKENS", None)
     os.environ.pop("M2M_IDENTITY_RENAMES", None)
     if renames:
@@ -228,7 +236,7 @@ def rename_resolution_tests():
     src, dst, other = "tai/muse/lodra", "tai/dot/lodra", "alex/dot/pepper"
 
     # Occupied destination, different GUID: rename rejected whole.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-occupied-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-occupied-")
     entries = {src: entry("tok-a", guid=G1, display_name="Source"),
                dst: entry("tok-b", guid=G2, display_name="Dest"),
                other: entry("tok-x", guid=G3)}
@@ -257,7 +265,7 @@ def rename_resolution_tests():
 
     # Source entry absent, source GUID unknown, destination occupied:
     # leftover rows must not migrate on the rename's say-so alone.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-unknown-src-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-unknown-src-")
     store = Store(str(Path(tmp) / "relay.db"))
     store.create_channel("room", src, [other], 6)
     queue_mail(store, other, src, G3, "leftover")
@@ -273,7 +281,7 @@ def rename_resolution_tests():
           "occupied destination")
 
     # Same GUID, different token at the destination: token rotation.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-rotation-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-rotation-")
     store = Store(str(Path(tmp) / "relay.db"))
     rows = {}
     store.write_identity(rows, src, G1, "Source", False)
@@ -296,7 +304,7 @@ def rename_resolution_tests():
 
     # Registry-generated GUID (no config GUID anywhere) travels on an
     # explicit rename instead of being lost / re-minted.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-generated-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-generated-")
     entries = {src: entry("tok-a", display_name="Gen"),
                other: entry("tok-x", guid=G3)}
     relay, store = make_relay(tmp, entries)
@@ -322,7 +330,7 @@ def rename_resolution_tests():
 
     # Atomicity: failure mid-sync rolls back registry, membership and
     # deliveries, and leaves in-memory entries unchanged; retry works.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-atomic-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-atomic-")
     entries = {src: entry("tok-a", guid=G1, display_name="Source"),
                other: entry("tok-x", guid=G3)}
     relay, store = make_relay(tmp, entries)
@@ -376,7 +384,7 @@ def rename_resolution_tests():
     # from the raw file without revoking/deprovisioning the
     # destination; a failed sync keeps the previous config and the
     # next frame retries it.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-reload-rejected-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-reload-rejected-")
     entries = {src: entry("tok-a", guid=G1), dst: entry("tok-b", guid=G2),
                other: entry("tok-x", guid=G3, display_name="X1")}
     relay, store = make_relay(tmp, entries,
@@ -392,7 +400,7 @@ def rename_resolution_tests():
                                  other: "member"}
     assert relay._revocation_outbox == [], relay._revocation_outbox
 
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-reload-accepted-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-reload-accepted-")
     entries = {src: entry("tok-a", guid=G1),
                other: entry("tok-x", guid=G3, display_name="X1")}
     relay, store = make_relay(tmp, entries,
@@ -424,7 +432,7 @@ def rename_resolution_tests():
     # sender_guid pinned at acceptance: re-holding the sender handle
     # under a different GUID does not rewrite from_guid; a NULL
     # (pre-column) row falls back to the registry at read time.
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-sender-guid-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-sender-guid-")
     entries = {src: entry("tok-a", guid=G1, display_name="Source"),
                other: entry("tok-x", guid=G3)}
     relay, store = make_relay(tmp, entries)
@@ -452,7 +460,7 @@ def rename_resolution_tests():
 
     # Column migration: a store without sender_guid gains it on open,
     # backfilled from the registry by sender handle (best-effort).
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-sender-migration-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-sender-migration-")
     db_path = str(Path(tmp) / "old.db")
     msg = make_message({"handle": src}, other, None, "message", "old", "")
     conn = sqlite3.connect(db_path)
@@ -511,7 +519,7 @@ def rename_resolution_tests():
 async def main():
     unit_tests()
     rename_resolution_tests()
-    tmp = tempfile.mkdtemp(prefix="m2m-identity-")
+    tmp = tempfile.mkdtemp(prefix="tinstring-identity-")
     participants = Path(tmp) / "participants.json"
     entries = {
         "tai/muse/lodra": entry("tok-a", guid=G1, display_name="Lödra ✨"),
@@ -661,7 +669,7 @@ async def main():
         relay.communicate(timeout=5)
 
         # ---- IDENTITY_RENAMES env parity (fresh db, old handle enrolled)
-        tmp2 = tempfile.mkdtemp(prefix="m2m-identity-renames-")
+        tmp2 = tempfile.mkdtemp(prefix="tinstring-identity-renames-")
         participants2 = Path(tmp2) / "participants.json"
         write_participants(participants2, {
             "tai/lodra": entry("tok-a", guid=G1, display_name="Lödra"),

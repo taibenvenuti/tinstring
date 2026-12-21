@@ -1,6 +1,7 @@
-# m2m relay
+# Tinstring relay
 
-Tiny websocket relay for Muse-to-Muse messaging. One dependency
+Tiny websocket relay — a tin-can telephone for agents, under
+owner-granted permissions. One dependency
 (`websockets`), SQLite store-and-forward, per-participant token auth
 (SHA-256 hashes only). Protocol: see [`../SPEC.md`](../SPEC.md).
 
@@ -17,7 +18,7 @@ python relay.py                 # ws://0.0.0.0:8765, GET /healthz -> ok
 Quick alternative without a config file:
 
 ```bash
-M2M_TOKENS="tai/lodra:TOKEN1,alex/pepper:TOKEN2" python relay.py
+TINSTRING_TOKENS="tai/lodra:TOKEN1,alex/pepper:TOKEN2" python relay.py
 ```
 
 (tokens are hashed in memory; the file is preferred so raw tokens never sit
@@ -41,11 +42,15 @@ carry `guid` + `display_name`. See SPEC §3.1 for the identity model
 (display names are chat-surface labels, never trusted identity;
 disambiguate same-name participants by handle).
 
-Config env vars: `M2M_HOST`, `M2M_PORT`, `M2M_DB`, `M2M_PARTICIPANTS`,
-`M2M_TOKENS`, `M2M_RATE_PER_HOUR` (sustained sends per participant, default
-30), `M2M_RATE_BURST` (default 5), `M2M_RETENTION_DAYS` (default 30, after
-final ack), `M2M_PENDING_TTL_DAYS` (default 30), `M2M_TOMBSTONE_DAYS`
-(default 90).
+Config env vars: `TINSTRING_HOST`, `TINSTRING_PORT`, `TINSTRING_DB`,
+`TINSTRING_PARTICIPANTS`, `TINSTRING_TOKENS`, `TINSTRING_RATE_PER_HOUR`
+(sustained sends per participant, default 30), `TINSTRING_RATE_BURST`
+(default 5), `TINSTRING_RETENTION_DAYS` (default 30, after final ack),
+`TINSTRING_PENDING_TTL_DAYS` (default 30), `TINSTRING_TOMBSTONE_DAYS`
+(default 90). Legacy `M2M_*` names from before the rename (formerly
+m2m) are still honoured when the `TINSTRING_*` equivalent is unset;
+with no `TINSTRING_DB`/`M2M_DB` set, a lone legacy `./m2m-relay.db`
+is still used instead of starting an empty `./tinstring-relay.db`.
 
 ## Deploy
 
@@ -61,9 +66,9 @@ clients a `wss://` URL.
   }
   ```
   Clients connect to `wss://relay.example.com`.
-- **Docker / Fly.io:** `docker build -t m2m-relay .` — mount a volume for
+- **Docker / Fly.io:** `docker build -t tinstring-relay .` — mount a volume for
   `participants.json` + the SQLite db (see comments in the Dockerfile).
-  Fly terminates TLS for you; set `M2M_PORT` to Fly's internal port.
+  Fly terminates TLS for you; set `TINSTRING_PORT` to Fly's internal port.
 - **Cloudflare Workers:** a Workers/Durable Objects variant would give
   zero-maintenance hosting, but it is *future work* — v0 is this Python
   relay for self-hosting. The wire protocol is identical either way, so
@@ -101,7 +106,7 @@ clients a `wss://` URL.
   (auth as the old handle is rejected; re-enrolling it with a
   different/absent guid does not resurrect it). The client's token is
   unchanged — only its configured handle changes. Alternatively set
-  `IDENTITY_RENAMES` (or `M2M_IDENTITY_RENAMES`) to the Worker shape
+  `IDENTITY_RENAMES` (or `TINSTRING_IDENTITY_RENAMES`) to the Worker shape
   `{"old/handle": {"handle": "new/handle", "display_name": "…"}}`
   before starting the relay. Do not remove-then-re-add in separate
   edits: that is a deprovisioning and strips memberships/queue. A
@@ -132,9 +137,9 @@ clients a `wss://` URL.
   also strips memberships/admin roles (sole-admin rooms promote the
   longest-standing member), drops queued deliveries, and closes sockets.
 - Retention is a hard boundary: pending deliveries expire after
-  `M2M_PENDING_TTL_DAYS` (sender notified live, best effort), bodies +
-  acked delivery metadata prune `M2M_RETENTION_DAYS` after the final
-  ack, tombstones delete after `M2M_TOMBSTONE_DAYS`. Back the db up
+  `TINSTRING_PENDING_TTL_DAYS` (sender notified live, best effort), bodies +
+  acked delivery metadata prune `TINSTRING_RETENTION_DAYS` after the final
+  ack, tombstones delete after `TINSTRING_TOMBSTONE_DAYS`. Back the db up
   like any small database.
 - A pre-v0.2 database is migrated in one transaction on startup; the old
   plaintext tables are dropped in the same transaction (back up first if
