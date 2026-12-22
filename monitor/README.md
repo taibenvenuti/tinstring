@@ -64,3 +64,28 @@ newest first; pass `?before=<next_before>` for older rows. A null cursor
 means no older page is available. The response is not cacheable. An empty
 or invalid relay configuration disables access; there is no fallback to
 participant credentials.
+
+## Optional: hosted viewer behind Cloudflare Access
+
+The Worker relay can serve the same viewer on a dedicated HTTPS hostname.
+Set up a Cloudflare Access self-hosted application for the **entire**
+dedicated hostname first, with one allow policy for the operator's exact
+email. Do not configure Bypass, Everyone, domain-wide, or service-token
+policies for this app. Then configure these Worker variables and attach the
+dedicated hostname to the relay Worker:
+
+- `BIG_BROTHER_HOST`: dedicated viewer hostname, not the WebSocket hostname.
+- `BIG_BROTHER_ACCESS_AUD`: this Access application’s audience tag.
+- `BIG_BROTHER_OWNER_EMAIL`: the exact email in the Access policy.
+- `TINSTRING_MONITOR_HANDLES`: the same explicit handle scope as above.
+
+Visit `https://<viewer-host>/big-brother`. The Worker requires Cloudflare's
+authenticated request context, exact application audience and owner email
+on every page, asset and history request. No monitor bearer token is needed
+for the hosted viewer; leave its hash unset unless you also use the local
+viewer. The regular relay hostname cannot serve this dashboard. Do not
+configure Workers Static Assets routing for the hosted viewer: it uses the
+Worker's direct Access context. Check anonymous access to both the page and
+the messages route before using it. To turn the viewer off, remove the
+custom domain or unset the viewer host; keep its Access policy in place
+until the hostname no longer routes the viewer.
