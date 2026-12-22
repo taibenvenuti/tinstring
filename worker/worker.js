@@ -1274,11 +1274,70 @@ export class TinstringRelay extends DurableObjectBase {
     this.bumpMembership();
   }
 
+  async ownerMonitor(request, url) {
+    const reply = (status, data) => Response.json(data, { status, headers: {
+      "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    } });
+    const tokenHash = this.env.TINSTRING_MONITOR_TOKEN_SHA256 ?? "";
+    const handles = [...new Set(String(
+      this.env.TINSTRING_MONITOR_HANDLES ?? "").split(","))];
+    if (!/^[a-f0-9]{64}$/.test(tokenHash) || handles.length > 25 ||
+        !handles.every(isValidHandle)) {
+      return reply(404, { error: "not_found" });
+    }
+    const match = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(
+      request.headers.get("Authorization") ?? "");
+    if (!match || !timingSafeEqual(tokenHash, await sha256Hex(match[1]))) {
+      return reply(401, { error: "unauthorized" });
+    }
+    if (request.method !== "GET") return reply(405, { error: "method_not_allowed" });
+    const cursors = url.searchParams.getAll("before");
+    const raw = cursors[0] ?? "9007199254740991";
+    if ([...url.searchParams.keys()].some(k => k !== "before") ||
+        cursors.length > 1 || !/^[1-9][0-9]{0,15}$/.test(raw) ||
+        !Number.isSafeInteger(Number(raw))) {
+      return reply(400, { error: "invalid_cursor" });
+    }
+    const now = Date.now();
+    const pending = now - envNumber(this.env, "PENDING_TTL_DAYS", 30) * DAY_MS;
+    const retention = now - envNumber(this.env, "RETENTION_DAYS", 30) * DAY_MS;
+    const slots = handles.map(() => "?").join(",");
+    const rows = this.sql.exec(`
+      SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.payload,m.recipients
+      FROM messages m
+      WHERE m.seq < ? AND m.payload IS NOT NULL
+        AND (m.sender IN (${slots}) OR EXISTS (
+          SELECT 1 FROM deliveries d WHERE d.message_seq=m.seq
+            AND d.recipient IN (${slots})
+            AND (d.acked_at IS NOT NULL OR m.received_at >= ?)))
+        AND (EXISTS (SELECT 1 FROM deliveries d WHERE d.message_seq=m.seq
+                       AND d.acked_at IS NULL AND m.received_at >= ?)
+             OR COALESCE((SELECT MAX(d.acked_at) FROM deliveries d
+                          WHERE d.message_seq=m.seq), m.received_at) >= ?)
+      ORDER BY m.seq DESC LIMIT 31
+    `, Number(raw), ...handles, ...handles, pending, pending, retention).toArray();
+    const messages = rows.slice(0, 30).map(row => {
+      const envelope = JSON.parse(row.payload);
+      return {
+        seq: row.seq, from: row.sender, id: row.id, to: JSON.parse(row.recipients),
+        channel: row.channel, thread: row.thread, created: envelope.created ?? null,
+        type: envelope.type ?? null, subject: envelope.subject ?? null,
+        body: envelope.body ?? null, reply_to: envelope.reply_to ?? null,
+      };
+    });
+    return reply(200, {
+      messages, next_before: rows.length > 30 ? rows[29].seq : null,
+    });
+  }
+
   // -- connection lifecycle -------------------------------------------------
 
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/healthz") return healthResponse();
+    if (url.pathname === "/owner-monitor/v1/messages") {
+      return this.ownerMonitor(request, url);
+    }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return upgradeRequiredResponse();
     }
@@ -2490,6 +2549,13 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/healthz") return healthResponse();
+    if (url.pathname === "/owner-monitor/v1/messages" &&
+        env.TINSTRING_MONITOR_TOKEN_SHA256) {
+      return env.RELAY.get(env.RELAY.idFromName("relay")).fetch(request);
+    }
+    if (url.pathname === "/owner-monitor/v1/messages") {
+      return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+    }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return upgradeRequiredResponse();
     }
