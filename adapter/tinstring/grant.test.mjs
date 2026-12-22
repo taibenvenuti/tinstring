@@ -1,1 +1,236 @@
-aW1wb3J0IGFzc2VydCBmcm9tICJub2RlOmFzc2VydC9zdHJpY3QiOwppbXBvcnQgeyB0ZXN0IH0gZnJvbSAibm9kZTp0ZXN0IjsKaW1wb3J0IHsgcGFyc2VHcmFudENvbmZpZywgZXZhbHVhdGVSZXBseSwgYnVpbGRSZXBseUVudmVsb3BlLCB1bGlkIH0KICBmcm9tICIuL2dyYW50Lm1qcyI7Cgpjb25zdCBFTlYgPSB7CiAgUEFSVElDSVBBTlRfSEFORExFOiAib3duZXIvZG90IiwKICBSRVBMSUVTX0VOQUJMRUQ6ICJ0cnVlIiwKICBHUkFOVF9UWVBFUzogIm1lc3NhZ2UiLAogIEdSQU5UX1JPT006ICJhZ2VudHMtcm9vbSIsCiAgR1JBTlRfQ09VTlRFUlBBUlRZOiAib3duZXIvbG9kcmEiLAogIEdSQU5UX0VYUElSRVNfQVQ6ICIyMDI3LTAxLTAxVDAwOjAwOjAwWiIsCiAgR1JBTlRfTUFYX1JFUExJRVNfUEVSX0RBWTogIjEwIiwKfTsKY29uc3QgeyBjb25maWcgfSA9IHBhcnNlR3JhbnRDb25maWcoRU5WKTsKY29uc3QgTk9XID0gRGF0ZS5wYXJzZSgiMjAyNi0xMi0yMFQyMjowMDowMFoiKTsKY29uc3QgVEFSR0VUID0gewogIGtleTogeyBmcm9tOiAib3duZXIvbG9kcmEiLCBpZDogIjAxQVJaM05ERUtUU1Y0UlJGRlE2OUc1RkFWIiB9LAogIGZyb206ICJvd25lci9sb2RyYSIsIGNoYW5uZWw6ICJhZ2VudHMtcm9vbSIsIHR5cGU6ICJtZXNzYWdlIiwKICByZXF1aXJlc19odW1hbl9hcHByb3ZhbDogZmFsc2UsCiAgdGhyZWFkOiAiMDFBUlozTkRFS1RTVjRSUkZGUTY5RzVGQVYiLCBzdWJqZWN0OiAiaGVsbG8iLAp9Owpjb25zdCBhdHRlbXB0ID0gKG92ZXIgPSB7fSkgPT4gZXZhbHVhdGVSZXBseSh7CiAgY29uZmlnLCBub3c6IE5PVywgcmVwbHlUbzogVEFSR0VULmtleSwgYm9keTogImhpIGJhY2siLAogIHRhcmdldDogVEFSR0VULCAuLi5vdmVyLAp9KTsKCnRlc3QoImNvbmZpZyBwYXJzZXMgZnJvbSBlbnYsIGRlZmF1bHRzIGFwcGxpZWQiLCAoKSA9PiB7CiAgYXNzZXJ0LmVxdWFsKGNvbmZpZy5wYXJ0aWNpcGFudCwgIm93bmVyL2RvdCIpOwogIGFzc2VydC5lcXVhbChjb25maWcucm9vbSwgImFnZW50cy1yb29tIik7CiAgYXNzZXJ0LmVxdWFsKGNvbmZpZy5tYXhQZXJEYXksIDEwKTsKICBhc3NlcnQuZXF1YWwoY29uZmlnLm1heEJvZHlDaGFycywgNDAwMCk7CiAgYXNzZXJ0LmVxdWFsKGNvbmZpZy5yZXBsaWVzRW5hYmxlZCwgdHJ1ZSk7CiAgYXNzZXJ0LmRlZXBFcXVhbChjb25maWcudHlwZXMsIFsibWVzc2FnZSJdKTsKfSk7Cgp0ZXN0KCJ1bmxpbWl0ZWQgaXMgZXhwbGljaXQgYW5kIG9ubHkgY2hhbmdlcyB0aGUgcXVvdGEgb3B0aW9uIiwgKCkgPT4gewogIGNvbnN0IHdpdGhDYXAgPSB2YWx1ZSA9PiBwYXJzZUdyYW50Q29uZmlnKHsKICAgIC4uLkVOViwgR1JBTlRfTUFYX1JFUExJRVNfUEVSX0RBWTogdmFsdWUsCiAgfSk7CiAgY29uc3QgeyBjb25maWc6IHVubGltaXRlZCB9ID0gd2l0aENhcCgidW5saW1pdGVkIik7CiAgYXNzZXJ0LmRlZXBFcXVhbCh1bmxpbWl0ZWQsIHsgLi4uY29uZmlnLCBtYXhQZXJEYXk6ICJ1bmxpbWl0ZWQiIH0pOwogIGFzc2VydC5lcXVhbCh3aXRoQ2FwKHVuZGVmaW5lZCkuY29uZmlnLm1heFBlckRheSwgMTApOwogIGFzc2VydC5lcXVhbCh3aXRoQ2FwKCIiKS5jb25maWcubWF4UGVyRGF5LCAxMCk7CiAgYXNzZXJ0LmVxdWFsKHdpdGhDYXAoIjAiKS5jb25maWcubWF4UGVyRGF5LCAwKTsKICBhc3NlcnQuZXF1YWwod2l0aENhcCgiMTAwMCIpLmNvbmZpZy5tYXhQZXJEYXksIDEwMDApOwogIGZvciAoY29uc3QgaW52YWxpZCBvZiBbIlVubGltaXRlZCIsICJ1bmxpbWl0ZWQgIiwgIkluZmluaXR5IiwgIjEwMDEiLCAiLTEiXSkgewogICAgYXNzZXJ0LmVxdWFsKHdpdGhDYXAoaW52YWxpZCkuZXJyb3IuY29kZSwgImdyYW50X25vdF9jb25maWd1cmVkIik7CiAgfQogIGFzc2VydC5lcXVhbChhdHRlbXB0KHsgY29uZmlnOiB1bmxpbWl0ZWQsIG5vdzogdW5saW1pdGVkLmV4cGlyZXNBdCB9KS5jb2RlLAogICAgImdyYW50X2V4cGlyZWQiKTsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IGNvbmZpZzogdW5saW1pdGVkLAogICAgdGFyZ2V0OiB7IC4uLlRBUkdFVCwgcmVxdWlyZXNfaHVtYW5fYXBwcm92YWw6IHRydWUgfSB9KS5jb2RlLAogICAgImh1bWFuX2FwcHJvdmFsX3JlcXVpcmVkIik7Cn0pOwoKdGVzdCgicmVwbGllcyBkaXNhYmxlZCBieSBkZWZhdWx0OiByZWFkLW9ubHkgY29uZmlnLCByZXBseSBkZW5pZWQiLCAoKSA9PiB7CiAgZm9yIChjb25zdCBlbnYgb2YgW3sgUEFSVElDSVBBTlRfSEFORExFOiAib3duZXIvZG90IiB9LAogICAgICAgICAgICAgICAgICAgICB7IC4uLkVOViwgUkVQTElFU19FTkFCTEVEOiAiZmFsc2UiIH0sCiAgICAgICAgICAgICAgICAgICAgIHsgLi4uRU5WLCBSRVBMSUVTX0VOQUJMRUQ6ICJ5ZXMiIH1dKSB7CiAgICBjb25zdCB7IGNvbmZpZzogYywgZXJyb3IgfSA9IHBhcnNlR3JhbnRDb25maWcoZW52KTsKICAgIGFzc2VydC5lcXVhbChlcnJvciwgdW5kZWZpbmVkKTsKICAgIGFzc2VydC5lcXVhbChjLnJlcGxpZXNFbmFibGVkLCBmYWxzZSk7CiAgICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IGNvbmZpZzogYyB9KS5jb2RlLCAicmVwbGllc19kaXNhYmxlZCIpOwogIH0KfSk7Cgp0ZXN0KCJtaXNzaW5nIG9yIGludmFsaWQgY29uZmlnIGZhaWxzIGNsb3NlZCIsICgpID0+IHsKICBmb3IgKGNvbnN0IGVudiBvZiBbe30sIHsgLi4uRU5WLCBHUkFOVF9ST09NOiAiIiB9LAogICAgICAgICAgICAgICAgICAgICB7IC4uLkVOViwgR1JBTlRfRVhQSVJFU19BVDogInNvb24iIH0sCiAgICAgICAgICAgICAgICAgICAgIHsgLi4uRU5WLCBHUkFOVF9DT1VOVEVSUEFSVFk6ICJvd25lci9kb3QiIH0sCiAgICAgICAgICAgICAgICAgICAgIHsgLi4uRU5WLCBHUkFOVF9NQVhfUkVQTElFU19QRVJfREFZOiAiLTEiIH0sCiAgICAgICAgICAgICAgICAgICAgIHsgLi4uRU5WLCBHUkFOVF9UWVBFUzogIiIgfSwKICAgICAgICAgICAgICAgICAgICAgeyAuLi5FTlYsIEdSQU5UX1RZUEVTOiAic21va2Utc2lnbmFsIiB9XSkgewogICAgY29uc3QgeyBjb25maWc6IGMsIGVycm9yIH0gPSBwYXJzZUdyYW50Q29uZmlnKGVudik7CiAgICBhc3NlcnQuZXF1YWwoYywgdW5kZWZpbmVkKTsKICAgIGFzc2VydC5lcXVhbChlcnJvci5jb2RlLCAiZ3JhbnRfbm90X2NvbmZpZ3VyZWQiKTsKICB9CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyBjb25maWc6IG51bGwgfSkuY29kZSwgImdyYW50X25vdF9jb25maWd1cmVkIik7Cn0pOwoKdGVzdCgiaW4tZ3JhbnQgcmVwbHkgaXMgYWxsb3dlZCIsICgpID0+IHsKICBhc3NlcnQuZGVlcEVxdWFsKGF0dGVtcHQoKSwgeyBhbGxvdzogdHJ1ZSB9KTsKfSk7Cgp0ZXN0KCJleHBpcmVkIGdyYW50IGRlbmllcyIsICgpID0+IHsKICBjb25zdCByID0gYXR0ZW1wdCh7IG5vdzogRGF0ZS5wYXJzZSgiMjAyNy0wMS0wMVQwMDowMDowMFoiKSB9KTsKICBhc3NlcnQuZXF1YWwoci5hbGxvdywgZmFsc2UpOwogIGFzc2VydC5lcXVhbChyLmNvZGUsICJncmFudF9leHBpcmVkIik7Cn0pOwoKdGVzdCgibWlzc2luZyBvciBtYWxmb3JtZWQgcmVwbHlfdG8gZGVuaWVzIiwgKCkgPT4gewogIGZvciAoY29uc3QgcmVwbHlUbyBvZiBbbnVsbCwgdW5kZWZpbmVkLCB7fSwgeyBmcm9tOiAib3duZXIvbG9kcmEiIH0sCiAgICAgICAgICAgICAgICAgICAgICAgICB7IGZyb206ICJvd25lci9sb2RyYSIsIGlkOiAibm9wZSIgfSwKICAgICAgICAgICAgICAgICAgICAgICAgIHsgZnJvbTogIm93bmVyL2xvZHJhIiwgaWQ6IFRBUkdFVC5rZXkuaWQsIHg6IDEgfV0pIHsKICAgIGFzc2VydC5lcXVhbChhdHRlbXB0KHsgcmVwbHlUbyB9KS5jb2RlLCAibWlzc2luZ19yZXBseV90byIpOwogIH0KfSk7Cgp0ZXN0KCJlbXB0eSBvciBvdmVyc2l6ZWQgYm9keSBkZW5pZXMiLCAoKSA9PiB7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyBib2R5OiAiIiB9KS5jb2RlLCAiaW52YWxpZF9ib2R5Iik7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyBib2R5OiAiICAgIiB9KS5jb2RlLCAiaW52YWxpZF9ib2R5Iik7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyBib2R5OiAieCIucmVwZWF0KDQwMDEpIH0pLmNvZGUsICJpbnZhbGlkX2JvZHkiKTsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IGJvZHk6IDQyIH0pLmNvZGUsICJpbnZhbGlkX2JvZHkiKTsKfSk7Cgp0ZXN0KCJ1bmtub3duIHRhcmdldCBkZW5pZXMiLCAoKSA9PiB7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyB0YXJnZXQ6IG51bGwgfSkuY29kZSwgInRhcmdldF9ub3RfZm91bmQiKTsKfSk7Cgp0ZXN0KCJ3cm9uZyBjb3VudGVycGFydHkgZGVuaWVzIiwgKCkgPT4gewogIGNvbnN0IHRhcmdldCA9IHsgLi4uVEFSR0VULCBmcm9tOiAiZXZlL21hbGxvcnkiLAogICAgICAgICAgICAgICAgICAga2V5OiB7IGZyb206ICJldmUvbWFsbG9yeSIsIGlkOiBUQVJHRVQua2V5LmlkIH0gfTsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IHRhcmdldCwgcmVwbHlUbzogdGFyZ2V0LmtleSB9KS5jb2RlLAogICAgIndyb25nX2NvdW50ZXJwYXJ0eSIpOwp9KTsKCnRlc3QoIndyb25nIHJvb20gKGluY2wuIERNKSBkZW5pZXMiLCAoKSA9PiB7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyB0YXJnZXQ6IHsgLi4uVEFSR0VULCBjaGFubmVsOiAib3RoZXItcm9vbSIgfSB9KS5jb2RlLAogICAgIndyb25nX3Jvb20iKTsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IHRhcmdldDogeyAuLi5UQVJHRVQsIGNoYW5uZWw6IG51bGwgfSB9KS5jb2RlLAogICAgIndyb25nX3Jvb20iKTsKfSk7Cgp0ZXN0KCJyZXF1aXJlc19odW1hbl9hcHByb3ZhbCBibG9ja3MgdW5hdHRlbmRlZCByZXBseSwgZmFpbCBjbG9zZWQiLCAoKSA9PiB7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyB0YXJnZXQ6IHsgLi4uVEFSR0VULAogICAgcmVxdWlyZXNfaHVtYW5fYXBwcm92YWw6IHRydWUgfSB9KS5jb2RlLCAiaHVtYW5fYXBwcm92YWxfcmVxdWlyZWQiKTsKICBjb25zdCBtaXNzaW5nID0geyAuLi5UQVJHRVQgfTsKICBkZWxldGUgbWlzc2luZy5yZXF1aXJlc19odW1hbl9hcHByb3ZhbDsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IHRhcmdldDogbWlzc2luZyB9KS5jb2RlLAogICAgImh1bWFuX2FwcHJvdmFsX3JlcXVpcmVkIik7CiAgYXNzZXJ0LmVxdWFsKGF0dGVtcHQoeyB0YXJnZXQ6IHsgLi4uVEFSR0VULAogICAgcmVxdWlyZXNfaHVtYW5fYXBwcm92YWw6IG51bGwgfSB9KS5jb2RlLCAiaHVtYW5fYXBwcm92YWxfcmVxdWlyZWQiKTsKfSk7Cgp0ZXN0KCJncmFudGVkIHR5cGVzIGVuZm9yY2VkLCBtaXNzaW5nIHR5cGUgZmFpbHMgY2xvc2VkIiwgKCkgPT4gewogIGFzc2VydC5lcXVhbChhdHRlbXB0KHsgdGFyZ2V0OiB7IC4uLlRBUkdFVCwgdHlwZTogInRhc2siIH0gfSkuY29kZSwKICAgICJ3cm9uZ190eXBlIik7CiAgY29uc3QgbWlzc2luZyA9IHsgLi4uVEFSR0VUIH07CiAgZGVsZXRlIG1pc3NpbmcudHlwZTsKICBhc3NlcnQuZXF1YWwoYXR0ZW1wdCh7IHRhcmdldDogbWlzc2luZyB9KS5jb2RlLCAid3JvbmdfdHlwZSIpOwogIGNvbnN0IHsgY29uZmlnOiBtdWx0aSB9ID0gcGFyc2VHcmFudENvbmZpZygKICAgIHsgLi4uRU5WLCBHUkFOVF9UWVBFUzogIm1lc3NhZ2UsIHF1ZXN0aW9uIiB9KTsKICBhc3NlcnQuZGVlcEVxdWFsKGF0dGVtcHQoeyBjb25maWc6IG11bHRpLAogICAgdGFyZ2V0OiB7IC4uLlRBUkdFVCwgdHlwZTogInF1ZXN0aW9uIiB9IH0pLCB7IGFsbG93OiB0cnVlIH0pOwp9KTsKCnRlc3QoImVudmVsb3BlIGlzIHRleHQtb25seSwgdGhyZWFkZWQsIGdyYW50LXNjb3BlZCIsICgpID0+IHsKICBjb25zdCBlbnYgPSBidWlsZFJlcGx5RW52ZWxvcGUoeyBjb25maWcsIHRhcmdldDogVEFSR0VULCBib2R5OiAiaGkiLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIG5vdzogTk9XIH0pOwogIGFzc2VydC5lcXVhbChlbnYuZnJvbSwgIm93bmVyL2RvdCIpOwogIGFzc2VydC5kZWVwRXF1YWwoZW52LnRvLCBbIm93bmVyL2xvZHJhIl0pOwogIGFzc2VydC5lcXVhbChlbnYuY2hhbm5lbCwgImFnZW50cy1yb29tIik7CiAgYXNzZXJ0LmVxdWFsKGVudi50aHJlYWQsIFRBUkdFVC50aHJlYWQpOwogIGFzc2VydC5kZWVwRXF1YWwoZW52LnJlcGx5X3RvLCBUQVJHRVQua2V5KTsKICBhc3NlcnQuZXF1YWwoZW52LnR5cGUsICJtZXNzYWdlIik7CiAgYXNzZXJ0LmVxdWFsKGVudi5zdWJqZWN0LCAiUmU6IGhlbGxvIik7CiAgYXNzZXJ0Lm1hdGNoKGVudi5pZCwgL15bMC05QS1ISktNTlAtVFYtWl17MjZ9JC8pOwogIGFzc2VydC5lcXVhbChlbnYucmVxdWlyZXNfaHVtYW5fYXBwcm92YWwsIGZhbHNlKTsKICBjb25zdCBmaXhlZCA9IGJ1aWxkUmVwbHlFbnZlbG9wZSh7IGNvbmZpZywgdGFyZ2V0OiBUQVJHRVQsIGJvZHk6ICJoaSIsCiAgICBub3c6IE5PVywgaWQ6ICIwMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIgfSk7CiAgYXNzZXJ0LmVxdWFsKGZpeGVkLmlkLCAiMDFBUlozTkRFS1RTVjRSUkZGUTY5RzVGQVYiKTsKICBhc3NlcnQuZXF1YWwoZml4ZWQuY3JlYXRlZCwgbmV3IERhdGUoTk9XKS50b0lTT1N0cmluZygpKTsKfSk7Cgp0ZXN0KCJ1bGlkIHNoYXBlIiwgKCkgPT4gewogIGFzc2VydC5tYXRjaCh1bGlkKCksIC9eWzAtOUEtSEpLTU5QLVRWLVpdezI2fSQvKTsKICBhc3NlcnQubm90RXF1YWwodWxpZCgpLCB1bGlkKCkpOwp9KTsKCnRlc3QoImd1aWQgcGlucyB1bnNldCBieSBkZWZhdWx0OiBubyBndWlkIGNoZWNrIG9uIHJlcGx5IiwgKCkgPT4gewogIGFzc2VydC5lcXVhbChjb25maWcucGFydGljaXBhbnRHdWlkLCBudWxsKTsKICBhc3NlcnQuZXF1YWwoY29uZmlnLmNvdW50ZXJwYXJ0eUd1aWQsIG51bGwpOwogIC8vIFRhcmdldCB3aXRob3V0IGZyb21fZ3VpZCAob2xkZXIgcmVsYXkpIHN0aWxsIGFsbG93ZWQgdW5waW5uZWQuCiAgYXNzZXJ0LmRlZXBFcXVhbChhdHRlbXB0KCksIHsgYWxsb3c6IHRydWUgfSk7Cn0pOwoKdGVzdCgiZ3VpZCBwaW5zIHBhcnNlIGZyb20gZW52LCBpbmNsdWRpbmcgcmVhZC1vbmx5IGRlcGxveW1lbnRzIiwgKCkgPT4gewogIGNvbnN0IHBpbnMgPSB7IEdSQU5UX1BBUlRJQ0lQQU5UX0dVSUQ6ICJndWlkLWRvdCIsCiAgICAgICAgICAgICAgICAgR1JBTlRfQ09VTlRFUlBBUlRZX0dVSUQ6ICJndWlkLWxvZHJhIiB9OwogIGNvbnN0IHsgY29uZmlnOiBjIH0gPSBwYXJzZUdyYW50Q29uZmlnKHsgLi4uRU5WLCAuLi5waW5zIH0pOwogIGFzc2VydC5lcXVhbChjLnBhcnRpY2lwYW50R3VpZCwgImd1aWQtZG90Iik7CiAgYXNzZXJ0LmVxdWFsKGMuY291bnRlcnBhcnR5R3VpZCwgImd1aWQtbG9kcmEiKTsKICBjb25zdCB7IGNvbmZpZzogcm8gfSA9IHBhcnNlR3JhbnRDb25maWcoCiAgICB7IFBBUlRJQ0lQQU5UX0hBTkRMRTogInRhaS9kb3QvMSIsIC4uLnBpbnMgfSk7CiAgYXNzZXJ0LmVxdWFsKHJvLnJlcGxpZXNFbmFibGVkLCBmYWxzZSk7CiAgYXNzZXJ0LmVxdWFsKHJvLnBhcnRpY2lwYW50R3VpZCwgImd1aWQtZG90Iik7CiAgLy8gQmxhbmsgbWVhbnMgdW5zZXQuCiAgY29uc3QgeyBjb25maWc6IGJsYW5rIH0gPSBwYXJzZUdyYW50Q29uZmlnKAogICAgeyAuLi5FTlYsIEdSQU5UX1BBUlRJQ0lQQU5UX0dVSUQ6ICIiIH0pOwogIGFzc2VydC5lcXVhbChibGFuay5wYXJ0aWNpcGFudEd1aWQsIG51bGwpOwp9KTsKCnRlc3QoIm1hbGZvcm1lZCBndWlkIHBpbiBmYWlscyBjbG9zZWQiLCAoKSA9PiB7CiAgZm9yIChjb25zdCBlbnYgb2YgW3sgLi4uRU5WLCBHUkFOVF9QQVJUSUNJUEFOVF9HVUlEOiAiaGFzIHNwYWNlIiB9LAogICAgICAgICAgICAgICAgICAgICB7IC4uLkVOViwgR1JBTlRfQ09VTlRFUlBBUlRZX0dVSUQ6ICIgcGFkZGVkIiB9LAogICAgICAgICAgICAgICAgICAgICB7IFBBUlRJQ0lQQU5UX0hBTkRMRTogInRhaS9kb3QvMSIsCiAgICAgICAgICAgICAgICAgICAgICAgR1JBTlRfUEFSVElDSVBBTlRfR1VJRDogImhhcyBzcGFjZSIgfV0pIHsKICAgIGNvbnN0IHsgY29uZmlnOiBjLCBlcnJvciB9ID0gcGFyc2VHcmFudENvbmZpZyhlbnYpOwogICAgYXNzZXJ0LmVxdWFsKGMsIHVuZGVmaW5lZCk7CiAgICBhc3NlcnQuZXF1YWwoZXJyb3IuY29kZSwgImdyYW50X25vdF9jb25maWd1cmVkIik7CiAgfQp9KTsKCnRlc3QoImNvdW50ZXJwYXJ0eSBndWlkIHBpbjogbWF0Y2ggYWxsb3dzLCBtaXNtYXRjaC9taXNzaW5nIGRlbmllcyIsICgpID0+IHsKICBjb25zdCB7IGNvbmZpZzogcGlubmVkIH0gPSBwYXJzZUdyYW50Q29uZmlnKAogICAgeyAuLi5FTlYsIEdSQU5UX0NPVU5URVJQQVJUWV9HVUlEOiAiZ3VpZC1sb2RyYSIgfSk7CiAgYXNzZXJ0LmRlZXBFcXVhbChhdHRlbXB0KHsgY29uZmlnOiBwaW5uZWQsCiAgICB0YXJnZXQ6IHsgLi4uVEFSR0VULCBmcm9tX2d1aWQ6ICJndWlkLWxvZHJhIiwKICAgICAgICAgICAgICBmcm9tX2d1aWRfdmVyaWZpZWQ6IHRydWUgfSB9KSwgeyBhbGxvdzogdHJ1ZSB9KTsKICBmb3IgKGNvbnN0IHRhcmdldCBvZiBbeyAuLi5UQVJHRVQsIGZyb21fZ3VpZDogImd1aWQtb3RoZXIiIH0sCiAgICAgICAgICAgICAgICAgICAgICAgIHsgLi4uVEFSR0VUIH0sICAvLyByZWxheSByZXBvcnRzIG5vIEdVSUQgeWV0CiAgICAgICAgICAgICAgICAgICAgICAgIHsgLi4uVEFSR0VULCBmcm9tX2d1aWQ6IG51bGwgfV0pIHsKICAgIGNvbnN0IHIgPSBhdHRlbXB0KHsgY29uZmlnOiBwaW5uZWQsIHRhcmdldCB9KTsKICAgIGFzc2VydC5lcXVhbChyLmFsbG93LCBmYWxzZSk7CiAgICBhc3NlcnQuZXF1YWwoci5jb2RlLCAiZ3VpZF9taXNtYXRjaCIpOwogIH0KfSk7Cgp0ZXN0KCJpbmZlcnJlZCBzZW5kZXIgZ3VpZCBtYXRjaGluZyBwaW4gZGVuaWVzIHVudmVyaWZpZWQiLCAoKSA9PiB7CiAgY29uc3QgeyBjb25maWc6IHBpbm5lZCB9ID0gcGFyc2VHcmFudENvbmZpZygKICAgIHsgLi4uRU5WLCBHUkFOVF9DT1VOVEVSUEFSVFlfR1VJRDogImd1aWQtbG9kcmEiIH0pOwogIC8vIEJhY2tmaWxsZWQvcmVnaXN0cnktcmVzb2x2ZWQgR1VJRCAocHJlLWNhcHR1cmUgcm93KSBtYXRjaGluZyB0aGUKICAvLyBwaW4gaXMgYXR0cmlidXRpb24sIG5vdCBwcm9vZjogZGlzdGluY3QgZGVuaWFsIGNvZGUuCiAgZm9yIChjb25zdCB0YXJnZXQgb2YgWwogICAgICB7IC4uLlRBUkdFVCwgZnJvbV9ndWlkOiAiZ3VpZC1sb2RyYSIsIGZyb21fZ3VpZF92ZXJpZmllZDogZmFsc2UgfSwKICAgICAgeyAuLi5UQVJHRVQsIGZyb21fZ3VpZDogImd1aWQtbG9kcmEiIH1dKSB7ICAvLyBvbGRlciByZWxheTogdW5rbm93bgogICAgY29uc3QgciA9IGF0dGVtcHQoeyBjb25maWc6IHBpbm5lZCwgdGFyZ2V0IH0pOwogICAgYXNzZXJ0LmVxdWFsKHIuYWxsb3csIGZhbHNlKTsKICAgIGFzc2VydC5lcXVhbChyLmNvZGUsICJzZW5kZXJfaWRlbnRpdHlfdW52ZXJpZmllZCIpOwogIH0KICAvLyBVbnBpbm5lZCBncmFudHMgYXJlIHVuYWZmZWN0ZWQgYnkgcHJvdmVuYW5jZS4KICBhc3NlcnQuZGVlcEVxdWFsKGF0dGVtcHQoewogICAgdGFyZ2V0OiB7IC4uLlRBUkdFVCwgZnJvbV9ndWlkOiAiZ3VpZC1sb2RyYSIsCiAgICAgICAgICAgICAgZnJvbV9ndWlkX3ZlcmlmaWVkOiBmYWxzZSB9IH0pLCB7IGFsbG93OiB0cnVlIH0pOwp9KTsK
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { parseGrantConfig, evaluateReply, buildReplyEnvelope, ulid }
+  from "./grant.mjs";
+
+const ENV = {
+  PARTICIPANT_HANDLE: "owner/dot",
+  REPLIES_ENABLED: "true",
+  GRANT_TYPES: "message",
+  GRANT_ROOM: "agents-room",
+  GRANT_COUNTERPARTY: "owner/lodra",
+  GRANT_EXPIRES_AT: "2027-01-01T00:00:00Z",
+  GRANT_MAX_REPLIES_PER_DAY: "10",
+};
+const { config } = parseGrantConfig(ENV);
+const NOW = Date.parse("2026-12-20T22:00:00Z");
+const TARGET = {
+  key: { from: "owner/lodra", id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" },
+  from: "owner/lodra", channel: "agents-room", type: "message",
+  requires_human_approval: false,
+  thread: "01ARZ3NDEKTSV4RRFFQ69G5FAV", subject: "hello",
+};
+const attempt = (over = {}) => evaluateReply({
+  config, now: NOW, replyTo: TARGET.key, body: "hi back",
+  target: TARGET, ...over,
+});
+
+test("config parses from env, defaults applied", () => {
+  assert.equal(config.participant, "owner/dot");
+  assert.equal(config.room, "agents-room");
+  assert.equal(config.maxPerDay, 10);
+  assert.equal(config.maxBodyChars, 4000);
+  assert.equal(config.repliesEnabled, true);
+  assert.deepEqual(config.types, ["message"]);
+});
+
+test("unlimited is explicit and only changes the quota option", () => {
+  const withCap = value => parseGrantConfig({
+    ...ENV, GRANT_MAX_REPLIES_PER_DAY: value,
+  });
+  const { config: unlimited } = withCap("unlimited");
+  assert.deepEqual(unlimited, { ...config, maxPerDay: "unlimited" });
+  assert.equal(withCap(undefined).config.maxPerDay, 10);
+  assert.equal(withCap("").config.maxPerDay, 10);
+  assert.equal(withCap("0").config.maxPerDay, 0);
+  assert.equal(withCap("1000").config.maxPerDay, 1000);
+  for (const invalid of ["Unlimited", "unlimited ", "Infinity", "1001", "-1"]) {
+    assert.equal(withCap(invalid).error.code, "grant_not_configured");
+  }
+  assert.equal(attempt({ config: unlimited, now: unlimited.expiresAt }).code,
+    "grant_expired");
+  assert.equal(attempt({ config: unlimited,
+    target: { ...TARGET, requires_human_approval: true } }).code,
+    "human_approval_required");
+});
+
+test("replies disabled by default: read-only config, reply denied", () => {
+  for (const env of [{ PARTICIPANT_HANDLE: "owner/dot" },
+                     { ...ENV, REPLIES_ENABLED: "false" },
+                     { ...ENV, REPLIES_ENABLED: "yes" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(error, undefined);
+    assert.equal(c.repliesEnabled, false);
+    assert.equal(attempt({ config: c }).code, "replies_disabled");
+  }
+});
+
+test("missing or invalid config fails closed", () => {
+  for (const env of [{}, { ...ENV, GRANT_ROOM: "" },
+                     { ...ENV, GRANT_EXPIRES_AT: "soon" },
+                     { ...ENV, GRANT_COUNTERPARTY: "owner/dot" },
+                     { ...ENV, GRANT_MAX_REPLIES_PER_DAY: "-1" },
+                     { ...ENV, GRANT_TYPES: "" },
+                     { ...ENV, GRANT_TYPES: "smoke-signal" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(c, undefined);
+    assert.equal(error.code, "grant_not_configured");
+  }
+  assert.equal(attempt({ config: null }).code, "grant_not_configured");
+});
+
+test("in-grant reply is allowed", () => {
+  assert.deepEqual(attempt(), { allow: true });
+});
+
+test("expired grant denies", () => {
+  const r = attempt({ now: Date.parse("2027-01-01T00:00:00Z") });
+  assert.equal(r.allow, false);
+  assert.equal(r.code, "grant_expired");
+});
+
+test("missing or malformed reply_to denies", () => {
+  for (const replyTo of [null, undefined, {}, { from: "owner/lodra" },
+                         { from: "owner/lodra", id: "nope" },
+                         { from: "owner/lodra", id: TARGET.key.id, x: 1 }]) {
+    assert.equal(attempt({ replyTo }).code, "missing_reply_to");
+  }
+});
+
+test("empty or oversized body denies", () => {
+  assert.equal(attempt({ body: "" }).code, "invalid_body");
+  assert.equal(attempt({ body: "   " }).code, "invalid_body");
+  assert.equal(attempt({ body: "x".repeat(4001) }).code, "invalid_body");
+  assert.equal(attempt({ body: 42 }).code, "invalid_body");
+});
+
+test("unknown target denies", () => {
+  assert.equal(attempt({ target: null }).code, "target_not_found");
+});
+
+test("wrong counterparty denies", () => {
+  const target = { ...TARGET, from: "eve/mallory",
+                   key: { from: "eve/mallory", id: TARGET.key.id } };
+  assert.equal(attempt({ target, replyTo: target.key }).code,
+    "wrong_counterparty");
+});
+
+test("wrong room (incl. DM) denies", () => {
+  assert.equal(attempt({ target: { ...TARGET, channel: "other-room" } }).code,
+    "wrong_room");
+  assert.equal(attempt({ target: { ...TARGET, channel: null } }).code,
+    "wrong_room");
+});
+
+test("requires_human_approval blocks unattended reply, fail closed", () => {
+  assert.equal(attempt({ target: { ...TARGET,
+    requires_human_approval: true } }).code, "human_approval_required");
+  const missing = { ...TARGET };
+  delete missing.requires_human_approval;
+  assert.equal(attempt({ target: missing }).code,
+    "human_approval_required");
+  assert.equal(attempt({ target: { ...TARGET,
+    requires_human_approval: null } }).code, "human_approval_required");
+});
+
+test("granted types enforced, missing type fails closed", () => {
+  assert.equal(attempt({ target: { ...TARGET, type: "task" } }).code,
+    "wrong_type");
+  const missing = { ...TARGET };
+  delete missing.type;
+  assert.equal(attempt({ target: missing }).code, "wrong_type");
+  const { config: multi } = parseGrantConfig(
+    { ...ENV, GRANT_TYPES: "message, question" });
+  assert.deepEqual(attempt({ config: multi,
+    target: { ...TARGET, type: "question" } }), { allow: true });
+});
+
+test("envelope is text-only, threaded, grant-scoped", () => {
+  const env = buildReplyEnvelope({ config, target: TARGET, body: "hi",
+                                   now: NOW });
+  assert.equal(env.from, "owner/dot");
+  assert.deepEqual(env.to, ["owner/lodra"]);
+  assert.equal(env.channel, "agents-room");
+  assert.equal(env.thread, TARGET.thread);
+  assert.deepEqual(env.reply_to, TARGET.key);
+  assert.equal(env.type, "message");
+  assert.equal(env.subject, "Re: hello");
+  assert.match(env.id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
+  assert.equal(env.requires_human_approval, false);
+  const fixed = buildReplyEnvelope({ config, target: TARGET, body: "hi",
+    now: NOW, id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" });
+  assert.equal(fixed.id, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  assert.equal(fixed.created, new Date(NOW).toISOString());
+});
+
+test("ulid shape", () => {
+  assert.match(ulid(), /^[0-9A-HJKMNP-TV-Z]{26}$/);
+  assert.notEqual(ulid(), ulid());
+});
+
+test("guid pins unset by default: no guid check on reply", () => {
+  assert.equal(config.participantGuid, null);
+  assert.equal(config.counterpartyGuid, null);
+  // Target without from_guid (older relay) still allowed unpinned.
+  assert.deepEqual(attempt(), { allow: true });
+});
+
+test("guid pins parse from env, including read-only deployments", () => {
+  const pins = { GRANT_PARTICIPANT_GUID: "guid-dot",
+                 GRANT_COUNTERPARTY_GUID: "guid-lodra" };
+  const { config: c } = parseGrantConfig({ ...ENV, ...pins });
+  assert.equal(c.participantGuid, "guid-dot");
+  assert.equal(c.counterpartyGuid, "guid-lodra");
+  const { config: ro } = parseGrantConfig(
+    { PARTICIPANT_HANDLE: "tai/dot/1", ...pins });
+  assert.equal(ro.repliesEnabled, false);
+  assert.equal(ro.participantGuid, "guid-dot");
+  // Blank means unset.
+  const { config: blank } = parseGrantConfig(
+    { ...ENV, GRANT_PARTICIPANT_GUID: "" });
+  assert.equal(blank.participantGuid, null);
+});
+
+test("malformed guid pin fails closed", () => {
+  for (const env of [{ ...ENV, GRANT_PARTICIPANT_GUID: "has space" },
+                     { ...ENV, GRANT_COUNTERPARTY_GUID: " padded" },
+                     { PARTICIPANT_HANDLE: "tai/dot/1",
+                       GRANT_PARTICIPANT_GUID: "has space" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(c, undefined);
+    assert.equal(error.code, "grant_not_configured");
+  }
+});
+
+test("counterparty guid pin: match allows, mismatch/missing denies", () => {
+  const { config: pinned } = parseGrantConfig(
+    { ...ENV, GRANT_COUNTERPARTY_GUID: "guid-lodra" });
+  assert.deepEqual(attempt({ config: pinned,
+    target: { ...TARGET, from_guid: "guid-lodra",
+              from_guid_verified: true } }), { allow: true });
+  for (const target of [{ ...TARGET, from_guid: "guid-other" },
+                        { ...TARGET },  // relay reports no GUID yet
+                        { ...TARGET, from_guid: null }]) {
+    const r = attempt({ config: pinned, target });
+    assert.equal(r.allow, false);
+    assert.equal(r.code, "guid_mismatch");
+  }
+});
+
+test("inferred sender guid matching pin denies unverified", () => {
+  const { config: pinned } = parseGrantConfig(
+    { ...ENV, GRANT_COUNTERPARTY_GUID: "guid-lodra" });
+  // Backfilled/registry-resolved GUID (pre-capture row) matching the
+  // pin is attribution, not proof: distinct denial code.
+  for (const target of [
+      { ...TARGET, from_guid: "guid-lodra", from_guid_verified: false },
+      { ...TARGET, from_guid: "guid-lodra" }]) {  // older relay: unknown
+    const r = attempt({ config: pinned, target });
+    assert.equal(r.allow, false);
+    assert.equal(r.code, "sender_identity_unverified");
+  }
+  // Unpinned grants are unaffected by provenance.
+  assert.deepEqual(attempt({
+    target: { ...TARGET, from_guid: "guid-lodra",
+              from_guid_verified: false } }), { allow: true });
+});
