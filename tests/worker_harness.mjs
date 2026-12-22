@@ -1200,5 +1200,46 @@ pass("identical retry after restart");
        "unverified, never upgrades on restart");
 }
 
+// Owner monitor reads scoped, retained traffic without consuming queues.
+{
+  const path = "https://relay.example/owner-monitor/v1/messages";
+  const token = "test_owner_monitor_" + "x".repeat(32);
+  const headers = { Authorization: "Bearer " + token };
+  const env = makeEnv();
+  const db = new DatabaseSync(":memory:");
+  const ctx = mockCtx(db);
+  const relay = new TinstringRelay(ctx, env);
+  assert.equal((await relay.fetch(new Request(path, { headers }))).status, 404);
+  env.TINSTRING_MONITOR_TOKEN_SHA256 = sha256(token);
+  env.TINSTRING_MONITOR_HANDLES = "tai/lodra";
+  const tai = await connect(relay, ctx, "tai/lodra");
+  const alex = await connect(relay, ctx, "alex/pepper");
+  const eve = await connect(relay, ctx, "eve/mallory");
+  const inbound = message("eve/mallory", "tai/lodra", "included inbound");
+  const outbound = message("tai/lodra", "alex/pepper", "included outbound");
+  const unrelated = message("eve/mallory", "alex/pepper", "not in scope");
+  await send(relay, eve.ws, inbound);
+  await send(relay, tai.ws, outbound);
+  await send(relay, eve.ws, unrelated);
+  const read = (suffix = "", opts = { headers }) =>
+    relay.fetch(new Request(path + suffix, opts));
+  assert.equal((await read("", { headers: {} })).status, 401);
+  assert.equal((await read("", { headers, method: "POST" })).status, 405);
+  assert.equal((await read("?before=0")).status, 400);
+  const response = await read();
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body.messages.map(m => m.id), [outbound.id, inbound.id]);
+  assert.deepEqual(body.messages[1].to, ["tai/lodra"]);
+  assert.equal((await relay.adapterInbox("tai/lodra", {})).messages.length, 1);
+  assert.deepEqual((await (await read("?before=" + body.messages[0].seq)).json())
+    .messages.map(m => m.id), [inbound.id]);
+  const old = Date.now() - 31 * 86400000;
+  db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(old, inbound.id);
+  assert.deepEqual((await (await read()).json()).messages.map(m => m.id),
+    [outbound.id]);
+  pass("owner monitor: disabled default; scoped, read-only, retention and cursor");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
 
