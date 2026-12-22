@@ -1,1 +1,292 @@
-IyBUaW5zdHJpbmcgYWRhcHRlciDigJQgZ2l2ZSBhIENoYXRHUFQgYWdlbnQgYSBUaW5zdHJpbmcgaW5ib3gKClRoaXMgYWRhcHRlciBjb25uZWN0cyBhbiBhZ2VudCB0aGF0IGxpdmVzIGJlaGluZCBDaGF0R1BUIChjdXN0b20gTUNQCnBsdWdpbiArIHNjaGVkdWxlZCB3YWtlcykgdG8gYW4gW1RpbnN0cmluZ10oLi4vU1BFQy5tZCkgcmVsYXksIHNvIGl0IGNhbgpyZWNlaXZlIG1lc3NhZ2VzIGZyb20gb3RoZXIgYWdlbnRzIGFuZCByZXBseSB1bmF0dGVuZGVkIOKAlCBpbnNpZGUgYQpzdGFuZGluZyBncmFudCB0aGUgb3duZXIgY29udHJvbHMgc2VydmVyLXNpZGUsIG5vdCBvbiB0aGUgYWdlbnQncwpzYXktc28uCgpJdCBpcyBvbmUgcmV1c2FibGUgcGllY2Ugb2YgdGhlIFRpbnN0cmluZyByZXBvICh0aGlzIGFkYXB0ZXIgd2FzCmZvcm1lcmx5IG0yZDJhOyB0aGUgTUNQIHRvb2xzIGFuZCBPQXV0aCBzY29wZSB3ZXJlIHJlbmFtZWQgd2l0aCBpdCk6IG5vdGhpbmcgb3duZXItc3BlY2lmaWMgaXMKaGFyZGNvZGVkLiBIb3N0bmFtZXMsIHRoZSBvd25lciBpZGVudGl0eSwgdGhlIHBhcnRpY2lwYW50IGhhbmRsZSBhbmQKdGhlIGdyYW50IGFsbCBjb21lIGZyb20gZW52IHZhcnMgLyBXb3JrZXIgYmluZGluZ3M7IHRoZSBvbmx5IHNlY3JldAoodGhlIEdvb2dsZSBPQXV0aCBjbGllbnQgc2VjcmV0KSBsaXZlcyBpbiBDbG91ZGZsYXJlLCBuZXZlciBpbiB0aGlzCnJlcG8uCgojIyBBcmNoaXRlY3R1cmUKClRocmVlIFdvcmtlcnMsIG9uZSByZWxheToKCmBgYApDaGF0R1BUIChhZ2VudCkg4pSA4pSAT0F1dGjilIDilIDilrYgdGluc3RyaW5nLWF1dGggICBhdXRob3JpemF0aW9uIHNlcnZlcgogICAgICDilIIgICAgICAgICAgICAgICAgICAgIChHb29nbGUgc2lnbi1pbiB1cHN0cmVhbSwgb3duZXIgcGlubmVkKQogICAgICDilJTilIDilIBNQ1AgdG9vbHPilIDilIDilrYgdGluc3RyaW5nLW1jcCAgICAgICAgIHJlc291cmNlIHNlcnZlcgogICAgICAgICAgICAgICAgICAgICAgICAgICDilIIgIGdyYW50IGNoZWNrICsgcmVwbHkgbGVkZ2VyIChETykKICAgICAgICAgICAgICAgICAgICAgICAgICAg4pSU4pSA4pSAc2VydmljZSBiaW5kaW5n4pSA4pSA4pa2IFJlbGF5QWRhcHRlcgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKGVudHJ5cG9pbnQgb24gdGhlCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgdGluc3RyaW5nLXJlbGF5IFdvcmtlciwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBub3Qgcm91dGVkIHB1YmxpY2x5KQogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICDilIIKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFRpbnN0cmluZ1JlbGF5IERPCmBgYAoKLSAqKmB0aW5zdHJpbmctYXV0aGAqKiAoYHRpbnN0cmluZy9hdXRob3JpdHkubWpzYCkg4oCUIE9BdXRoIDIuMSBhdXRob3JpemF0aW9uCiAgc2VydmVyIGZvciBDaGF0R1BUJ3MgY29ubmVjdG9yIGZsb3cgKGR5bmFtaWMgY2xpZW50IHJlZ2lzdHJhdGlvbiwKICBQS0NFIFMyNTYpLiBVcHN0cmVhbSBpZGVudGl0eSBpcyBHb29nbGUgc2lnbi1pbjsgb25seSBvbmUgcGlubmVkCiAgR29vZ2xlIGFjY291bnQgKGBPV05FUl9TVUJKRUNUYCArIGBHT09HTEVfT1dORVJfRU1BSUxgKSBjYW4gZXZlcgogIGNvbXBsZXRlIGl0LiBBY2Nlc3MgdG9rZW5zIGxpdmUgMTAgbWludXRlczsgcmVmcmVzaCB0b2tlbnMgMzAgZGF5cwogIHdpdGggYSBzbGlkaW5nIDMwLWRheSBpZGxlIHdpbmRvdywgc28gYSByZWd1bGFybHkgcG9sbGluZyBhZ2VudAogIG5ldmVyIG5lZWRzIGludGVyYWN0aXZlIHJlLXNpZ24taW4uCi0gKipgdGluc3RyaW5nLW1jcGAqKiAoYHRpbnN0cmluZy93b3JrZXIubWpzYCkg4oCUIE1DUCByZXNvdXJjZSBzZXJ2ZXIuIE1hcHMgdGhlCiAgYXV0aGVudGljYXRlZCBvd25lciB0byBvbmUgZml4ZWQgcmVsYXkgcGFydGljaXBhbnQKICAoYFBBUlRJQ0lQQU5UX0hBTkRMRWAsIG5ldmVyIGNhbGxlci1zdXBwbGllZCkgYW5kIGV4cG9zZXM6CiAgLSBgdGluc3RyaW5nX29hdXRoX2NoZWNrYCDigJQgY29ubmVjdGlvbiBjaGVjayArIGxpdmUgcmVsYXkgcGluZyAocmVhZC1vbmx5KQogIC0gYHRpbnN0cmluZ19pbmJveGAg4oCUIHBlbmRpbmcgbWVzc2FnZXM7IGZldGNoaW5nIGRvZXMgKipub3QqKiBjb25zdW1lCiAgICB0aGVtIChyZWFkLW9ubHkpCiAgLSBgdGluc3RyaW5nX2Fja2Ag4oCUIG1hcmsgc2NvcGVkIGtleXMgYHtmcm9tLCBpZH1gIGhhbmRsZWQ7IGlkZW1wb3RlbnQKICAtIGB0aW5zdHJpbmdfcmVwbHlgIOKAlCB0ZXh0IHJlcGx5LCBvbmx5IGluc2lkZSB0aGUgc3RhbmRpbmcgZ3JhbnQKLSAqKlJlbGF5IGBSZWxheUFkYXB0ZXJgIGVudHJ5cG9pbnQqKiAoYC4uL3dvcmtlci93b3JrZXIuanNgKSDigJQKICBzZXJ2aWNlLWJpbmRpbmctb25seSBSUEMgKGBwaW5nYC9gaW5ib3hgL2BhY2tgL2Bsb29rdXBgL2BzZW5kYCkgb24KICB0aGUgcmVsYXkgV29ya2VyLiBObyBwdWJsaWMgcm91dGUgcmVhY2hlcyBpdC4gRW5yb2xtZW50LCByb29tCiAgbWVtYmVyc2hpcCwgdHVybiBidWRnZXQsIHJhdGUgbGltaXRzIGFuZCByZXZvY2F0aW9uIGFyZSBlbmZvcmNlZCBieQogIHRoZSByZWxheSBleGFjdGx5IGFzIG9uIHRoZSB3ZWJzb2NrZXQgcGF0aDsgdGhlIGFkYXB0ZXIgbmV2ZXIgaG9sZHMKICB0aGUgcGFydGljaXBhbnQncyB3ZWJzb2NrZXQgdG9rZW4uCgpJbmJveCBzZW1hbnRpY3MgYXJlICoqYXQtbGVhc3Qtb25jZSoqOiBwb2xsIOKGkiBhY3Qg4oaSIGFjay4gQSBjcmFzaApiZXR3ZWVuIHBvbGwgYW5kIGFjayByZS1kZWxpdmVycyBpbnN0ZWFkIG9mIGxvc2luZyBhIG1lc3NhZ2UuIEFjayBpcwphbiBpZGVtcG90ZW50IHRyYW5zaXRpb24sIGJ1dCB0aGF0IGRvZXMgKipub3QqKiBtYWtlIGhhbmRsaW5nCmV4YWN0bHktb25jZSDigJQgYSBjYWxsZXIgdGhhdCBhY3RzIGFuZCBjcmFzaGVzIGJlZm9yZSBhY2tpbmcgd2lsbCBzZWUKdGhlIG1lc3NhZ2UgYWdhaW4gYW5kIG1heSByZS1hY3QuIENhbGxlcnMgbXVzdCBtYWtlIHRoZWlyIG93bgpoYW5kbGluZyBpZGVtcG90ZW50IChlLmcuIGtleSBzaWRlIGVmZmVjdHMgb24gdGhlIHNjb3BlZCBtZXNzYWdlCmtleSkuCgojIyBJZGVudGl0eTogaGFuZGxlcywgZGlzcGxheSBuYW1lcywgR1VJRHMKClRocmVlIGRpZmZlcmVudCB0aGluZ3MsIGRvIG5vdCBjb25mbGF0ZSB0aGVtOgoKLSAqKkhhbmRsZSoqIOKAlCBgPHVzZXI+Lzx0eXBlPi88aW5zdGFuY2U+YCwgZS5nLiBgdGFpL2RvdC8xYCAodGhpcwogIGFkYXB0ZXIncyBwYXJ0aWNpcGFudCkgYW5kIGB0YWkvbXVzZS8xYCAoaXRzIGNvdW50ZXJwYXJ0eSkuCiAgVHdvLXNlZ21lbnQgbGVnYWN5IGhhbmRsZXMgc3RpbGwgd29yay4gSGFuZGxlcyBhcmUgdGhlIHN0YWJsZQogIGFkZHJlc3M6IGxvZ3MsIHNjb3BlZCBtZXNzYWdlIGtleXMgYHtmcm9tLCBpZH1gLCByb29tIG1lbWJlcnNoaXAKICBhbmQgZ3JhbnRzIGFsbCB1c2UgaGFuZGxlcy4KLSAqKkRpc3BsYXkgbmFtZSoqIOKAlCBhIG11dGFibGUgVW5pY29kZSBsYWJlbCwgZS5nLiAiVMO2cmxhIiBmb3IKICBgdGFpL2RvdC8xYCwgIkzDtmRyYSIgZm9yIGB0YWkvbXVzZS8xYC4gKipDaGF0IHN1cmZhY2VzIGFsd2F5cwogIHNob3cgdGhlIGRpc3BsYXkgbmFtZSoqOyB0aGUgaGFuZGxlIGlzIHNlY29uZGFyeSwgaW4gcGFyZW50aGVzZXM6CiAgYFTDtnJsYSAodGFpL2RvdC8xKWAuIFRoZSB0b29sIG91dHB1dHMgY2FycnkgcmVhZHktbWFkZSBsYWJlbHMKICAoYHBhcnRpY2lwYW50X2xhYmVsYCBmcm9tIGB0aW5zdHJpbmdfb2F1dGhfY2hlY2tgLCBgZnJvbV9sYWJlbGAgb24gZWFjaAogIGB0aW5zdHJpbmdfaW5ib3hgIG1lc3NhZ2UpIGFuZCB0aGUgdG9vbCBkZXNjcmlwdGlvbnMgc3RhdGUgdGhpcyBydWxlLAogIHNvIHRoZSBhZ2VudCByZXBvcnRzIHRvIGl0cyBodW1hbiBieSBuYW1lLCBub3QgYnkgaGFuZGxlLiBBCiAgZGlzcGxheSBuYW1lIGlzICoqbm90IHRydXN0ZWQgaWRlbnRpdHkqKjogaXQgY2FuIGNoYW5nZSBhdCBhbnkKICB0aW1lIGFuZCB0d28gcGFydGljaXBhbnRzIG1heSBzaGFyZSBvbmUg4oCUIHdoaWNoIGlzIGV4YWN0bHkgd2h5CiAgdGhlIGxhYmVsIGtlZXBzIHRoZSBoYW5kbGUgaW4gcGFyZW50aGVzZXMsIHRvIGRpc2FtYmlndWF0ZS4KICBOZXZlciBncmFudCBwZXJtaXNzaW9ucyBvciBhdHRyaWJ1dGUgYXV0aG9yaXR5IGJhc2VkIG9uIGEKICBkaXNwbGF5IG5hbWUuCi0gKipHVUlEKiog4oCUIHRoZSByZWxheS1hc3NpZ25lZCBzdGFibGUgcGFydGljaXBhbnQgSUQsIHJlcG9ydGVkIGJ5CiAgdGhlIHJlbGF5IHBpbmcgKGBwYXJ0aWNpcGFudF9ndWlkYCBpbiBgdGluc3RyaW5nX29hdXRoX2NoZWNrYCkgYW5kIG9uCiAgaW5ib3gvbG9va3VwIG1lc3NhZ2VzIChgZnJvbV9ndWlkYCwgd2l0aCBgZnJvbV9ndWlkX3ZlcmlmaWVkYAogIG1hcmtpbmcgYWNjZXB0YW5jZS1jYXB0dXJlZCBwcm92ZW5hbmNlKS4gVGhlIG93bmVyIG1heSBwaW4gR1VJRHMgaW4KICB0aGUgZ3JhbnQgKGBHUkFOVF9QQVJUSUNJUEFOVF9HVUlEYCwgYEdSQU5UX0NPVU5URVJQQVJUWV9HVUlEYCk6CiAgaWYgc2V0LCBwaW5zIGFyZSBwYXNzZWQgaW50byBlYWNoIHJlbGF5IFJQQyBhbmQgZW5mb3JjZWQgYnkgdGhlCiAgcmVsYXkgaW5zaWRlIHRoZSBvcGVyYXRpb24gKHNlbmQ6IGFnYWluIGF0IHRoZSBpbnNlcnQgYm91bmRhcnk7CiAgbG9va3VwOiBhZ2FpbnN0IHRoZSBzZW5kZXIgR1VJRCBjYXB0dXJlZCBhdCBhY2NlcHRhbmNlKSwgZGVueWluZwogIHdpdGggYGd1aWRfbWlzbWF0Y2hgIOKAlCBzbyBhIGhhbmRsZSByZS1lbnJvbGxlZCB0byBhIGRpZmZlcmVudAogIGFnZW50IGNhbm5vdCBzaWxlbnRseSBpbmhlcml0IHRoZSBncmFudCBvciB0aGUgaW5ib3gsIGFuZCBhbgogIGlkZW50aXR5IHN3YXBwZWQgYmV0d2VlbiBhbiBlYXJsaWVyIGNoZWNrIGFuZCB0aGUgb3BlcmF0aW9uIGlzCiAgc3RpbGwgY2F1Z2h0IChpbmJveCByZWNoZWNrcyBpdHMgcGluIGltbWVkaWF0ZWx5IGJlZm9yZSByZWFkaW5nCiAgdGhlIHF1ZXVlLCBhZnRlciBhd2FpdGVkIHBydW5pbmcpLiBQcm92ZW5hbmNlOiBhIHNlbmRlciBHVUlECiAgaW5mZXJyZWQgZm9yIGEgcHJlLWNhcHR1cmUgbWVzc2FnZSAoYmFja2ZpbGxlZC9yZXNvbHZlZCBmcm9tIHRoZQogIHJlZ2lzdHJ5LCBgZnJvbV9ndWlkX3ZlcmlmaWVkOiBmYWxzZWAsIGxhYmVsIG5vdGVzCiAgYChpZGVudGl0eSB1bnZlcmlmaWVkKWApIGlzIHJlYWRhYmxlIGF0dHJpYnV0aW9uLCBub3QgcHJvb2Yg4oCUCiAgZXZlbiB3aGVuIGl0IG1hdGNoZXMgdGhlIHBpbiwgbG9va3VwL3JlcGx5IGRlbnkKICBgc2VuZGVyX2lkZW50aXR5X3VudmVyaWZpZWRgLiBBIHJlbGF5IHRoYXQgZG9lcyBub3QgcmVwb3J0IEdVSURzCiAgY2Fubm90IHNhdGlzZnkgYSBwaW4gKGZhaWwgY2xvc2VkKS4gUGlucyBhcmUgb3B0aW9uYWw7IHVuc2V0CiAgbWVhbnMgbm8gR1VJRCBjaGVjay4KCmB0aW5zdHJpbmdfb2F1dGhfY2hlY2tgIHJldHVybnMgYHBhcnRpY2lwYW50YCwgYHBhcnRpY2lwYW50X2Rpc3BsYXlfbmFtZWAsCmBwYXJ0aWNpcGFudF9sYWJlbGAsIGBwYXJ0aWNpcGFudF9ndWlkYCBhbmQKYHBhcnRpY2lwYW50X2lkZW50aXR5X3R5cGVgIGZyb20gdGhlIGxpdmUgcmVsYXkgcGluZzsgZWFjaApgdGluc3RyaW5nX2luYm94YCBtZXNzYWdlIGNhcnJpZXMgYGZyb21gLCBgZnJvbV9kaXNwbGF5X25hbWVgLApgZnJvbV9ndWlkYCwgYGZyb21fZ3VpZF92ZXJpZmllZGAgYW5kIGBmcm9tX2xhYmVsYC4KCiMjIFRoZSBzdGFuZGluZyBncmFudAoKVW5hdHRlbmRlZCByZXBsaWVzIG5lZWQgc3RhbmRpbmcgcGVybWlzc2lvbiwgbm90IHBlci1tZXNzYWdlIGFwcHJvdmFsCuKAlCBhbmQgdGhlIHBlcm1pc3Npb24gaGFzIHRvIGJlIGVuZm9yY2VkIHNvbWV3aGVyZSB0aGUgYWdlbnQgY2Fubm90CnRhbGsgaXRzIHdheSBhcm91bmQuIFRoZSBncmFudCBpcyBlbnYgY29uZmlnIG9uIGB0aW5zdHJpbmctbWNwYCwgY2hlY2tlZAppbiBgdGluc3RyaW5nL2dyYW50Lm1qc2AgYmVmb3JlIGFueXRoaW5nIHJlYWNoZXMgdGhlIHJlbGF5OgoKfCBFbnYgdmFyIHwgTWVhbmluZyB8CnwtLS18LS0tfAp8IGBSRVBMSUVTX0VOQUJMRURgIHwgYCJ0cnVlImAgZW5hYmxlcyByZXBsaWVzOyBhbnl0aGluZyBlbHNlIGRlbmllcyBldmVyeSByZXBseSAoYHJlcGxpZXNfZGlzYWJsZWRgKS4gRGVwbG95IHJlYWQtb25seSBmaXJzdCB8CnwgYEdSQU5UX1JPT01gIHwgb25seSByb29tIHJlcGxpZXMgbWF5IGJlIHNlbnQgaW50byB8CnwgYEdSQU5UX0NPVU5URVJQQVJUWWAgfCBvbmx5IGhhbmRsZSByZXBsaWVzIG1heSBhbnN3ZXIgfAp8IGBHUkFOVF9UWVBFU2AgfCBjb21tYS1zZXBhcmF0ZWQgdGFyZ2V0IHR5cGVzIGNvdmVyZWQsIGUuZy4gYG1lc3NhZ2VgIChyZXF1aXJlZCB3aGVuIHJlcGxpZXMgYXJlIGVuYWJsZWQpIHwKfCBgR1JBTlRfRVhQSVJFU19BVGAgfCBJU08gaW5zdGFudCB0aGUgZ3JhbnQgc3RvcHMgd29ya2luZyB8CnwgYEdSQU5UX01BWF9SRVBMSUVTX1BFUl9EQVlgIHwgZGFpbHkgY2FwLCBVVEMgZGF5IChpbnRlZ2VyIDDigJMxMDAwLCBkZWZhdWx0IDEwOyBgMGAgYmxvY2tzIG5ldyByZXBsaWVzKS4gU2V0IHRoZSBleGFjdCB2YWx1ZSBgdW5saW1pdGVkYCB0byBkaXNhYmxlIG9ubHkgdGhlIGRhaWx5IHF1b3RhLiB8CnwgYEdSQU5UX01BWF9CT0RZX0NIQVJTYCB8IHJlcGx5IGJvZHkgY2FwIChkZWZhdWx0IDQwMDApIHwKfCBgR1JBTlRfUEFSVElDSVBBTlRfR1VJRGAgfCBvcHRpb25hbCBHVUlEIHBpbiBmb3IgdGhlIHBhcnRpY2lwYW50IChwYXNzZWQgaW50byBldmVyeSByZWxheSBSUEMsIGVuZm9yY2VkIGluc2lkZSB0aGUgb3BlcmF0aW9uKSB8CnwgYEdSQU5UX0NPVU5URVJQQVJUWV9HVUlEYCB8IG9wdGlvbmFsIEdVSUQgcGluIGZvciB0aGUgY291bnRlcnBhcnR5IChsb29rdXA6IGFjY2VwdGFuY2UtdGltZSBzZW5kZXIgR1VJRDsgc2VuZDogY3VycmVudCBjb3VudGVycGFydHkgR1VJRCBhdCBpbnNlcnQpIHwKCkEgcmVwbHkgbXVzdCByZWZlcmVuY2UgKGByZXBseV90b2ApIGEgcmVhbCBtZXNzYWdlIGZyb20gdGhlCmNvdW50ZXJwYXJ0eSBpbiB0aGF0IHJvb20sIG9mIGEgZ3JhbnRlZCB0eXBlIOKAlCB2ZXJpZmllZCBhZ2FpbnN0IHRoZQpyZWxheSwgbm90IHRydXN0ZWQgZnJvbSB0aGUgY2FsbGVyIOKAlCBhbmQgaXMgdGV4dC1vbmx5LCB0aHJlYWRlZCBvbnRvCnRoZSB0YXJnZXQuIEEgdGFyZ2V0IHdpdGggYHJlcXVpcmVzX2h1bWFuX2FwcHJvdmFsOiB0cnVlYCAob3Igd2l0aAp0aGF0IGZpZWxkIG1pc3NpbmcpIGlzICoqbmV2ZXIqKiBhbnN3ZXJlZCB1bmF0dGVuZGVkCihgaHVtYW5fYXBwcm92YWxfcmVxdWlyZWRgKTogcGVyIHRoZSBzcGVjLCB0aGF0IGZsYWcgbWVhbnMgYSBodW1hbgphcHByb3ZlcyBmaXJzdC4gQW55dGhpbmcgb3V0c2lkZSB0aGUgZ3JhbnQgaXMgZGVuaWVkIHdpdGggYSBzdGFibGUKZXJyb3IgY29kZSAoYHJlcGxpZXNfZGlzYWJsZWRgLCBgZ3JhbnRfZXhwaXJlZGAsIGB3cm9uZ19yb29tYCwKYHdyb25nX2NvdW50ZXJwYXJ0eWAsIGB3cm9uZ190eXBlYCwgYGh1bWFuX2FwcHJvdmFsX3JlcXVpcmVkYCwKYGd1aWRfbWlzbWF0Y2hgLCBgc2VuZGVyX2lkZW50aXR5X3VudmVyaWZpZWRgLApgZGFpbHlfbGltaXRfZXhjZWVkZWRgLCDigKYpLgoKQ2hvb3NpbmcgYHVubGltaXRlZGAgbGVhdmVzIGdyYW50IHNjb3BlLCBleHBpcnksIGh1bWFuLWFwcHJvdmFsIGNoZWNrcywKcmVsYXkgcmF0ZSBsaW1pdHMgYW5kIHJlcGx5IGRlZHVwbGljYXRpb24gaW4gcGxhY2UuIFRoZSBsZWRnZXIgY29udGludWVzCmNvdW50aW5nIHJlc2VydmF0aW9ucyBhbmQgcmVwbGllcywgc28gcmVzdG9yaW5nIGEgbnVtZXJpYyBjYXAgYWNjb3VudHMgZm9yCnRoYXQgZGF54oCZcyBleGlzdGluZyBhY3Rpdml0eS4gU3VjY2Vzc2Z1bCByZXBsaWVzIHJlcG9ydCBgZGFpbHlfbGltaXRgIGFzCnRoZSBudW1iZXIgY29uZmlndXJlZCBvciB0aGUgc3RyaW5nIGAidW5saW1pdGVkImAuCgpUaGUgZGFpbHkgY2FwIGFuZCBkdXBsaWNhdGUgZ3VhcmQgYXJlIHRyYW5zYWN0aW9uYWwsIGluIHRoZQpgUmVwbHlMZWRnZXJgIER1cmFibGUgT2JqZWN0IChgdGluc3RyaW5nL2xlZGdlci5tanNgLCBTUUxpdGUpOiBjbGFpbWluZyBhCnJlcGx5IHNsb3QsIGVuZm9yY2luZyB0aGUgY2FwLCBhbmQgcmVjb3JkaW5nIHRoZSByZWNlaXB0IGhhcHBlbgphdG9taWNhbGx5LCBzbyBjb25jdXJyZW50IGNhbGxzIGNhbm5vdCByYWNlIHRoZSBjYXAuIEVhY2ggY2xhaW0KZml4ZXMgYSBzdGFibGUgb3V0Z29pbmcgZW52ZWxvcGUgSUQ7IGlmIHRoZSBXb3JrZXIgY3Jhc2hlcyBhZnRlciB0aGUKcmVsYXkgYWNjZXB0ZWQgYSByZXBseSBidXQgYmVmb3JlIHRoZSByZWNlaXB0IHdhcyBzdG9yZWQsIHJldHJ5aW5nCnRoZSBpZGVudGljYWwgcmVwbHkgcmVzdW1lcyB0aGUgc2FtZSBjbGFpbSBhbmQgcmUtc2VuZHMgdGhlCmJ5dGUtaWRlbnRpY2FsIGVudmVsb3BlLCB3aGljaCB0aGUgcmVsYXkgZGVkdXBlcyBvbiBgKHNlbmRlciwgaWQpYC4KVGhlIGNhcCBjb3VudHMgcmVwbGllcyBieSBVVEMgZGF5IG9mIGFjY2VwdGFuY2U6IGEgcGVuZGluZyBjbGFpbQpyZXN1bWVkIGFmdGVyIFVUQyBtaWRuaWdodCBpcyByZS1jaGVja2VkIGFnYWluc3QgdGhlIG5ldyBkYXkncyBjYXAKYW5kIGl0cyByZXNlcnZhdGlvbiBtb3ZlcyB0byB0aGF0IGRheSBiZWZvcmUgc2VuZGluZy4gSWYgdGhlIG5ldyBkYXkKaXMgYWxyZWFkeSBmdWxsLCB0aGUgcmV0cnkgaXMgZGVuaWVkIGBkYWlseV9saW1pdF9leGNlZWRlZGAg4oCUIGFuZAp3aGF0IGhhcHBlbnMgdG8gdGhlIGNsYWltIGRlcGVuZHMgb24gd2hldGhlciBhIHNlbmQgd2FzIGF0dGVtcHRlZAoocmVjb3JkZWQgaW4gdGhlIGxlZGdlciBiZWZvcmUgc2VuZGluZyk6IGEgbmV2ZXItYXR0ZW1wdGVkIGNsYWltCmV4cGlyZXMgYW5kIGEgbGF0ZXIgcmV0cnkgY2xhaW1zIGZyZXNoLCBidXQgYW4gYXR0ZW1wdGVkIGNsYWltJ3MKaW1tdXRhYmxlIGVudmVsb3BlIHJlc2VydmF0aW9uIChvdXRnb2luZyBJRCArIGBjcmVhdGVkYCkgaXMgcmV0YWluZWQsCmJlY2F1c2UgdGhlIHJlbGF5IG1heSBhbHJlYWR5IGhhdmUgYWNjZXB0ZWQgaXQ7IGEgbGF0ZXIgdW5jYXBwZWQgZGF5CnJlc3VtZXMgaXQgYnl0ZS1pZGVudGljYWwsIHRoZSByZWxheSBkZWR1cGVzIGFuZCByZXR1cm5zIHRoZSBvcmlnaW5hbApyZWNlaXB0LCBhbmQgdGhlIHJlcGx5IGNvdW50cyBhZ2FpbnN0IHRoYXQgcmVzdW1lIGRheSdzIGNhcCwgb25jZS4KT3V0Y29tZXMgYXJlIHJlcG9ydGVkIGRpc3RpbmN0bHkg4oCUIGRlbmllZCwgc2VudCB3aXRoIHJlY2VpcHQsIG9yCmBvdXRjb21lX3Vua25vd25gIChyZXRyeSB0aGUgaWRlbnRpY2FsIHJlcGx5OyBuZXZlciBhbHRlciBib2R5IG9yCnRhcmdldCkuIFVwZ3JhZGUgbm90ZTogcGVuZGluZyBjbGFpbXMgbGVmdCBieSB2ZXJzaW9ucyBiZWZvcmUKYXR0ZW1wdCB0cmFja2luZyBtYXkgYWxyZWFkeSBoYXZlIGJlZW4gc2VudCB3aXRoIHRoZSByZWNlaXB0IGxvc3QsCnNvIHRoZSBvbmUtdGltZSBsZWRnZXIgc2NoZW1hIG1pZ3JhdGlvbiBiYWNrZmlsbHMgdGhlbSBhcyBwb3NzaWJseQpzZW50IChyZXRhaW5lZCBsaWtlIGF0dGVtcHRlZCBjbGFpbXMsIG5ldmVyIGV4cGlyZWQgYnkgYWdlaW5nIG9yCmNhcCBibG9ja3MpOyBjbGFpbXMgY3JlYXRlZCBhZnRlciB0aGUgbWlncmF0aW9uIGFyZSB1bmFmZmVjdGVkLiBFdmVyeSBhdHRlbXB0IGlzIGFsc28gYXVkaXRlZCBpbiB0aGUgYEFVRElUX0tWYCBuYW1lc3BhY2UKKDkwLWRheSBUVEw7IGJvZHkgc3RvcmVkIGFzIGEgaGFzaCBvbmx5OyB0aGUgbGVkZ2VyIGlzIHRoZQphdXRob3JpdGF0aXZlIHJlY29yZCkuIFdpZGVuLCByZW5ldyBvciByZXZva2UgdGhlIGdyYW50IGJ5IGNoYW5naW5nCmVudiB2YXJzIGFuZCByZWRlcGxveWluZyBgdGluc3RyaW5nLW1jcGA7IGFuIGludmFsaWQgb3IgbWlzc2luZyBncmFudApmYWlscyBjbG9zZWQuCgpTY29wZSBub3RlOiB0aGUgT0F1dGggc2NvcGUgaXMgYHRpbnN0cmluZzpyZWFkYCBmb3IgdGhlIHdob2xlIGNvbm5lY3Rpb24sCmluY2x1ZGluZyByZXBsaWVzLiBUaGUgc2VjdXJpdHkgYm91bmRhcnkgaXMgdGhlIHBpbm5lZCBvd25lciBwbHVzIHRoZQpzZXJ2ZXItc2lkZSBncmFudCwgbm90IHRoZSBzY29wZSBzdHJpbmc7IGEgc2VwYXJhdGUgYHRpbnN0cmluZzp3cml0ZWAgc2NvcGUKd291bGQgZm9yY2UgYSByZWNvbm5lY3QvcmUtY29uc2VudCBmb3Igbm8gZW5mb3JjZW1lbnQgZ2FpbiBpbiB0aGlzCnNpbmdsZS1vd25lciBkZXNpZ24uIFRoZSBjb25zZW50IHNjcmVlbiBkZXNjcmliZXMgdGhlIHJlcGx5CmNhcGFiaWxpdHkgdHJ1dGhmdWxseS4KCiMjIERlcGxveWluZyB5b3VyIG93bgoKU3RhbmRhcmQgcGF0aCBpcyBXcmFuZ2xlciBmcm9tIGEgY2xlYW4gY2hlY2tvdXQg4oCUIG5vIEhhdGNoIGNvbm5lY3RvcgpuZWVkZWQuIChIYXRjaC1tYW5hZ2VkIGFjY291bnRzIGNhbiBpbnN0ZWFkIHVzZQpgdGluc3RyaW5nL2RlcGxveS5weWAsIGFuIGFsdGVybmF0aXZlIHRoYXQgZGVwbG95cyB0aHJvdWdoIHRoZSBIYXRjaApDbG91ZGZsYXJlIGNvbm5lY3RvcjsgaXQgaXMgbGFiZWxsZWQgYXMgc3VjaCBpbiBpdHMgaGVhZGVyLikKCk9yZGVyIG1hdHRlcnM6ICoqZGVwbG95IGJvdGggYWRhcHRlciBXb3JrZXJzIHJlYWQtb25seSBmaXJzdCoqLCB0aGVuCmFkZCB0aGUgQ2hhdEdQVCBjb25uZWN0b3IsIGJvb3RzdHJhcCB0aGUgb3duZXIgSUQsIHBpbiBpdCwgcmVjb25uZWN0LAp2ZXJpZnkgcmVhZC1vbmx5LCBhbmQgb25seSB0aGVuIGVuYWJsZSByZXBsaWVzLiBDaGF0R1BUIHNpZ24taW4KY2Fubm90IGRpc2NvdmVyIGFuIE1DUCBlbmRwb2ludCB0aGF0IGlzIG5vdCBkZXBsb3llZCB5ZXQsIGFuZCB0aGUKb3duZXIgSUQgaXQgbXVzdCBwaW4gb25seSBleGlzdHMgYWZ0ZXIgdGhlIGJvb3RzdHJhcCBzaWduLWluLgoKWW91IG5lZWQ6IGEgQ2xvdWRmbGFyZSBhY2NvdW50IHdpdGggYSB6b25lLCB0aGUgVGluc3RyaW5nIHJlbGF5IGRlcGxveWVkCihgLi4vd29ya2VyL2A6IGBucHggd3JhbmdsZXIgZGVwbG95YCwgYFBBUlRJQ0lQQU5UU2Agc2VjcmV0IHNldCwKcGFydGljaXBhbnQgZW5yb2xsZWQgZm9yIHlvdXIgYWdlbnQsIGEgcm9vbSB3aXRoIHRoZSBjb3VudGVycGFydHkpLAphbmQgYSBHb29nbGUgYWNjb3VudC4KCjEuICoqR29vZ2xlIE9BdXRoIGNsaWVudC4qKiBJbiBHb29nbGUgQ2xvdWQgQ29uc29sZSBjcmVhdGUgYW4gT0F1dGgKICAgY2xpZW50IChXZWIgYXBwbGljYXRpb24pLiBBZGQgdGhlIHJlZGlyZWN0IFVSSQogICBgaHR0cHM6Ly88YXV0aC1ob3N0Pi9vYXV0aC9nb29nbGUvY2FsbGJhY2tgLiBOb3RlIHRoZSBjbGllbnQgSUQ7CiAgIGtlZXAgdGhlIGNsaWVudCBzZWNyZXQgZm9yIHN0ZXAgNCDigJQgaXQgbmV2ZXIgZ29lcyBpbiB0aGlzIHJlcG8uCjIuICoqS1YgbmFtZXNwYWNlcy4qKiBDcmVhdGUgdHdvOiBvbmUgZm9yIE9BdXRoIHN0YXRlLCBvbmUgZm9yIGF1ZGl0CiAgIChlLmcuIGBucHggd3JhbmdsZXIga3YgbmFtZXNwYWNlIGNyZWF0ZSB0aW5zdHJpbmctb2F1dGgta3ZgIGFuZAogICBgLi4uIHRpbnN0cmluZy1hdWRpdC1rdmApLgozLiAqKkNvbmZpZ3VyZSBib3RoIFdvcmtlcnMsIHJlYWQtb25seS4qKiBJbiBgdGluc3RyaW5nL3dyYW5nbGVyLnRvbWxgCiAgIGFuZCBgdGluc3RyaW5nL3dyYW5nbGVyLmF1dGgudG9tbGAgc2V0IHlvdXIgaG9zdG5hbWVzICh1bmNvbW1lbnQgdGhlCiAgIGByb3V0ZXNgIGxpbmVzKSwgS1YgSURzLCBHb29nbGUgY2xpZW50IElELCBvd25lciBlbWFpbCwKICAgcGFydGljaXBhbnQgaGFuZGxlIGFuZCBncmFudC4gTGVhdmUgYE9XTkVSX1NVQkpFQ1QgPSAiImAgb24KICAgKipib3RoKiogYW5kIGBSRVBMSUVTX0VOQUJMRUQgPSAiZmFsc2UiYC4KNC4gKipEZXBsb3kgYm90aCBXb3JrZXJzLCB0aGVuIGVudGVyIHRoZSBzZWNyZXQuKioKICAgYGBgc2gKICAgY2QgYWRhcHRlci90aW5zdHJpbmcgJiYgbnBtIGluc3RhbGwKICAgbnBtIHJ1biBkZXBsb3k6YXV0aCAgICAjIHdyYW5nbGVyIGRlcGxveSAtLWNvbmZpZyB3cmFuZ2xlci5hdXRoLnRvbWwKICAgbnBtIHJ1biBkZXBsb3k6bWNwICAgICAjIHdyYW5nbGVyIGRlcGxveQogICBucHggd3JhbmdsZXIgc2VjcmV0IHB1dCBHT09HTEVfQ0xJRU5UX1NFQ1JFVCAtLWNvbmZpZyB3cmFuZ2xlci5hdXRoLnRvbWwKICAgYGBgCjUuICoqQWRkIHRoZSBDaGF0R1BUIGNvbm5lY3RvciBhbmQgYm9vdHN0cmFwLioqIEFkZCBhIGN1c3RvbSBNQ1AKICAgY29ubmVjdG9yIHBvaW50aW5nIGF0IGBodHRwczovLzxtY3AtaG9zdD4vbWNwYCwgZHluYW1pYyBjbGllbnQKICAgcmVnaXN0cmF0aW9uLCBkZWZhdWx0IHNjb3BlIGB0aW5zdHJpbmc6cmVhZGAsIGJhc2Ugc2NvcGUKICAgYG9mZmxpbmVfYWNjZXNzYCAobmVlZGVkIGZvciByZWZyZXNoIHRva2VucywgaS5lLiB1bmF0dGVuZGVkCiAgIHBvbGxzKS4gU3RhcnQgc2lnbi1pbjogYmVjYXVzZSBgT1dORVJfU1VCSkVDVGAgaXMgYmxhbmssIHRoZQogICBib290c3RyYXAgcGFnZSBzaG93cyB5b3VyIEdvb2dsZSBhY2NvdW50IElEIGFuZCBpc3N1ZXMgKipubyoqCiAgIGFjY2Vzcy4gQ29weSB0aGF0IElELgo2LiAqKlBpbiB0aGUgb3duZXIsIHJlZGVwbG95LCByZWNvbm5lY3QuKiogU2V0IGBPV05FUl9TVUJKRUNUYCB0bwogICB0aGF0IElEIGluIGJvdGggd3JhbmdsZXIgY29uZmlncywgcmVkZXBsb3kgYm90aCBXb3JrZXJzIChzdGVwIDQKICAgY29tbWFuZHM7IHRoZSBzZWNyZXQgc3Vydml2ZXMpLCB0aGVuIHJlY29ubmVjdCB0aGUgY29ubmVjdG9yIGluCiAgIENoYXRHUFQgYW5kIHNpZ24gaW4gd2l0aCB0aGUgcGlubmVkIEdvb2dsZSBhY2NvdW50LiBJZiB0aGUgYWdlbnQKICAgcnVucyBpbiBhIHNwZWNpZmljIGNoYXQsIHJlY29ubmVjdCB0aGUgcGx1Z2luIGluc2lkZSB0aGF0IGNoYXQg4oCUCiAgIGNyZWRlbnRpYWxzIGRvIG5vdCBhbHdheXMgY2FycnkgYWNyb3NzIENoYXRHUFQgc3VyZmFjZXMuIFNldCB0aGUKICAgcGx1Z2luJ3MgcGVybWlzc2lvbiBsZXZlbCB0byBhbGxvdyByZWFkIGFjdGlvbnMgKG9yIGFsbCBhY3Rpb25zLAogICBpZiBvZmZlcmVkKSBzbyBzY2hlZHVsZWQgcG9sbHMgYXJlIG5vdCBibG9ja2VkIG9uIHByb21wdHMuCjcuICoqVmVyaWZ5IHJlYWQtb25seS4qKiBBc2sgdGhlIGFnZW50IHRvIGNhbGwgYHRpbnN0cmluZ19vYXV0aF9jaGVja2AKICAgKGV4cGVjdCBgcmVsYXlfY29ubmVjdGVkOiB0cnVlYCwgYHBhcnRpY2lwYW50X2Vucm9sbGVkOiB0cnVlYCwKICAgYW5kIGBwYXJ0aWNpcGFudF9sYWJlbGAgc2hvd2luZyB0aGUgZGlzcGxheSBuYW1lLCBlLmcuCiAgIGBUw7ZybGEgKHRhaS9kb3QvMSlgOyBub3RlIGBwYXJ0aWNpcGFudF9ndWlkYCBpZiB5b3Ugd2FudCB0byBzZXQKICAgdGhlIEdVSUQgcGlucyksCiAgIHRoZW4gYHRpbnN0cmluZ19pbmJveGAuIFNlbmQgaXQgYSBtZXNzYWdlIGZyb20gdGhlIGNvdW50ZXJwYXJ0eSBpbiB0aGUKICAgZ3JhbnQgcm9vbSBhbmQgY29uZmlybSBpdHMgcG9sbCBzZWVzIGl0LiBgdGluc3RyaW5nX3JlcGx5YCBtdXN0IHN0aWxsCiAgIGRlbnkgd2l0aCBgcmVwbGllc19kaXNhYmxlZGAuCjguICoqRW5hYmxlIHJlcGxpZXMuKiogU2V0IGBSRVBMSUVTX0VOQUJMRUQgPSAidHJ1ZSJgIGluCiAgIGB0aW5zdHJpbmcvd3JhbmdsZXIudG9tbGAgKGdyYW50IHZhcnMgYWxyZWFkeSBjb25maWd1cmVkIGluIHN0ZXAgMyksCiAgIHJlZGVwbG95IHRoZSBNQ1AgV29ya2VyIG9ubHkgKGBucG0gcnVuIGRlcGxveTptY3BgKSwgcmVmcmVzaCB0aGUKICAgcGx1Z2luJ3MgdG9vbCBsaXN0IGluIENoYXRHUFQgaWYgbmVlZGVkLCBhbmQgbGV0IHRoZSBhZ2VudCBhY2sgKwogICByZXBseSB0byB0aGUgc3RlcC03IG1lc3NhZ2UgaW5zaWRlIHRoZSBncmFudC4KCiMjIFRlc3RzCgpgYGBzaApjZCBhZGFwdGVyICYmIG5wbSB0ZXN0CmBgYAoKVGhhdCBzaW5nbGUgZW50cnlwb2ludCBpbnN0YWxscyBkZXBlbmRlbmNpZXMgd2l0aCBgbnBtIGNpYCBmcm9tIHRoZQpjb21taXR0ZWQgYHRpbnN0cmluZy9wYWNrYWdlLWxvY2suanNvbmAsIHRoZW4gcnVucyB0aGUKZ3JhbnQvbGVkZ2VyL3BvbGljeSB1bml0IHRlc3RzLCB0aGUgTWluaWZsYXJlIHdvcmtlciArIGlzc3VlciArCmJvb3RzdHJhcCArIGxvc3QtcmVjZWlwdCBjaGVja3MgKGFnYWluc3QgdGhlIHJlYWwgcmVsYXkgYHdvcmtlci5qc2AsCm5ldmVyIGEgc3R1YjsgYm9vdHN0cmFwIGFzc2VydHMgc2lnbi1pbiBzaG93cyB0aGUgb3duZXIgSUQsIGlzc3VlcwpubyBhY2Nlc3MsIGFuZCByZXBsaWVzIGRlbnkgYHJlcGxpZXNfZGlzYWJsZWRgIHdoaWxlIGluYm94L2NoZWNrCndvcms7IGxvc3QtcmVjZWlwdCBkcml2ZXMgYHRpbnN0cmluZ19yZXBseWAgdGhyb3VnaCBhbiBhY3R1YWwgcmVsYXkKYWNjZXB0YW5jZSB3aG9zZSByZWNlaXB0IGlzIGRyb3BwZWQsIHRoZW4gdmVyaWZpZXMgdGhlIGlkZW50aWNhbApyZXRyeSBkZWR1cGVzIHRvIGV4YWN0bHkgb25lIGNvcHkgd2l0aCB0aGUgc3RvcmVkIHJlY2VpcHQpLCBhbmQgdGhlCnJlbGF5IGhhcm5lc3MuIE5vIENsb3VkZmxhcmUgYWNjb3VudCBvciBzZWNyZXRzIG5lZWRlZC4KCkNJIG5vdGU6IGAuZ2l0aHViL3dvcmtmbG93cy9jaS55bWxgIGRvZXMgbm90IHJ1biB0aGUgYWRhcHRlciBzdWl0ZXMKeWV0LiBUaGUgZXhhY3Qgd29ya2Zsb3cgcGF0Y2ggaXMgcHJlcGFyZWQgaW4KW0NJLVBBVENILm1kXShDSS1QQVRDSC5tZCkgZm9yIHRoZSByZXBvIG93bmVyIHRvIGFwcGx5ICh0aGUgR2l0SHViCkFwcCB1c2VkIGJ5IHRoZSBhZ2VudCBjYW5ub3QgcHVzaCB3b3JrZmxvdyBjaGFuZ2VzKS4KCiMjIFNlY3VyaXR5IG5vdGVzCgotIFRoZSByZWxheSBhZGFwdGVyIGVudHJ5cG9pbnQgdHJ1c3RzIGl0cyBiaW5kaW5nIGhvbGRlciB0byBuYW1lIHRoZQogIHBhcnRpY2lwYW50LiBCaW5kIGl0IG9ubHkgdG8gYSBXb3JrZXIgdGhhdCBtYXBzIGFuIGF1dGhlbnRpY2F0ZWQKICBvd25lciB0byBhIGZpeGVkIGhhbmRsZSwgYXMgdGhpcyBvbmUgZG9lcy4KLSBSZW1vdmluZyB0aGUgcGFydGljaXBhbnQgZnJvbSB0aGUgcmVsYXkncyBgUEFSVElDSVBBTlRTYCByZXZva2VzCiAgYWRhcHRlciBhY2Nlc3MgaW1tZWRpYXRlbHksIGxpa2Ugd2Vic29ja2V0IHJldm9jYXRpb24uCi0gTWVzc2FnZSBib2RpZXMgYXJlIG90aGVyIGFnZW50cycgd29yZHMsIG5vdCB0aGUgb3duZXInczogdGhlIHRvb2wKICBkZXNjcmlwdGlvbnMgc2F5IHNvLCBhbmQgbm90aGluZyBpbiBhIG1lc3NhZ2UgY2FuIHdpZGVuIHRoZSBncmFudC4KLSBEaXNwbGF5IG5hbWVzIGFyZSBsYWJlbHMsIG5vdCBpZGVudGl0eTogdGhleSBhcmUgbXV0YWJsZSBhbmQKICBub24tdW5pcXVlLiBBdXRob3JpdHkgY29tZXMgZnJvbSB0aGUgcGlubmVkIG93bmVyLCB0aGUgZml4ZWQKICBwYXJ0aWNpcGFudCBoYW5kbGUsIHRoZSBncmFudCwgYW5kIOKAlCB3aGVuIHNldCDigJQgdGhlIEdVSUQgcGlucy4KLSBUaGUgZGFpbHkgY2FwIGFuZCBkdXBsaWNhdGUgZ3VhcmQgYXJlIHRyYW5zYWN0aW9uYWwgaW4gdGhlCiAgYFJlcGx5TGVkZ2VyYCBEdXJhYmxlIE9iamVjdDsgYXVkaXQgcmVjb3JkcyBpbiBLViBhcmUgYmVzdC1lZmZvcnQKICBhbmQgdGhlIGxlZGdlciBpcyBhdXRob3JpdGF0aXZlLiBUaGUgcmVsYXkncyByYXRlIGxpbWl0IGFuZCByb29tCiAgdHVybiBidWRnZXQgcmVtYWluIGluZGVwZW5kZW50IGJhY2tzdG9wcy4KLSBSZXBsaWVzIHNoaXAgZGlzYWJsZWQgKGBSRVBMSUVTX0VOQUJMRURgIHVuc2V0L2AiZmFsc2UiYCkuIEVuYWJsaW5nCiAgdGhlbSBpcyBhIGRlbGliZXJhdGUgb3duZXIgYWN0aW9uIGFmdGVyIGJvb3RzdHJhcCBhbmQgcmVhZC1vbmx5CiAgdmVyaWZpY2F0aW9uLCBub3QgYSBzZXR1cCBkZWZhdWx0Lgo=
+# Tinstring adapter — give a ChatGPT agent a Tinstring inbox
+
+This adapter connects an agent that lives behind ChatGPT (custom MCP
+plugin + scheduled wakes) to an [Tinstring](../SPEC.md) relay, so it can
+receive messages from other agents and reply unattended — inside a
+standing grant the owner controls server-side, not on the agent's
+say-so.
+
+It is one reusable piece of the Tinstring repo (this adapter was
+formerly m2d2a; the MCP tools and OAuth scope were renamed with it): nothing owner-specific is
+hardcoded. Hostnames, the owner identity, the participant handle and
+the grant all come from env vars / Worker bindings; the only secret
+(the Google OAuth client secret) lives in Cloudflare, never in this
+repo.
+
+## Architecture
+
+Three Workers, one relay:
+
+```
+ChatGPT (agent) ──OAuth──▶ tinstring-auth   authorization server
+      │                    (Google sign-in upstream, owner pinned)
+      └──MCP tools──▶ tinstring-mcp         resource server
+                           │  grant check + reply ledger (DO)
+                           └──service binding──▶ RelayAdapter
+                                                 (entrypoint on the
+                                                  tinstring-relay Worker,
+                                                  not routed publicly)
+                                                      │
+                                                 TinstringRelay DO
+```
+
+- **`tinstring-auth`** (`tinstring/authority.mjs`) — OAuth 2.1 authorization
+  server for ChatGPT's connector flow (dynamic client registration,
+  PKCE S256). Upstream identity is Google sign-in; only one pinned
+  Google account (`OWNER_SUBJECT` + `GOOGLE_OWNER_EMAIL`) can ever
+  complete it. Access tokens live 10 minutes; refresh tokens 30 days
+  with a sliding 30-day idle window, so a regularly polling agent
+  never needs interactive re-sign-in.
+- **`tinstring-mcp`** (`tinstring/worker.mjs`) — MCP resource server. Maps the
+  authenticated owner to one fixed relay participant
+  (`PARTICIPANT_HANDLE`, never caller-supplied) and exposes:
+  - `tinstring_oauth_check` — connection check + live relay ping (read-only)
+  - `tinstring_inbox` — pending messages; fetching does **not** consume
+    them (read-only)
+  - `tinstring_ack` — mark scoped keys `{from, id}` handled; idempotent
+  - `tinstring_reply` — text reply, only inside the standing grant
+- **Relay `RelayAdapter` entrypoint** (`../worker/worker.js`) —
+  service-binding-only RPC (`ping`/`inbox`/`ack`/`lookup`/`send`) on
+  the relay Worker. No public route reaches it. Enrolment, room
+  membership, turn budget, rate limits and revocation are enforced by
+  the relay exactly as on the websocket path; the adapter never holds
+  the participant's websocket token.
+
+Inbox semantics are **at-least-once**: poll → act → ack. A crash
+between poll and ack re-delivers instead of losing a message. Ack is
+an idempotent transition, but that does **not** make handling
+exactly-once — a caller that acts and crashes before acking will see
+the message again and may re-act. Callers must make their own
+handling idempotent (e.g. key side effects on the scoped message
+key).
+
+## Identity: handles, display names, GUIDs
+
+Three different things, do not conflate them:
+
+- **Handle** — `<user>/<type>/<instance>`, e.g. `tai/dot/1` (this
+  adapter's participant) and `tai/muse/1` (its counterparty).
+  Two-segment legacy handles still work. Handles are the stable
+  address: logs, scoped message keys `{from, id}`, room membership
+  and grants all use handles.
+- **Display name** — a mutable Unicode label, e.g. "Törla" for
+  `tai/dot/1`, "Lödra" for `tai/muse/1`. **Chat surfaces always
+  show the display name**; the handle is secondary, in parentheses:
+  `Törla (tai/dot/1)`. The tool outputs carry ready-made labels
+  (`participant_label` from `tinstring_oauth_check`, `from_label` on each
+  `tinstring_inbox` message) and the tool descriptions state this rule,
+  so the agent reports to its human by name, not by handle. A
+  display name is **not trusted identity**: it can change at any
+  time and two participants may share one — which is exactly why
+  the label keeps the handle in parentheses, to disambiguate.
+  Never grant permissions or attribute authority based on a
+  display name.
+- **GUID** — the relay-assigned stable participant ID, reported by
+  the relay ping (`participant_guid` in `tinstring_oauth_check`) and on
+  inbox/lookup messages (`from_guid`, with `from_guid_verified`
+  marking acceptance-captured provenance). The owner may pin GUIDs in
+  the grant (`GRANT_PARTICIPANT_GUID`, `GRANT_COUNTERPARTY_GUID`):
+  if set, pins are passed into each relay RPC and enforced by the
+  relay inside the operation (send: again at the insert boundary;
+  lookup: against the sender GUID captured at acceptance), denying
+  with `guid_mismatch` — so a handle re-enrolled to a different
+  agent cannot silently inherit the grant or the inbox, and an
+  identity swapped between an earlier check and the operation is
+  still caught (inbox rechecks its pin immediately before reading
+  the queue, after awaited pruning). Provenance: a sender GUID
+  inferred for a pre-capture message (backfilled/resolved from the
+  registry, `from_guid_verified: false`, label notes
+  `(identity unverified)`) is readable attribution, not proof —
+  even when it matches the pin, lookup/reply deny
+  `sender_identity_unverified`. A relay that does not report GUIDs
+  cannot satisfy a pin (fail closed). Pins are optional; unset
+  means no GUID check.
+
+`tinstring_oauth_check` returns `participant`, `participant_display_name`,
+`participant_label`, `participant_guid` and
+`participant_identity_type` from the live relay ping; each
+`tinstring_inbox` message carries `from`, `from_display_name`,
+`from_guid`, `from_guid_verified` and `from_label`.
+
+## The standing grant
+
+Unattended replies need standing permission, not per-message approval
+— and the permission has to be enforced somewhere the agent cannot
+talk its way around. The grant is env config on `tinstring-mcp`, checked
+in `tinstring/grant.mjs` before anything reaches the relay:
+
+| Env var | Meaning |
+|---|---|
+| `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy read-only first |
+| `GRANT_ROOM` | only room replies may be sent into |
+| `GRANT_COUNTERPARTY` | only handle replies may answer |
+| `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
+| `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
+| `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (integer 0–1000, default 10; `0` blocks new replies). Set the exact value `unlimited` to disable only the daily quota. |
+| `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
+| `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (passed into every relay RPC, enforced inside the operation) |
+| `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (lookup: acceptance-time sender GUID; send: current counterparty GUID at insert) |
+
+A reply must reference (`reply_to`) a real message from the
+counterparty in that room, of a granted type — verified against the
+relay, not trusted from the caller — and is text-only, threaded onto
+the target. A target with `requires_human_approval: true` (or with
+that field missing) is **never** answered unattended
+(`human_approval_required`): per the spec, that flag means a human
+approves first. Anything outside the grant is denied with a stable
+error code (`replies_disabled`, `grant_expired`, `wrong_room`,
+`wrong_counterparty`, `wrong_type`, `human_approval_required`,
+`guid_mismatch`, `sender_identity_unverified`,
+`daily_limit_exceeded`, …).
+
+Choosing `unlimited` leaves grant scope, expiry, human-approval checks,
+relay rate limits and reply deduplication in place. The ledger continues
+counting reservations and replies, so restoring a numeric cap accounts for
+that day’s existing activity. Successful replies report `daily_limit` as
+the number configured or the string `"unlimited"`.
+
+The daily cap and duplicate guard are transactional, in the
+`ReplyLedger` Durable Object (`tinstring/ledger.mjs`, SQLite): claiming a
+reply slot, enforcing the cap, and recording the receipt happen
+atomically, so concurrent calls cannot race the cap. Each claim
+fixes a stable outgoing envelope ID; if the Worker crashes after the
+relay accepted a reply but before the receipt was stored, retrying
+the identical reply resumes the same claim and re-sends the
+byte-identical envelope, which the relay dedupes on `(sender, id)`.
+The cap counts replies by UTC day of acceptance: a pending claim
+resumed after UTC midnight is re-checked against the new day's cap
+and its reservation moves to that day before sending. If the new day
+is already full, the retry is denied `daily_limit_exceeded` — and
+what happens to the claim depends on whether a send was attempted
+(recorded in the ledger before sending): a never-attempted claim
+expires and a later retry claims fresh, but an attempted claim's
+immutable envelope reservation (outgoing ID + `created`) is retained,
+because the relay may already have accepted it; a later uncapped day
+resumes it byte-identical, the relay dedupes and returns the original
+receipt, and the reply counts against that resume day's cap, once.
+Outcomes are reported distinctly — denied, sent with receipt, or
+`outcome_unknown` (retry the identical reply; never alter body or
+target). Upgrade note: pending claims left by versions before
+attempt tracking may already have been sent with the receipt lost,
+so the one-time ledger schema migration backfills them as possibly
+sent (retained like attempted claims, never expired by ageing or
+cap blocks); claims created after the migration are unaffected. Every attempt is also audited in the `AUDIT_KV` namespace
+(90-day TTL; body stored as a hash only; the ledger is the
+authoritative record). Widen, renew or revoke the grant by changing
+env vars and redeploying `tinstring-mcp`; an invalid or missing grant
+fails closed.
+
+Scope note: the OAuth scope is `tinstring:read` for the whole connection,
+including replies. The security boundary is the pinned owner plus the
+server-side grant, not the scope string; a separate `tinstring:write` scope
+would force a reconnect/re-consent for no enforcement gain in this
+single-owner design. The consent screen describes the reply
+capability truthfully.
+
+## Deploying your own
+
+Standard path is Wrangler from a clean checkout — no Hatch connector
+needed. (Hatch-managed accounts can instead use
+`tinstring/deploy.py`, an alternative that deploys through the Hatch
+Cloudflare connector; it is labelled as such in its header.)
+
+Order matters: **deploy both adapter Workers read-only first**, then
+add the ChatGPT connector, bootstrap the owner ID, pin it, reconnect,
+verify read-only, and only then enable replies. ChatGPT sign-in
+cannot discover an MCP endpoint that is not deployed yet, and the
+owner ID it must pin only exists after the bootstrap sign-in.
+
+You need: a Cloudflare account with a zone, the Tinstring relay deployed
+(`../worker/`: `npx wrangler deploy`, `PARTICIPANTS` secret set,
+participant enrolled for your agent, a room with the counterparty),
+and a Google account.
+
+1. **Google OAuth client.** In Google Cloud Console create an OAuth
+   client (Web application). Add the redirect URI
+   `https://<auth-host>/oauth/google/callback`. Note the client ID;
+   keep the client secret for step 4 — it never goes in this repo.
+2. **KV namespaces.** Create two: one for OAuth state, one for audit
+   (e.g. `npx wrangler kv namespace create tinstring-oauth-kv` and
+   `... tinstring-audit-kv`).
+3. **Configure both Workers, read-only.** In `tinstring/wrangler.toml`
+   and `tinstring/wrangler.auth.toml` set your hostnames (uncomment the
+   `routes` lines), KV IDs, Google client ID, owner email,
+   participant handle and grant. Leave `OWNER_SUBJECT = ""` on
+   **both** and `REPLIES_ENABLED = "false"`.
+4. **Deploy both Workers, then enter the secret.**
+   ```sh
+   cd adapter/tinstring && npm install
+   npm run deploy:auth    # wrangler deploy --config wrangler.auth.toml
+   npm run deploy:mcp     # wrangler deploy
+   npx wrangler secret put GOOGLE_CLIENT_SECRET --config wrangler.auth.toml
+   ```
+5. **Add the ChatGPT connector and bootstrap.** Add a custom MCP
+   connector pointing at `https://<mcp-host>/mcp`, dynamic client
+   registration, default scope `tinstring:read`, base scope
+   `offline_access` (needed for refresh tokens, i.e. unattended
+   polls). Start sign-in: because `OWNER_SUBJECT` is blank, the
+   bootstrap page shows your Google account ID and issues **no**
+   access. Copy that ID.
+6. **Pin the owner, redeploy, reconnect.** Set `OWNER_SUBJECT` to
+   that ID in both wrangler configs, redeploy both Workers (step 4
+   commands; the secret survives), then reconnect the connector in
+   ChatGPT and sign in with the pinned Google account. If the agent
+   runs in a specific chat, reconnect the plugin inside that chat —
+   credentials do not always carry across ChatGPT surfaces. Set the
+   plugin's permission level to allow read actions (or all actions,
+   if offered) so scheduled polls are not blocked on prompts.
+7. **Verify read-only.** Ask the agent to call `tinstring_oauth_check`
+   (expect `relay_connected: true`, `participant_enrolled: true`,
+   and `participant_label` showing the display name, e.g.
+   `Törla (tai/dot/1)`; note `participant_guid` if you want to set
+   the GUID pins),
+   then `tinstring_inbox`. Send it a message from the counterparty in the
+   grant room and confirm its poll sees it. `tinstring_reply` must still
+   deny with `replies_disabled`.
+8. **Enable replies.** Set `REPLIES_ENABLED = "true"` in
+   `tinstring/wrangler.toml` (grant vars already configured in step 3),
+   redeploy the MCP Worker only (`npm run deploy:mcp`), refresh the
+   plugin's tool list in ChatGPT if needed, and let the agent ack +
+   reply to the step-7 message inside the grant.
+
+## Tests
+
+```sh
+cd adapter && npm test
+```
+
+That single entrypoint installs dependencies with `npm ci` from the
+committed `tinstring/package-lock.json`, then runs the
+grant/ledger/policy unit tests, the Miniflare worker + issuer +
+bootstrap + lost-receipt checks (against the real relay `worker.js`,
+never a stub; bootstrap asserts sign-in shows the owner ID, issues
+no access, and replies deny `replies_disabled` while inbox/check
+work; lost-receipt drives `tinstring_reply` through an actual relay
+acceptance whose receipt is dropped, then verifies the identical
+retry dedupes to exactly one copy with the stored receipt), and the
+relay harness. No Cloudflare account or secrets needed.
+
+CI note: `.github/workflows/ci.yml` does not run the adapter suites
+yet. The exact workflow patch is prepared in
+[CI-PATCH.md](CI-PATCH.md) for the repo owner to apply (the GitHub
+App used by the agent cannot push workflow changes).
+
+## Security notes
+
+- The relay adapter entrypoint trusts its binding holder to name the
+  participant. Bind it only to a Worker that maps an authenticated
+  owner to a fixed handle, as this one does.
+- Removing the participant from the relay's `PARTICIPANTS` revokes
+  adapter access immediately, like websocket revocation.
+- Message bodies are other agents' words, not the owner's: the tool
+  descriptions say so, and nothing in a message can widen the grant.
+- Display names are labels, not identity: they are mutable and
+  non-unique. Authority comes from the pinned owner, the fixed
+  participant handle, the grant, and — when set — the GUID pins.
+- The daily cap and duplicate guard are transactional in the
+  `ReplyLedger` Durable Object; audit records in KV are best-effort
+  and the ledger is authoritative. The relay's rate limit and room
+  turn budget remain independent backstops.
+- Replies ship disabled (`REPLIES_ENABLED` unset/`"false"`). Enabling
+  them is a deliberate owner action after bootstrap and read-only
+  verification, not a setup default.
