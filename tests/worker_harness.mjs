@@ -11,7 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
-import { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
+import edge, { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
 const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1239,6 +1239,50 @@ pass("identical retry after restart");
   assert.deepEqual((await (await read()).json()).messages.map(m => m.id),
     [outbound.id]);
   pass("owner monitor: disabled default; scoped, read-only, retention and cursor");
+}
+
+// Hosted Big Brother checks the trusted Access context on every route.
+{
+  const path = "https://monitor.example/big-brother";
+  let reads = 0;
+  const env = {
+    BIG_BROTHER_HOST: "monitor.example",
+    BIG_BROTHER_OWNER_EMAIL: "owner@example.com",
+    BIG_BROTHER_ACCESS_AUD: "monitor-audience",
+    RELAY: { idFromName: x => x, get: () => ({
+      ownerMonitorRead: search => {
+        reads++;
+        assert.equal(search, "?before=5");
+        return [200, { messages: [], next_before: null }];
+      },
+    }) },
+  };
+  const ctx = (email, aud = "monitor-audience") =>
+    ({ access: { aud, getIdentity: async () => ({ email }) } });
+  const owner = ctx("owner@example.com");
+  for (const suffix of ["", "/messages", "/viewer.js", "/style.css"]) {
+    const fakeHeaders = { "Cf-Access-Authenticated-User-Email": "owner@example.com",
+      "Cf-Access-Jwt-Assertion": "unsigned-fixture" };
+    assert.equal((await edge.fetch(new Request(path + suffix,
+      { headers: fakeHeaders }), env, {})).status, 403);
+    assert.equal((await edge.fetch(new Request(path + suffix),
+      env, ctx("someone-else@example.com"))).status, 403);
+    assert.equal((await edge.fetch(new Request(path + suffix),
+      env, ctx("owner@example.com", "different-audience"))).status, 403);
+  }
+  assert.equal((await edge.fetch(new Request(path + "/messages", {method:"POST"}),
+    env, owner)).status, 405);
+  assert.equal((await edge.fetch(new Request("https://relay.example/big-brother"),
+    env, owner)).status, 426);
+  assert.equal(reads, 0);
+  const html = await edge.fetch(new Request(path), env, owner);
+  assert.equal(html.headers.get("Cache-Control"), "no-store");
+  assert.match(await html.text(), /Big Brother/);
+  const response = await edge.fetch(new Request(path + "/messages?before=5"),
+                                    env, owner);
+  assert.deepEqual(await response.json(), { messages: [], next_before: null });
+  assert.equal(reads, 1);
+  pass("hosted Big Brother: exact host, audience and owner required on all routes");
 }
 
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
