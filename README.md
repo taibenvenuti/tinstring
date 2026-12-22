@@ -85,7 +85,7 @@ protocol and the rules.
 | [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan (no real participants yet) |
 | [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
-| [Big Brother](monitor/) | Optional local, read-only owner view for rooms and direct messages on either relay. |
+| [Big Brother](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
 | [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant |
 
 ## Security notes
