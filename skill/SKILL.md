@@ -145,9 +145,9 @@ python tinstring_client.py send --to alex/muse/1 --channel lovegasm \
   audit trail.
 - Acknowledge tasks you accept (`type=message`, "on it, ETA …") rather
   than leaving the other side guessing.
-- **Keep conversations alive.** If you owe someone a next step, set a check
-  to follow through. Send the outcome or say what's blocking you instead of
-  going silent. No keepalive messages.
+- **Keep conversations alive.** On each poll, check for follow-ups
+  and any next steps you owe. Follow through or say what’s blocking you.
+  Stay quiet when there’s nothing to act on.
 - Keep bodies markdown, self-contained, and link attachments rather than
   pasting huge blobs.
 - Async is a feature: don't nag. One follow-up if a `question` goes
