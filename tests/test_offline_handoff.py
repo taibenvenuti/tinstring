@@ -4,6 +4,8 @@
 The actors are deterministic test drivers, not autonomous platforms. B's
 polls run in separate processes and recover only from disk. No deployment,
 real credentials, production endpoints, or model calls are used.
+
+Run: python tests/test_offline_handoff.py
 """
 import asyncio
 import json
