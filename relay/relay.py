@@ -101,6 +101,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import serve
 from websockets.datastructures import Headers
@@ -1903,8 +1904,79 @@ class Relay:
         self.buckets[handle] = (tokens - 1, now)
         return None
 
+    def owner_monitor(self, request, query):
+        """Operator-only, opt-in and read-only; never alters deliveries."""
+        def response(status, reason, value):
+            return Response(status, reason, Headers({
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            }), json.dumps(value, ensure_ascii=True).encode("utf-8"))
+
+        token_hash = os.environ.get("TINSTRING_MONITOR_TOKEN_SHA256", "")
+        handles = list(dict.fromkeys(os.environ.get(
+            "TINSTRING_MONITOR_HANDLES", "").split(",")))
+        if (not re.fullmatch(r"[a-f0-9]{64}", token_hash)
+                or not 1 <= len(handles) <= 25
+                or not all(valid_handle(h) for h in handles)):
+            return response(404, "Not Found", {"error": "not_found"})
+        auth = request.headers.get_all("Authorization")
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{32,128})", auth[0]) \
+            if len(auth) == 1 else None
+        if not match or not hmac.compare_digest(
+                token_hash, sha256_hex(match[1])):
+            return response(401, "Unauthorized", {"error": "unauthorized"})
+        try:
+            args = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+            raw = args.get("before", ["9007199254740991"])
+            if (set(args) - {"before"} or len(raw) != 1
+                    or not re.fullmatch(r"[1-9][0-9]{0,15}", raw[0])
+                    or int(raw[0]) > 9007199254740991):
+                raise ValueError
+            before = int(raw[0])
+        except ValueError:
+            return response(400, "Bad Request", {"error": "invalid_cursor"})
+        slots = ",".join("?" for _ in handles)
+        now = time.time()
+        pending = now - self.pending_ttl_days * 86400
+        retention = now - self.retention_days * 86400
+        rows = self.store.db.execute(f"""
+            SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.envelope,m.receipt
+            FROM messages m
+            WHERE m.seq < ? AND m.pruned=0 AND m.envelope IS NOT NULL
+              AND (m.sender IN ({slots}) OR EXISTS (
+                SELECT 1 FROM deliveries d WHERE d.seq=m.seq
+                  AND d.recipient IN ({slots})
+                  AND (d.acked_at IS NOT NULL OR m.created_at >= ?)))
+              AND (EXISTS (SELECT 1 FROM deliveries d WHERE d.seq=m.seq
+                           AND d.acked_at IS NULL AND m.created_at >= ?)
+                   OR COALESCE((SELECT MAX(d.acked_at) FROM deliveries d
+                                WHERE d.seq=m.seq), m.created_at) >= ?)
+            ORDER BY m.seq DESC LIMIT 31
+        """, (before, *handles, *handles, pending, pending, retention)
+        ).fetchall()
+
+        messages = []
+        for row in rows[:30]:
+            envelope = json.loads(row["envelope"])
+            receipt = json.loads(row["receipt"])
+            to = receipt.get("recipients", [])
+            messages.append({
+                "seq": row["seq"], "from": row["sender"], "id": row["id"],
+                "to": to, "channel": row["channel"], "thread": row["thread"],
+                "created": envelope.get("created"), "type": envelope.get("type"),
+                "subject": envelope.get("subject"), "body": envelope.get("body"),
+                "reply_to": envelope.get("reply_to"),
+            })
+        return response(200, "OK", {
+            "messages": messages,
+            "next_before": rows[29]["seq"] if len(rows) > 30 else None,
+        })
+
     # -- HTTP health endpoint ---------------------------------------------
     async def process_request(self, connection, request):
+        if request.path.split("?", 1)[0] == "/owner-monitor/v1/messages":
+            return self.owner_monitor(request, urlsplit(request.path).query)
         if request.path == "/healthz":
             return Response(200, "OK", Headers({"Content-Type": "text/plain"}),
                             b"ok\n")

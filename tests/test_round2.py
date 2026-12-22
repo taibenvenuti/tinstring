@@ -12,12 +12,16 @@ Run:  PYTHONPATH=<websockets> python tests/test_round2.py
 
 import asyncio
 import hashlib
+import importlib.util
+import threading
+from http.server import ThreadingHTTPServer
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -30,6 +34,7 @@ sys.path.insert(0, str(ROOT / "relay"))
 from tinstring_client import make_message, new_id  # noqa: E402
 from relay import Relay  # noqa: E402
 
+MONITOR_TOKEN = "test_owner_monitor_" + "x"*32
 PORT = 18767
 URL = f"ws://127.0.0.1:{PORT}"
 TOKENS = {"tai/lodra": "tok-a", "alex/pepper": "tok-b",
@@ -88,7 +93,10 @@ def start_relay(tmp, participants):
     env = {**os.environ, "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
            "TINSTRING_DB": str(Path(tmp) / "relay.db"),
            "TINSTRING_PARTICIPANTS": str(participants),
-           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000"}
+           "TINSTRING_RATE_PER_HOUR": "10000", "TINSTRING_RATE_BURST": "1000",
+           "TINSTRING_MONITOR_TOKEN_SHA256": hashlib.sha256(
+               MONITOR_TOKEN.encode()).hexdigest(),
+           "TINSTRING_MONITOR_HANDLES": "tai/lodra"}
     env.pop("TINSTRING_TOKENS", None)
     env.pop("M2M_TOKENS", None)  # legacy fallback must not leak in
     env.pop("M2M_IDENTITY_RENAMES", None)
@@ -340,6 +348,78 @@ async def main():
         r2 = await tai.send_msg(dict(m_retry))
         assert r2["duplicate"] is True and r2["seq"] == r1["seq"], (r1, r2)
         print("PASS identical retry after restart")
+
+        # Fetch via the same HTTP route used by the local viewer.
+        alex = await Raw("alex/pepper").open(token="tok-b2")
+        eve = await Raw("eve/mallory").open()
+        included = make_message({"handle": "eve/mallory"}, "tai/lodra", None,
+                                "message", "monitor shows this", "<b>literal</b>")
+        excluded = make_message({"handle": "eve/mallory"}, "alex/pepper", None,
+                                "message", "monitor must not show this", "")
+        await eve.send_msg(included)
+        await eve.send_msg(excluded)
+
+        def get_monitor(query="", token=MONITOR_TOKEN):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/owner-monitor/v1/messages" + query,
+                headers={"Authorization": "Bearer " + token})
+            try:
+                with urllib.request.urlopen(req, timeout=3) as response:
+                    assert response.headers["Cache-Control"] == "no-store"
+                    return response.status, json.load(response)
+            except urllib.error.HTTPError as error:
+                return error.code, json.load(error)
+
+        assert (await asyncio.to_thread(get_monitor, "", "wrong"))[0] == 401
+        assert (await asyncio.to_thread(get_monitor, "?before=0"))[0] == 400
+        status, page = await asyncio.to_thread(get_monitor)
+        assert status == 200 and page["messages"][0]["id"] == included["id"], page
+        assert excluded["id"] not in [row["id"] for row in page["messages"]]
+        assert page["messages"][0]["body"] == "<b>literal</b>"
+        assert page["messages"][0]["to"] == ["tai/lodra"]
+        spec = importlib.util.spec_from_file_location(
+            "tinstring_monitor", ROOT / "monitor" / "monitor.py")
+        monitor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(monitor)
+        upstream = monitor.relay_endpoint(f"http://127.0.0.1:{PORT}")
+        with ThreadingHTTPServer(("127.0.0.1", 0),
+                                 monitor.handler(upstream, MONITOR_TOKEN)) as view:
+            worker = threading.Thread(target=view.serve_forever, daemon=True)
+            worker.start()
+            viewer = f"http://127.0.0.1:{view.server_port}"
+            try:
+                def check_viewer():
+                    with urllib.request.urlopen(viewer + "/viewer.js", timeout=3) as r:
+                        script = r.read()
+                        assert b"textContent" in script
+                        assert MONITOR_TOKEN.encode() not in script
+                    with urllib.request.urlopen(viewer + "/messages", timeout=3) as r:
+                        assert json.load(r)["messages"][0]["body"] == "<b>literal</b>"
+                    for headers in [{"Host": "invalid.example"},
+                                    {"Origin": "https://invalid.example"}]:
+                        request = urllib.request.Request(viewer + "/messages",
+                                                         headers=headers)
+                        try:
+                            urllib.request.urlopen(request, timeout=3)
+                            raise AssertionError("untrusted browser request accepted")
+                        except urllib.error.HTTPError as error:
+                            assert error.code == 403
+                await asyncio.to_thread(check_viewer)
+            finally:
+                await asyncio.to_thread(view.shutdown)
+                worker.join(timeout=3)
+
+        _, older = await asyncio.to_thread(
+            get_monitor, "?before=" + str(page["messages"][0]["seq"]))
+        assert all(m["seq"] < page["messages"][0]["seq"] for m in older["messages"])
+        await tai.close()
+        tai = await Raw("tai/lodra").open()
+        replay = await tai.recv_kind("message")
+        assert replay["message"]["id"] == included["id"]
+        await tai.close()
+        await alex.close()
+        await eve.close()
+        print("PASS owner monitor: authorization, scope, cursor, no ack")
 
         print("\nALL ROUND-2 TESTS PASSED")
     finally:

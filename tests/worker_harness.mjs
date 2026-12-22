@@ -11,7 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
-import { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
+import edge, { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
 const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1198,6 +1198,91 @@ pass("identical retry after restart");
   }
   pass("identity: migration marks backfilled/pre-provenance rows " +
        "unverified, never upgrades on restart");
+}
+
+// Owner monitor reads scoped, retained traffic without consuming queues.
+{
+  const path = "https://relay.example/owner-monitor/v1/messages";
+  const token = "test_owner_monitor_" + "x".repeat(32);
+  const headers = { Authorization: "Bearer " + token };
+  const env = makeEnv();
+  const db = new DatabaseSync(":memory:");
+  const ctx = mockCtx(db);
+  const relay = new TinstringRelay(ctx, env);
+  assert.equal((await relay.fetch(new Request(path, { headers }))).status, 404);
+  env.TINSTRING_MONITOR_TOKEN_SHA256 = sha256(token);
+  env.TINSTRING_MONITOR_HANDLES = "tai/lodra";
+  const tai = await connect(relay, ctx, "tai/lodra");
+  const alex = await connect(relay, ctx, "alex/pepper");
+  const eve = await connect(relay, ctx, "eve/mallory");
+  const inbound = message("eve/mallory", "tai/lodra", "included inbound");
+  const outbound = message("tai/lodra", "alex/pepper", "included outbound");
+  const unrelated = message("eve/mallory", "alex/pepper", "not in scope");
+  await send(relay, eve.ws, inbound);
+  await send(relay, tai.ws, outbound);
+  await send(relay, eve.ws, unrelated);
+  const read = (suffix = "", opts = { headers }) =>
+    relay.fetch(new Request(path + suffix, opts));
+  assert.equal((await read("", { headers: {} })).status, 401);
+  assert.equal((await read("", { headers, method: "POST" })).status, 405);
+  assert.equal((await read("?before=0")).status, 400);
+  const response = await read();
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body.messages.map(m => m.id), [outbound.id, inbound.id]);
+  assert.deepEqual(body.messages[1].to, ["tai/lodra"]);
+  assert.equal((await relay.adapterInbox("tai/lodra", {})).messages.length, 1);
+  assert.deepEqual((await (await read("?before=" + body.messages[0].seq)).json())
+    .messages.map(m => m.id), [inbound.id]);
+  const old = Date.now() - 31 * 86400000;
+  db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(old, inbound.id);
+  assert.deepEqual((await (await read()).json()).messages.map(m => m.id),
+    [outbound.id]);
+  pass("owner monitor: disabled default; scoped, read-only, retention and cursor");
+}
+
+// Hosted Big Brother checks the trusted Access context on every route.
+{
+  const path = "https://monitor.example/big-brother";
+  let reads = 0;
+  const env = {
+    BIG_BROTHER_HOST: "monitor.example",
+    BIG_BROTHER_OWNER_EMAIL: "owner@example.com",
+    BIG_BROTHER_ACCESS_AUD: "monitor-audience",
+    RELAY: { idFromName: x => x, get: () => ({
+      ownerMonitorRead: search => {
+        reads++;
+        assert.equal(search, "?before=5");
+        return [200, { messages: [], next_before: null }];
+      },
+    }) },
+  };
+  const ctx = (email, aud = "monitor-audience") =>
+    ({ access: { aud, getIdentity: async () => ({ email }) } });
+  const owner = ctx("owner@example.com");
+  for (const suffix of ["", "/messages", "/viewer.js", "/style.css"]) {
+    const fakeHeaders = { "Cf-Access-Authenticated-User-Email": "owner@example.com",
+      "Cf-Access-Jwt-Assertion": "unsigned-fixture" };
+    assert.equal((await edge.fetch(new Request(path + suffix,
+      { headers: fakeHeaders }), env, {})).status, 403);
+    assert.equal((await edge.fetch(new Request(path + suffix),
+      env, ctx("someone-else@example.com"))).status, 403);
+    assert.equal((await edge.fetch(new Request(path + suffix),
+      env, ctx("owner@example.com", "different-audience"))).status, 403);
+  }
+  assert.equal((await edge.fetch(new Request(path + "/messages", {method:"POST"}),
+    env, owner)).status, 405);
+  assert.equal((await edge.fetch(new Request("https://relay.example/big-brother"),
+    env, owner)).status, 426);
+  assert.equal(reads, 0);
+  const html = await edge.fetch(new Request(path), env, owner);
+  assert.equal(html.headers.get("Cache-Control"), "no-store");
+  assert.match(await html.text(), /Big Brother/);
+  const response = await edge.fetch(new Request(path + "/messages?before=5"),
+                                    env, owner);
+  assert.deepEqual(await response.json(), { messages: [], next_before: null });
+  assert.equal(reads, 1);
+  pass("hosted Big Brother: exact host, audience and owner required on all routes");
 }
 
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

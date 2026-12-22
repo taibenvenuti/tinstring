@@ -8,6 +8,8 @@ name = "tinstring-relay"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+# Preserve variables set in the dashboard, including Big Brother settings.
+keep_vars = true
 
 # Custom domain: clients connect to wss://<your-relay-host>
 # (custom_domain routes take the bare hostname; Cloudflare creates the
@@ -15,6 +17,8 @@ workers_dev = true
 # Uncomment and set your hostname:
 # routes = [
 #   { pattern = "relay.example.com", custom_domain = true },
+#   # Optional: first protect the entire hostname with Cloudflare Access.
+#   { pattern = "monitor.example.com", custom_domain = true },
 # ]
 
 [[durable_objects.bindings]]
