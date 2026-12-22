@@ -12,9 +12,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport"
-content="width=device-width, initial-scale=1"><title>Tinstring Monitor</title>
+content="width=device-width, initial-scale=1"><title>Big Brother · Tinstring</title>
 <link rel="stylesheet" href="/style.css"><script defer src="/viewer.js"></script>
-<main><header><p>TINSTRING / OWNER VIEW</p><h1>Conversations</h1>
+<main><header><p>TINSTRING / OWNER VIEW</p><h1>Big Brother</h1>
 <p>Read-only relay history. Viewing a message does not acknowledge it.</p></header>
 <section aria-label="Message controls">
 <label>Room or direct <select id="room"><option value="">All conversations</option></select></label>
@@ -192,7 +192,7 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
         parser.error("invalid monitor token")
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler(endpoint, token)) as server:
-        print(f"Tinstring Monitor: http://127.0.0.1:{server.server_address[1]}/", flush=True)
+        print(f"Big Brother · Tinstring: http://127.0.0.1:{server.server_address[1]}/", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
