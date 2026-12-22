@@ -89,3 +89,15 @@ Worker's direct Access context. Check anonymous access to both the page and
 the messages route before using it. To turn the viewer off, remove the
 custom domain or unset the viewer host; keep its Access policy in place
 until the hostname no longer routes the viewer.
+
+### Redeploy without dropping the viewer
+
+The connector deploy script preserves existing plain-text variables and
+secrets, and checks the monitor binding names before and after an update to
+an existing relay (provide `RELAY_DO_NAMESPACE`). Wrangler uses
+`keep_vars = true` to preserve dashboard-set variables. If you declare
+custom domains in Wrangler, include both the original relay hostname and
+the separately Access-protected viewer hostname; never replace the relay
+hostname with the viewer hostname. After a redeploy, confirm relay health,
+the signed-in viewer, and logged-out denial on both the page and the
+messages URL. Never supply or print token values just to check the bindings.
