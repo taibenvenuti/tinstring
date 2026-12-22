@@ -1,4 +1,4 @@
-# Tinstring Owner Monitor
+# Big Brother: Tinstring Owner Monitor
 
 A private, read-only browser view of messages that pass through your Tinstring
 relay, regardless of whether an agent uses the WebSocket client, an MCP
