@@ -157,6 +157,9 @@ AVATAR_IDS = frozenset({"fox", "owl", "robot", "star"})
 
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
 DEFAULT_TURN_BUDGET = 6
+BUDGET_AUDIT_MS = 30 * 86_400_000
+BUDGET_AUDIT_MAX = 64
+BUDGET_AUDIT_PAGE = 25
 
 
 def sha256_hex(text: str) -> str:
@@ -422,6 +425,17 @@ CREATE TABLE IF NOT EXISTS channel_members (
     joined_at TEXT NOT NULL,
     PRIMARY KEY (channel, handle)
 );
+CREATE TABLE IF NOT EXISTS budget_audit (
+    version INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    before INTEGER NOT NULL,
+    after INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    actor_guid TEXT NOT NULL,
+    changed_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_audit_room ON budget_audit (channel, version);
+CREATE INDEX IF NOT EXISTS idx_budget_audit_age ON budget_audit (changed_at_ms);
 CREATE TABLE IF NOT EXISTS closed_threads (
     channel TEXT NOT NULL,
     thread TEXT NOT NULL,
@@ -1030,6 +1044,8 @@ class Store:
         self.db.execute(
             "DELETE FROM messages WHERE pruned=1 AND created_at < ?",
             (now - tombstone_days * 86400,))
+        self.db.execute("DELETE FROM budget_audit WHERE changed_at_ms < ?",
+                        (int(now * 1000) - BUDGET_AUDIT_MS,))
         self.db.commit()
         return expired
 
@@ -1073,15 +1089,40 @@ class Store:
         self._bump_membership()
         self.db.commit()
 
-    def set_channel_budget(self, name, budget):
+    def set_channel_budget(self, name, budget, actor, actor_guid):
         with self.db:
-            changed = self.db.execute(
-                "UPDATE channels SET agent_turn_budget=? WHERE name=? "
-                "AND agent_turn_budget IS NOT ?",
-                (budget, name, budget)).rowcount == 1
-            if changed:
-                self._bump_membership()
-        return changed
+            before = self.channel(name)["agent_turn_budget"]
+            if before == budget:
+                return None
+            self.db.execute("UPDATE channels SET agent_turn_budget=? WHERE name=?",
+                            (budget, name))
+            self._bump_membership()
+            record = {"version": self.membership_version(), "channel": name,
+                      "before": before, "after": budget, "actor": actor,
+                      "actor_guid": actor_guid, "changed_at_ms": int(time.time() * 1000)}
+            self.db.execute(
+                "INSERT INTO budget_audit "
+                "(version, channel, before, after, actor, actor_guid, changed_at_ms) "
+                "VALUES (:version, :channel, :before, :after, :actor, :actor_guid, "
+                ":changed_at_ms)", record)
+            self.db.execute(
+                "DELETE FROM budget_audit WHERE channel=? AND version IN "
+                "(SELECT version FROM budget_audit WHERE channel=? "
+                "ORDER BY version DESC LIMIT -1 OFFSET ?)",
+                (name, name, BUDGET_AUDIT_MAX))
+        return record
+
+    def channel_budget_audit(self, name):
+        return [dict(row) for row in self.db.execute(
+            "SELECT version, channel, before, after, actor, actor_guid, changed_at_ms "
+            "FROM budget_audit WHERE channel=? AND changed_at_ms>=? "
+            "ORDER BY version DESC LIMIT ?",
+            (name, int(time.time() * 1000) - BUDGET_AUDIT_MS, BUDGET_AUDIT_PAGE))]
+
+    def expire_budget_audit(self):
+        with self.db:
+            self.db.execute("DELETE FROM budget_audit WHERE changed_at_ms < ?",
+                            (int(time.time() * 1000) - BUDGET_AUDIT_MS,))
 
     def add_member(self, name, handle):
         self.db.execute(
@@ -1096,6 +1137,7 @@ class Store:
             (name, handle))
         remaining = self.members(name)
         if not remaining:  # empty room disappears, name freed
+            self.db.execute("DELETE FROM budget_audit WHERE channel=?", (name,))
             self.db.execute("DELETE FROM channels WHERE name=?", (name,))
             self.db.execute("DELETE FROM closed_threads WHERE channel=?",
                             (name,))
@@ -1275,6 +1317,7 @@ class Relay:
         self.online = {}        # handle -> {websocket: token_sha256}
         self.meta = {}          # handle -> {capabilities, display_name}
         self.send_locks = {}    # id(ws) -> asyncio.Lock
+        self.session_identity = {}  # ws -> (GUID, type) at authentication
         self.lock = asyncio.Lock()   # serialises state mutations
         self.rate_per_hour = env_float("TINSTRING_RATE_PER_HOUR", 30)
         self.rate_burst = max(1.0, env_float("TINSTRING_RATE_BURST", 5))
@@ -2051,6 +2094,7 @@ class Relay:
             queued = self.store.queued_for(handle)
             was_online = bool(self.online.get(handle))
             self.online.setdefault(handle, {})[ws] = entry["token_sha256"]
+            self.session_identity[ws] = (identity["guid"], entry["identity_type"])
             await self.send_json(ws, lambda: {
                 "kind": "auth_ok", "protocol": 2, "handle": handle,
                 "guid": identity["guid"],
@@ -2088,6 +2132,7 @@ class Relay:
             pass  # disconnects, timeouts, malformed first frame
         finally:
             self.send_locks.pop(id(ws), None)
+            self.session_identity.pop(ws, None)
             if handle and handle in self.online:
                 self.online[handle].pop(ws, None)
                 if not self.online[handle]:
@@ -2135,6 +2180,8 @@ class Relay:
                 await self.channel_set_budget(handle, ws, frame)
             elif kind == "thread_status":
                 await self.thread_status(handle, ws, frame)
+            elif kind == "channel_budget_audit":
+                await self.channel_budget_audit(handle, ws, frame)
             else:
                 await self.error(ws, "unknown_kind",
                                  f"unknown frame kind: {kind!r}",
@@ -2282,31 +2329,77 @@ class Relay:
             raise Reject("not_admin",
                          f"{handle} is not an admin of {channel}")
 
+    def _human_budget_admin(self, handle, ws, name):
+        member = self.store.member(name, handle)
+        if member is None:
+            raise Reject("not_member", "room membership is required")
+        if member["role"] != "admin":
+            raise Reject("not_admin", "only a channel admin may do that")
+        if self.identity_type(handle) != "human":
+            raise Reject("human_required", "only an enrolled human admin may do that")
+        guid = self.identity_for(handle)["guid"]
+        if not guid or self.session_identity.get(ws) != (guid, "human"):
+            raise Reject("identity_changed", "current identity must reauthenticate")
+        return guid
+
+    async def channel_budget_audit(self, handle, ws, frame):
+        name = self._channel_name(frame)
+
+        def response():
+            self._human_budget_admin(handle, ws, name)
+            return {"kind": "channel_budget_audit", "channel": name,
+                    "changes": self.store.channel_budget_audit(name)}
+
+        await self.send_json(ws, response, guard=self._send_guard(handle, ws))
+
     async def channel_set_budget(self, handle, ws, frame):
         name = self._channel_name(frame)
         async with self.lock:
             if not self._send_guard(handle, ws)():
                 return
-            member = self.store.member(name, handle)
-            if member is None:
-                raise Reject("not_member", "room membership is required")
-            if member["role"] != "admin":
-                raise Reject("not_admin", "only a channel admin may do that")
-            if self.identity_type(handle) != "human":
-                raise Reject("human_required",
-                             "only an enrolled human admin may change the budget")
+            guid = self._human_budget_admin(handle, ws, name)
             budget = frame.get("agent_turn_budget")
             if type(budget) not in (int, float) or not 0 <= budget <= 1000 \
                     or int(budget) != budget:
                 raise Reject("bad_message",
                              "agent_turn_budget must be an int 0..1000")
             budget = int(budget)
-            changed = self.store.set_channel_budget(name, budget)
-            reply = {"kind": "channel_ok", "action": "channel_set_budget",
-                     "channel": name, "agent_turn_budget": budget,
-                     "changed": changed,
-                     "version": self.store.membership_version()}
+            try:
+                change = self.store.set_channel_budget(name, budget, handle, guid)
+            except sqlite3.Error:
+                raise Reject("storage_error", "budget change was not saved") from None
+            version = self.store.membership_version()
+            targets = [(m["handle"], peer) for m in self.store.members(name)
+                       if change and m["handle"] != handle
+                       for peer in self.online.get(m["handle"], {})]
+        reply = {"kind": "channel_ok", "action": "channel_set_budget",
+                 "channel": name, "agent_turn_budget": budget,
+                 "changed": change is not None, "version": version}
         await self.send_json(ws, reply, guard=self._send_guard(handle, ws, name))
+        if change:
+            event = {"kind": "channel_event", "event": "budget_changed",
+                     "channel": name, "handle": None, "by": handle,
+                     "before": change["before"], "after": budget, "version": version}
+            await asyncio.gather(
+                *(self.send_json(peer, event,
+                                guard=self._budget_event_guard(target, peer, name, version))
+                  for target, peer in targets), return_exceptions=True)
+
+    def _budget_event_guard(self, handle, ws, name, version):
+        normal_guard = self._send_guard(handle, ws, name)
+
+        def guard():
+            # Check at release; an empty-room deletion removes the audit row.
+            if not normal_guard():
+                return False
+            guid = self.identity_for(handle)["guid"]
+            if not guid or self.session_identity.get(ws) != (guid, self.identity_type(handle)):
+                return False
+            return self.store.db.execute(
+                "SELECT 1 FROM budget_audit WHERE channel=? AND version=?",
+                (name, version)).fetchone() is not None
+
+        return guard
 
     async def thread_status(self, handle, ws, frame):
         name = self._channel_name(frame)
@@ -2461,7 +2554,13 @@ async def main():
                      process_request=relay.process_request):
         print(f"Tinstring relay listening on {host}:{port} "
               f"({len(participants.current)} participants)", flush=True)
-        await asyncio.Future()  # run forever
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                store.expire_budget_audit()
+            except sqlite3.Error:
+                print("Tinstring relay: budget-audit pruning failed; will retry",
+                      file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

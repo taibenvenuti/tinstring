@@ -180,20 +180,30 @@ async def budget_control_tests(db_path=":memory:"):
     entries = {h: {"identity_type": role, "token_sha256":
                    hashlib.sha256(h.encode()).hexdigest()}
                for h, role in roles.items()}
+    original_guid = "11111111-1111-4111-8111-111111111111"
+    replacement_guid = "22222222-2222-4222-8222-222222222222"
+    entries[admin]["guid"] = original_guid
 
     class Config:
         current = parse_participants(entries)
         config_nonempty = True
+        dirty = False
 
         def reload_if_changed(self):
-            return False
+            if not self.dirty:
+                return False
+            self.raw_current = parse_participants(entries)
+            self.dirty = False
+            return True
 
     channel, thread = "budget-room", new_id()
+    observed = {}
 
     async def exchange(socket, payload, expected):
         await socket.send(json.dumps(payload))
         while True:
             frame = json.loads(await asyncio.wait_for(socket.recv(), 3))
+            observed.setdefault(socket, []).append(frame)
             if frame["kind"] in (expected, "error"):
                 return frame
 
@@ -209,6 +219,10 @@ async def budget_control_tests(db_path=":memory:"):
         return await exchange(socket, {"kind": "channel_set_budget",
                                        "channel": room,
                                        "agent_turn_budget": value}, "channel_ok")
+
+    async def audit(socket, room=channel):
+        return await exchange(socket, {"kind": "channel_budget_audit",
+                                       "channel": room}, "channel_budget_audit")
 
     async def status(socket, room=channel, key=thread):
         return await exchange(socket, {"kind": "thread_status", "channel": room,
@@ -255,6 +269,17 @@ async def budget_control_tests(db_path=":memory:"):
             for value in (None, True, "2", 1.5, -1, 1001, []):
                 assert (await budget(a, value))["code"] == "bad_message"
             assert (await status(c))["version"] == initial["version"]
+            assert (await audit(a))["changes"] == []
+            assert (await audit(b))["code"] == "not_admin"
+            assert (await audit(c))["code"] == "human_required"
+            assert (await audit(d)) == (await audit(d, "nonexistent"))
+            assert (await audit(d))["code"] == "not_member"
+            store.db.execute("CREATE TRIGGER reject_budget_audit BEFORE INSERT ON budget_audit "
+                             "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END")
+            assert (await budget(a, 1))["code"] == "storage_error"
+            assert (await status(c)) == initial
+            assert (await audit(a))["changes"] == []
+            store.db.execute("DROP TRIGGER reject_budget_audit")
 
             assert (await send(c, agent))["kind"] == "sent"
             assert (await send(c, agent))["kind"] == "sent"
@@ -274,6 +299,28 @@ async def budget_control_tests(db_path=":memory:"):
             assert not same["changed"] and same["version"] == lowered["version"]
             paused = await status(c)
             assert paused["streak"] == 2 and paused["exhausted"], paused
+            audit_reply = await audit(a)
+            records = audit_reply["changes"]
+            assert len(records) == 1, audit_reply
+            record = records[0]
+            assert record["actor"] == admin and record["actor_guid"] == original_guid
+            assert (record["before"], record["after"], record["version"]) == (2, 1, lowered["version"])
+            assert 0 < record["changed_at_ms"] <= int(time.time() * 1000)
+            events = [f for f in observed[c] if f.get("event") == "budget_changed"]
+            assert len(events) == 1 and events[0]["version"] == record["version"], events
+            assert "actor_guid" not in events[0]
+            queued_admin_mail = store.queued_for(admin)
+            via_cli = await channel_command(
+                {"relay_url": url, "handle": admin, "token": admin,
+                 "inbox_db": ":memory:"}, "channel_budget_audit", channel)
+            assert via_cli == audit_reply
+            assert queued_admin_mail and store.queued_for(admin) == queued_admin_mail
+            entries[admin]["guid"] = replacement_guid
+            relay.participants.dirty = True
+            assert (await audit(a))["code"] == "identity_changed"
+            assert (await budget(a, 3))["code"] == "identity_changed"
+            entries[admin]["guid"] = original_guid
+            relay.participants.dirty = True
             assert (await budget(a, 3))["changed"]
             ready = await status(c)
             assert ready["streak"] == 2 and not ready["paused"], ready
@@ -310,6 +357,33 @@ async def budget_control_tests(db_path=":memory:"):
             assert hello["snapshot"]["version"] == persisted["version"]
             resumed = await status(c)
             assert resumed["agent_turn_budget"] == 2 and resumed["streak"] == 1, resumed
+            # Hold the co-member's socket across a real budget change,
+            # then remove them before the best-effort live event can leave.
+            a, _ = await login(stack, url, admin)
+            target = next(ws for ws in relay.online[agent]
+                          if ws.remote_address == c.local_address)
+            event_lock = relay.send_locks[id(target)]
+            event_waiting = asyncio.Event()
+            original_event_send = relay.send_json
+
+            async def observe_event(ws, frame, guard=None):
+                if (ws is target and isinstance(frame, dict)
+                        and frame.get("event") == "budget_changed"):
+                    event_waiting.set()
+                return await original_event_send(ws, frame, guard=guard)
+
+            relay.send_json = observe_event
+            async with event_lock:
+                changed = await budget(a, 3)
+                assert changed["changed"]
+                await asyncio.wait_for(event_waiting.wait(), 1)
+                reopened.remove_member(channel, agent)
+            await exchange(c, {"kind": "ping"}, "pong")
+            assert not any(f.get("event") == "budget_changed" for f in observed[c])
+            assert (await audit(a))["changes"][0]["version"] == changed["version"]
+            reopened.add_member(channel, agent)
+            reopened.set_channel_budget(channel, 2, admin, original_guid)
+
             reopened.db.execute("UPDATE messages SET created_at=? WHERE seq="
                                 "(SELECT MAX(seq) FROM messages)",
                                 (time.time() - 100 * 86400,))
@@ -340,6 +414,21 @@ async def budget_control_tests(db_path=":memory:"):
             # A setter waiting on the mutation lock must also recheck
             # authority, not retain the role the caller had on arrival.
             a, _ = await login(stack, url, admin)
+            past = await audit(a)
+            assert any(r["version"] == persisted["version"] for r in past["changes"])
+            assert past["changes"][-1]["actor_guid"] == original_guid
+            assert not any(f.get("event") == "budget_changed" for f in observed[a])
+            reopened.db.execute("UPDATE budget_audit SET changed_at_ms=?",
+                                (int(time.time() * 1000) - 31 * 86400 * 1000,))
+            reopened.db.commit()
+            assert (await audit(a))["changes"] == []
+            reopened.prune(30)
+            assert reopened.db.execute("SELECT COUNT(*) FROM budget_audit").fetchone()[0] == 0
+            for i in range(70):
+                reopened.set_channel_budget(channel, i + 10, admin, original_guid)
+            assert len((await audit(a))["changes"]) == 25
+            assert reopened.db.execute("SELECT COUNT(*) FROM budget_audit").fetchone()[0] == 64
+            reopened.set_channel_budget(channel, 2, admin, original_guid)
             reopened.set_role(channel, human, "admin")
             entered = asyncio.Event()
 
@@ -357,6 +446,8 @@ async def budget_control_tests(db_path=":memory:"):
             refused = await asyncio.wait_for(pending, 1)
             assert refused["code"] == "not_member", refused
             assert reopened.channel(channel)["agent_turn_budget"] == 2
+            reopened.remove_member(channel, human)
+            assert reopened.db.execute("SELECT COUNT(*) FROM budget_audit").fetchone()[0] == 0
     finally:
         if store is not None:
             store.db.close()

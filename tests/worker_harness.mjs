@@ -576,6 +576,9 @@ pass("identical retry after restart");
   ].map(([h, identity_type]) => [
     h, { token_sha256: sha256(h), identity_type },
   ]));
+  const originalGuid = "11111111-1111-4111-8111-111111111111";
+  const replacementGuid = "22222222-2222-4222-8222-222222222222";
+  entries[owner].guid = originalGuid;
   const env = { ...makeEnv(), PARTICIPANTS: JSON.stringify(entries) };
   const db = new DatabaseSync(":memory:");
   let ctx = mockCtx(db);
@@ -598,6 +601,9 @@ pass("identical retry after restart");
   const budget = (ws, value, name = channel) => req(ws, {
     kind: "channel_set_budget", channel: name, agent_turn_budget: value,
   }, "channel_ok");
+  const audit = (ws, name = channel) => req(ws, {
+    kind: "channel_budget_audit", channel: name,
+  }, "channel_budget_audit");
   const status = (ws, name = channel, key = thread) => req(ws, {
     kind: "thread_status", channel: name, thread: key,
   }, "thread_status");
@@ -631,6 +637,17 @@ pass("identical retry after restart");
     assert.equal((await budget(a, value)).code, "bad_message");
   }
   assert.equal((await status(c)).version, initial.version);
+  assert.deepEqual((await audit(a)).changes, []);
+  assert.equal((await audit(b)).code, "not_admin");
+  assert.equal((await audit(c)).code, "human_required");
+  assert.deepEqual(await audit(d), await audit(d, "nonexistent"));
+  assert.equal((await audit(d)).code, "not_member");
+  db.exec("CREATE TRIGGER reject_budget_audit BEFORE INSERT ON budget_audit " +
+          "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END");
+  assert.equal((await budget(a, 1)).code, "storage_error");
+  assert.deepEqual(await status(c), initial);
+  assert.deepEqual((await audit(a)).changes, []);
+  db.exec("DROP TRIGGER reject_budget_audit");
 
   assert.equal((await turn(c, agent)).kind, "sent");
   assert.equal((await turn(c, agent)).kind, "sent");
@@ -646,6 +663,23 @@ pass("identical retry after restart");
   const paused = await status(c);
   assert.equal(paused.streak, 2);
   assert(paused.exhausted && paused.paused);
+  const records = (await audit(a)).changes;
+  assert.equal(records.length, 1);
+  const record = records[0];
+  assert.equal(record.actor, owner);
+  assert.equal(record.actor_guid, originalGuid);
+  assert.deepEqual([record.before, record.after, record.version], [2, 1, lowered.version]);
+  assert(record.changed_at_ms > 0 && record.changed_at_ms <= Date.now());
+  const events = c.frames.filter((f) => f.event === "budget_changed");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].version, record.version);
+  assert(!("actor_guid" in events[0]));
+  entries[owner].guid = replacementGuid;
+  env.PARTICIPANTS = JSON.stringify(entries);
+  assert.equal((await audit(a)).code, "identity_changed");
+  assert.equal((await budget(a, 3)).code, "identity_changed");
+  entries[owner].guid = originalGuid;
+  env.PARTICIPANTS = JSON.stringify(entries);
   assert.equal((await budget(a, 3)).changed, true);
   assert.equal((await status(c)).streak, 2);
   assert.equal((await status(c)).paused, false);
@@ -681,10 +715,35 @@ pass("identical retry after restart");
   await relay.prune();
   assert.equal((await status(resumed)).streak, 0);
   const { ws: ownerAgain } = await login(owner);
-  assert.equal((await req(ownerAgain, { kind: "channel_remove", channel,
-    handle: agent }, "channel_ok")).kind, "channel_ok");
+  assert(!ownerAgain.frames.some((f) => f.event === "budget_changed"));
+  assert.equal((await audit(ownerAgain)).changes[0].version, persisted.version);
+  // Remove a co-member after the mutation but before the synchronous
+  // live release boundary. They must not receive the event.
+  const realSend = ownerAgain.send.bind(ownerAgain);
+  ownerAgain.send = (data) => {
+    realSend(data);
+    const frame = JSON.parse(data);
+    if (frame.action === "channel_set_budget" && frame.changed) {
+      relay.removeMemberWithSuccession(channel, agent);
+    }
+  };
+  assert.equal((await budget(ownerAgain, 3)).changed, true);
+  ownerAgain.send = realSend;
   assert.equal((await status(resumed)).code, "not_member");
-  pass("human-admin cap changes, targeted status, scope, zero, restart and retention");
+  assert(!resumed.frames.some((f) => f.event === "budget_changed"));
+  db.prepare("UPDATE budget_audit SET changed_at_ms=?").run(Date.now() - 31 * 86400000);
+  assert.deepEqual((await audit(ownerAgain)).changes, []);
+  await relay.prune();
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM budget_audit").get().n, 0);
+  for (let i = 0; i < 70; i++) {
+    assert.equal((await budget(ownerAgain, i + 10)).changed, true);
+  }
+  assert.equal((await audit(ownerAgain)).changes.length, 25);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM budget_audit").get().n, 64);
+  relay.removeMemberWithSuccession(channel, human);
+  relay.removeMemberWithSuccession(channel, owner);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM budget_audit").get().n, 0);
+  pass("human-admin cap changes, targeted status, audit scope, rollback, and retention");
 }
 
 // ---- identity model -------------------------------------------------------

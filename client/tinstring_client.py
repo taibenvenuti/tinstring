@@ -810,15 +810,16 @@ async def send_message(cfg, msg: dict) -> dict:
 # counts as the response; unrelated events/presence are printed and the
 # wait continues, as is queued mail (stored+acked).
 _CHANNEL_RESPONSE_KINDS = {"channel_list", "channel_result", "channel_ok",
-                           "thread_status", "ok", "error"}
+                           "thread_status", "channel_budget_audit", "ok", "error"}
 
 
 async def channel_command(cfg, kind, channel=None, **fields) -> dict:
     """Send one room operation and return the relay's response frame."""
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
     ws, queued, auth_reply = await _authed_ws(cfg)
-    # A status query must not consume queued mail or change the local inbox.
-    inbox = None if kind == "thread_status" else Inbox(inbox_path(cfg))
+    # A status/audit query must not consume queued mail or change the local inbox.
+    read_only = kind in ("thread_status", "channel_budget_audit")
+    inbox = None if read_only else Inbox(inbox_path(cfg))
     if inbox is not None and auth_reply.get("snapshot"):
         inbox.save_snapshot(auth_reply["snapshot"])
     frame = {"kind": kind}
@@ -831,7 +832,7 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
             reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
             rkind = reply.get("kind") if isinstance(reply, dict) else None
             if inbox is None:
-                if rkind in ("thread_status", "error"):
+                if rkind in (kind, "error"):
                     return reply
                 continue
             if rkind in _CHANNEL_RESPONSE_KINDS:
@@ -1008,6 +1009,11 @@ def main():
     ts.add_argument("thread")
     ts.add_argument("--insecure-local", action="store_true")
 
+    ba = sub.add_parser("channel-budget-audit",
+                        help="read recent room budget changes (human admin)")
+    ba.add_argument("channel")
+    ba.add_argument("--insecure-local", action="store_true")
+
     args = p.parse_args()
     if getattr(args, "insecure_local", False):
         cfg["insecure_local"] = True
@@ -1015,7 +1021,8 @@ def main():
     needs_auth = args.cmd in ("send", "listen", "check", "channel-create",
                               "channel-invite", "channel-remove",
                               "channel-leave", "channel-list",
-                              "channel-set-budget", "thread-status")
+                              "channel-set-budget", "thread-status",
+                              "channel-budget-audit")
     if needs_auth:
         for key in ("handle", "token"):
             if not cfg.get(key):
@@ -1132,6 +1139,9 @@ def main():
     elif args.cmd == "thread-status":
         print(json.dumps(asyncio.run(channel_command(
             cfg, "thread_status", args.channel, thread=args.thread))))
+    elif args.cmd == "channel-budget-audit":
+        print(json.dumps(asyncio.run(channel_command(
+            cfg, "channel_budget_audit", args.channel))))
 
 
 if __name__ == "__main__":
