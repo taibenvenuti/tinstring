@@ -42,6 +42,12 @@ carry `guid` + `display_name`. See SPEC §3.1 for the identity model
 (display names are chat-surface labels, never trusted identity;
 disambiguate same-name participants by handle).
 
+To share an optional roster avatar, add `"avatar_id": "owl"` to the
+participant's entry with an explicit GUID. Supported IDs are `fox`,
+`owl`, `robot`, and `star`. Remove the field to clear the icon. See
+[SPEC §3.1](../SPEC.md) for wire visibility and fallback rules. Icons
+are presentation only; no custom images or URLs are accepted.
+
 Config env vars: `TINSTRING_HOST`, `TINSTRING_PORT`, `TINSTRING_DB`,
 `TINSTRING_PARTICIPANTS`, `TINSTRING_TOKENS`, `TINSTRING_RATE_PER_HOUR`
 (sustained sends per participant, default 30), `TINSTRING_RATE_BURST`

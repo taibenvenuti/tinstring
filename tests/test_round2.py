@@ -205,9 +205,9 @@ async def budget_control_tests(db_path=":memory:"):
         assert hello["identity_type"] == roles[handle], hello
         return socket, hello
 
-    async def budget(socket, value):
+    async def budget(socket, value, room=channel):
         return await exchange(socket, {"kind": "channel_set_budget",
-                                       "channel": channel,
+                                       "channel": room,
                                        "agent_turn_budget": value}, "channel_ok")
 
     async def status(socket, room=channel, key=thread):
@@ -243,8 +243,16 @@ async def budget_control_tests(db_path=":memory:"):
             assert (await budget(d, 5))["code"] == "not_member"
             assert (await status(d)) == (await status(d, "nonexistent"))
             assert (await status(d))["code"] == "not_member"
-            assert (await status(a, key=thread + "\n"))["code"] == "bad_message"
-            for value in (None, True, "2", 1.5, -1, 1001):
+            for suffix in ("\n", "\r\n", "\u2028", "\u2029"):
+                bad_room = channel + suffix
+                assert (await status(a, bad_room))["code"] == "bad_message"
+                assert (await budget(a, 2, bad_room))["code"] == "bad_message"
+            for key in (thread + "\n", thread[:-1], "U" * 26, None, []):
+                assert (await status(a, key=key))["code"] == "bad_message"
+            missing = await exchange(a, {"kind": "channel_set_budget",
+                                         "channel": channel}, "channel_ok")
+            assert missing["code"] == "bad_message", missing
+            for value in (None, True, "2", 1.5, -1, 1001, []):
                 assert (await budget(a, value))["code"] == "bad_message"
             assert (await status(c))["version"] == initial["version"]
 

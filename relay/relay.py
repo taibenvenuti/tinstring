@@ -151,6 +151,10 @@ def enrolled_display_name(value):
             ord(c) < 0x20 or ord(c) == 0x7f for c in name):
         return None
     return name
+# Presentation only: no user-supplied paths, URLs, or embedded artwork.
+AVATAR_IDS = frozenset({"fox", "owl", "robot", "star"})
+
+
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
 DEFAULT_TURN_BUDGET = 6
 
@@ -193,7 +197,7 @@ def parse_participants_detailed(data):
     """Return (active, retired) participant dicts, in config order.
 
     Entries carry token_sha256 (None for tombstones), identity_type,
-    guid (normalized or None) and display_name (or None). Invalid
+    guid (normalized or None), display_name and optional avatar_id. Invalid
     handles/guids and later duplicate-guid entries are ignored; other
     malformed entries raise, as before.
     """
@@ -235,6 +239,10 @@ def parse_participants_detailed(data):
             if isinstance(value, dict) else None,
             "retired": is_retired,
         }
+        avatar_id = value.get("avatar_id") if isinstance(value, dict) else None
+        if not is_retired and guid and isinstance(avatar_id, str) \
+                and avatar_id in AVATAR_IDS:
+            entry["avatar_id"] = avatar_id
         (retired if is_retired else active)[handle] = entry
     return active, retired
 
@@ -1651,6 +1659,15 @@ class Relay:
                     or active["display_name"] or display
         return {"guid": guid, "display_name": display}
 
+    def avatar_profile(self, handle, guid):
+        """Current enrolled metadata only; never resolve via the registry."""
+        entry = self.participants.current.get(handle)
+        if entry and guid and entry.get("guid") == guid:
+            avatar_id = entry.get("avatar_id")
+            if avatar_id is not None:
+                return {"avatar_id": avatar_id}
+        return {}
+
     def sender_identity(self, handle, pinned_guid=None, verified=False):
         """{from_guid, from_guid_verified, from_display_name}.
 
@@ -1791,7 +1808,8 @@ class Relay:
                     "identity_type": self.identity_type(m["handle"]),
                     "online": bool(self.online.get(m["handle"])),
                     "capabilities": meta["capabilities"],
-                    "display_name": identity["display_name"]})
+                    "display_name": identity["display_name"],
+                    **self.avatar_profile(m["handle"], identity["guid"])})
             chan = self.store.channel(name)
             role = self.store.member(name, handle)["role"]
             channels.append({
@@ -2033,13 +2051,14 @@ class Relay:
             queued = self.store.queued_for(handle)
             was_online = bool(self.online.get(handle))
             self.online.setdefault(handle, {})[ws] = entry["token_sha256"]
-            await self.send_json(ws, {
+            await self.send_json(ws, lambda: {
                 "kind": "auth_ok", "protocol": 2, "handle": handle,
                 "guid": identity["guid"],
                 "identity_type": entry["identity_type"],
                 "capabilities": self.meta[handle]["capabilities"],
                 "display_name": identity["display_name"],
                 "queued": len(queued),
+                **self.avatar_profile(handle, identity["guid"]),
                 "snapshot": self.snapshot(handle)},
                 guard=self._send_guard(handle, ws))
             for item in queued:   # replay in seq order, rechecked per item
@@ -2316,6 +2335,11 @@ class Relay:
         await self.send_json(ws, response, guard=self._send_guard(handle, ws))
 
     async def channel_op(self, handle, ws, kind, frame):
+        if kind == "channel_list":
+            await self.send_json(
+                ws, lambda: {"kind": "channel_list", **self.snapshot(handle)},
+                guard=self._send_guard(handle, ws))
+            return
         async with self.lock:
             reply, events = self._channel_op_locked(handle, kind, frame)
         await self.send_json(ws, reply,
@@ -2328,11 +2352,6 @@ class Relay:
         """Mutate under lock; return (reply_frame, [(event...)]) to send."""
         store, known = self.store, self.participants.current
         ok = lambda **kw: {"kind": "channel_ok", "action": kind, **kw}
-
-        if kind == "channel_list":
-            snap = self.snapshot(handle)
-            return {"kind": "channel_list", "version": snap["version"],
-                    "channels": snap["channels"]}, []
 
         name = self._channel_name(frame)
 

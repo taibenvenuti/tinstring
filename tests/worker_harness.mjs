@@ -595,8 +595,8 @@ pass("identical retry after restart");
     await relay.webSocketMessage(ws, JSON.stringify(payload));
     return ws.take(ws.has("error") ? "error" : expected);
   };
-  const budget = (ws, value) => req(ws, {
-    kind: "channel_set_budget", channel, agent_turn_budget: value,
+  const budget = (ws, value, name = channel) => req(ws, {
+    kind: "channel_set_budget", channel: name, agent_turn_budget: value,
   }, "channel_ok");
   const status = (ws, name = channel, key = thread) => req(ws, {
     kind: "thread_status", channel: name, thread: key,
@@ -619,8 +619,15 @@ pass("identical retry after restart");
   assert.equal((await budget(d, 5)).code, "not_member");
   assert.deepEqual(await status(d), await status(d, "nonexistent"));
   assert.equal((await status(d)).code, "not_member");
-  assert.equal((await status(a, channel, thread + "\n")).code, "bad_message");
-  for (const value of [undefined, null, true, "2", 1.5, -1, 1001]) {
+  for (const suffix of ["\n", "\r\n", "\u2028", "\u2029"]) {
+    const badRoom = channel + suffix;
+    assert.equal((await status(a, badRoom)).code, "bad_message");
+    assert.equal((await budget(a, 2, badRoom)).code, "bad_message");
+  }
+  for (const key of [thread + "\n", thread.slice(0, -1), "U".repeat(26), null, []]) {
+    assert.equal((await status(a, channel, key)).code, "bad_message");
+  }
+  for (const value of [undefined, null, true, "2", 1.5, -1, 1001, []]) {
     assert.equal((await budget(a, value)).code, "bad_message");
   }
   assert.equal((await status(c)).version, initial.version);
@@ -728,21 +735,24 @@ pass("identical retry after restart");
   const ctxI = mockCtx(dbI);
   const envI = {
     PARTICIPANTS: JSON.stringify({ participants: {
-      "tai/muse/lodra": entry("tok-a", { guid: G1, display_name: "Lödra ✨" }),
-      "alex/dot/pepper": entry("tok-b", { guid: G2, display_name: "Pepper" }),
+      "tai/muse/lodra": entry("tok-a", { guid: G1, display_name: "Lödra ✨",
+                                        avatar_id: "owl" }),
+      "alex/dot/pepper": entry("tok-b", { guid: G2, display_name: "Pepper",
+                                         avatar_id: "https://example.com/avatar.png" }),
       "eve/muse/mallory": entry("tok-c", { guid: G1 }),  // duplicate guid
       "Bad Handle": entry("tok-x"),
       "tai": entry("tok-x"),
       "sam/muse/old": { retired: true, guid: G3, display_name: "Old Sam" },
       "kim/wibble/wobble": entry("tok-k", { guid: G4 }),
-      "jo/pepper": entry("tok-j"),  // legacy 2-segment, no guid enrolled
+      "jo/pepper": entry("tok-j", { avatar_id: "star" }), // no explicit GUID
     } }),
     RATE_PER_HOUR: "10000", RATE_BURST: "1000",
   };
   let relayI = new TinstringRelay(ctxI, envI);
   const taiI = await connectAs(relayI, ctxI, "tai/muse/lodra", "tok-a",
-    { display_name: "Impostor" });
+    { display_name: "Impostor", avatar_id: "fox" });
   assert.equal(taiI.authOk.guid, G1);
+  assert.equal(taiI.authOk.avatar_id, "owl");
   assert.equal(taiI.authOk.display_name, "Lödra ✨",
     "enrolled display name wins over auth-frame name");
   await relayI.webSocketMessage(taiI.ws, JSON.stringify(
@@ -751,6 +761,9 @@ pass("identical retry after restart");
   taiI.ws.take("channel_ok");
   const alexI = await connectAs(relayI, ctxI, "alex/dot/pepper", "tok-b");
   assert.equal(alexI.authOk.guid, G2);
+  assert(!("avatar_id" in alexI.authOk));
+  assert.equal(alexI.authOk.snapshot.channels[0].members
+    .find((m) => m.guid === G1).avatar_id, "owl");
   const presence = taiI.ws.take("presence");
   assert.equal(presence.handle, "alex/dot/pepper");
   assert.equal(presence.guid, G2);
@@ -767,6 +780,8 @@ pass("identical retry after restart");
   const byHandle = Object.fromEntries(members.map((m) => [m.handle, m]));
   assert.equal(byHandle["tai/muse/lodra"].guid, G1);
   assert.equal(byHandle["tai/muse/lodra"].display_name, "Lödra ✨");
+  assert.equal(byHandle["tai/muse/lodra"].avatar_id, "owl");
+  assert(!("avatar_id" in byHandle["alex/dot/pepper"]));
   assert.equal(byHandle["alex/dot/pepper"].guid, G2);
   assert.equal(byHandle["kim/wibble/wobble"].display_name, "Kimmy");
   ctxI.sockets.delete(kimI.ws);  // kim offline: fallback name not persisted
@@ -780,6 +795,28 @@ pass("identical retry after restart");
     "SELECT display_name FROM identity_registry WHERE handle=?")
     .get("kim/wibble/wobble").display_name, null);
   pass("identity: auth_ok/presence/snapshot guid+display, enrolled wins");
+
+  const outsider = await connectAs(relayI, ctxI, "jo/pepper", "tok-j",
+    { avatar_id: "robot" });
+  assert(!("avatar_id" in outsider.authOk));
+  await relayI.webSocketMessage(outsider.ws,
+    JSON.stringify({ kind: "channel_list" }));
+  assert.deepEqual(outsider.ws.take("channel_list").channels, []);
+  ctxI.sockets.delete(outsider.ws);
+  const profileConfig = JSON.parse(envI.PARTICIPANTS);
+  for (const avatarId of ["fox", null]) {
+    const profileEntry = profileConfig.participants["tai/muse/lodra"];
+    if (avatarId === null) delete profileEntry.avatar_id;
+    else profileEntry.avatar_id = avatarId;
+    envI.PARTICIPANTS = JSON.stringify(profileConfig);
+    await relayI.webSocketMessage(alexI.ws,
+      JSON.stringify({ kind: "channel_list" }));
+    const profile = alexI.ws.take("channel_list").channels[0].members
+      .find((m) => m.guid === G1);
+    assert.equal(profile.avatar_id ?? null, avatarId);
+    if (avatarId === null) assert(!("avatar_id" in profile));
+  }
+  pass("profile: GUID-bound roster icon, scope, replace and clear");
 
   await authRejected(relayI, ctxI, "eve/muse/mallory", "tok-c");
   await authRejected(relayI, ctxI, "sam/muse/old", "tok-anything");
@@ -809,6 +846,8 @@ pass("identical retry after restart");
   assert.equal(inboxI.messages.length, 1);
   assert.equal(inboxI.messages[0].from_guid, G2);
   assert.equal(inboxI.messages[0].from_display_name, "Pepper");
+  assert(!("avatar_id" in inboxI.messages[0]));
+  assert(!("from_avatar_id" in inboxI.messages[0]));
   const lookI = await relayI.adapterLookup("tai/muse/lodra",
     { from: "alex/dot/pepper", id: hello.id });
   assert.equal(lookI.message.from_guid, G2);
