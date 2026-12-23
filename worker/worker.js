@@ -654,6 +654,7 @@ export class TinstringRelay extends DurableObjectBase {
       }
       this.createCoreTables();
       this.ensureChannelBudgetColumn();
+      this.ensureRoomEpochs();
       this.ensureSenderGuidColumn();
       this.migrateLegacyArchives();
       this.normalizeAckedAt();
@@ -671,6 +672,7 @@ export class TinstringRelay extends DurableObjectBase {
     }
     this.createCoreTables();
     this.ensureChannelBudgetColumn();
+    this.ensureRoomEpochs();
     this.ensureSenderGuidColumn();
     // Rebuild a TEXT acked_at column (daaff4f) as INTEGER, preserving the
     // original ack instant; then merge/drop any plaintext archives a
@@ -943,6 +945,29 @@ export class TinstringRelay extends DurableObjectBase {
       if (changed) this.bumpMembership();
       this.sql.exec("INSERT INTO meta VALUES ('uncapped_default_v1', 1)");
     });
+  }
+
+  ensureRoomEpochs() {
+    // Separate identity table and persistent triggers keep the legacy
+    // channels schema compatible with prior versions and ensure deletion
+    // and recreation cannot reuse the same pinned room incarnation.
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS room_epochs (channel TEXT PRIMARY KEY, epoch TEXT NOT NULL)");
+      this.sql.exec(`CREATE TRIGGER IF NOT EXISTS room_epoch_insert
+        AFTER INSERT ON channels BEGIN
+        INSERT OR REPLACE INTO room_epochs VALUES (NEW.channel,lower(hex(randomblob(16))));
+        END`);
+      this.sql.exec(`CREATE TRIGGER IF NOT EXISTS room_epoch_delete
+        AFTER DELETE ON channels BEGIN DELETE FROM room_epochs WHERE channel=OLD.channel; END`);
+      const missing = this.sql.exec(`SELECT COUNT(*) AS n FROM channels c
+        WHERE NOT EXISTS (SELECT 1 FROM room_epochs e WHERE e.channel=c.channel)`).toArray()[0].n;
+      this.sql.exec("INSERT OR IGNORE INTO room_epochs SELECT channel,lower(hex(randomblob(16))) FROM channels");
+      if (missing) this.bumpMembership();
+    });
+  }
+
+  roomEpoch(channel) {
+    return this.sql.exec("SELECT epoch FROM room_epochs WHERE channel=?", channel).toArray()[0]?.epoch ?? null;
   }
 
   // Effective participants: active entries only (retired tombstones and
@@ -1251,6 +1276,7 @@ export class TinstringRelay extends DurableObjectBase {
       channels: mine.map(({ channel, role, budget }) => ({
         channel,
         role,
+        room_epoch: this.roomEpoch(channel),
         members: this.channelMembers(channel).map((m) => {
           const info = this.onlineInfo(m.handle);
           return {
@@ -2079,6 +2105,15 @@ export class TinstringRelay extends DurableObjectBase {
       if (!isHandle(expect.counterparty_handle)) return { error: true };
       out.counterparty_handle = expect.counterparty_handle;
     }
+    // A proactive start must pin the current room incarnation and both
+    // participants. Existing reply-only callers omit these fields.
+    if (expect.start_room !== undefined || expect.start_room_epoch !== undefined) {
+      if (typeof expect.start_room !== "string" || !CHANNEL_RE.test(expect.start_room) ||
+          typeof expect.start_room_epoch !== "string" || !/^[a-f0-9]{32}$/.test(expect.start_room_epoch) ||
+          !out.participant_guid || !out.counterparty_guid || !out.counterparty_handle) return { error: true };
+      out.start_room = expect.start_room;
+      out.start_room_epoch = expect.start_room_epoch;
+    }
     return out;
   }
 
@@ -2098,6 +2133,22 @@ export class TinstringRelay extends DurableObjectBase {
                  detail: "participant GUID does not match the " +
                    "pinned GUID; refusing (the handle may have " +
                    "been re-enrolled to a different agent)" };
+      }
+    }
+    if (exp.start_room_epoch && envelope) {
+      if (envelope.channel !== exp.start_room || this.roomEpoch(exp.start_room) !== exp.start_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"room incarnation does not match the initiation grant"};
+      }
+      if (!Array.isArray(envelope.to) || envelope.to.length !== 1 ||
+          envelope.to[0] !== exp.counterparty_handle || envelope.reply_to != null ||
+          envelope.thread !== envelope.id || envelope.type !== "message" ||
+          envelope.requires_human_approval !== false ||
+          (envelope.mentions != null && (!Array.isArray(envelope.mentions) || envelope.mentions.length))) {
+        return {code:"invalid_start",detail:"initiation envelope is outside the pinned grant scope"};
+      }
+      if (!this.memberRole(exp.start_room, handle) ||
+          !this.memberRole(exp.start_room, exp.counterparty_handle)) {
+        return {code:"not_member",detail:"both pinned participants must be current room members"};
       }
     }
     if (exp.counterparty_guid) {

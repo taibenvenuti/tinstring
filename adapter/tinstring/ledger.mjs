@@ -138,8 +138,28 @@ export function createLedger({ exec, transaction }) {
            "VALUES ('schema_version', '2')");
     });
   }
+  // Additive initiation metadata. Existing/legacy rows stay replies and
+  // keep their attempt-tracking migration version. No new tool is enabled
+  // by a ledger migration. This runs transactionally and is restart-safe.
+  transaction(() => {
+    const columns = exec("PRAGMA table_info(replies)").map(c => c.name);
+    if (!columns.includes("action")) exec("ALTER TABLE replies ADD COLUMN action TEXT NOT NULL DEFAULT 'reply'");
+    if (!columns.includes("start_grant_id")) exec("ALTER TABLE replies ADD COLUMN start_grant_id TEXT");
+    if (!columns.includes("start_room_epoch")) exec("ALTER TABLE replies ADD COLUMN start_room_epoch TEXT");
+    if (!columns.includes("start_attempt_count")) {
+      exec("ALTER TABLE replies ADD COLUMN start_attempt_count INTEGER NOT NULL DEFAULT 0");
+      exec("UPDATE replies SET start_attempt_count=2 WHERE action='start' AND attempted_at IS NOT NULL");
+    }
+  });
   exec(`CREATE INDEX IF NOT EXISTS replies_day ON replies(day, state)`);
+  exec(`CREATE INDEX IF NOT EXISTS starts_day ON replies(action, day, state)`);
 
+  const pruneStartClaims = now => {
+    // Never-attempted requests can be retired once their client IDs are
+    // stale; retain their fingerprint during the receipt retention period.
+    exec("UPDATE replies SET state='released',updated_at=? WHERE action='start' AND state='claimed' AND attempted_at IS NULL AND created_at < ?",now,now-CLAIM_TTL_MS);
+    exec("DELETE FROM replies WHERE action='start' AND state IN ('sent','released') AND updated_at < ?",now-RECEIPT_TTL_MS);
+  };
   const row = (claimKey) =>
     exec("SELECT * FROM replies WHERE claim_key = ?", claimKey)[0] ?? null;
   const view = (r, extra = {}) => ({
@@ -168,15 +188,17 @@ export function createLedger({ exec, transaction }) {
       // Unlimited skips only the quota comparison. Keep day accounting and
       // receipt/claim handling intact, including when a cap is restored.
       return transaction(() => {
+        pruneStartClaims(now);
         // Ageing deletes only never-attempted claims: an attempted
         // reservation may correspond to a relay-accepted envelope
         // and must stay recoverable however old it gets.
         exec("DELETE FROM replies WHERE state = 'claimed' " +
-             "AND attempted_at IS NULL AND created_at < ?",
+             "AND action = 'reply' AND attempted_at IS NULL AND created_at < ?",
              now - CLAIM_TTL_MS);
         exec("DELETE FROM replies WHERE state = 'sent' " +
              "AND updated_at < ?", now - RECEIPT_TTL_MS);
         const existing = row(claimKey);
+        if (existing && existing.action !== "reply") return { state: "denied", code: "id_conflict" };
         const day = dayOf(now);
         const repliesToday = exec(
           "SELECT COUNT(*) AS n FROM replies WHERE day = ? " +
@@ -227,6 +249,69 @@ export function createLedger({ exec, transaction }) {
       });
     },
 
+    // Proposed separate initiation claim. Both the common daily budget
+    // and the start-only budget/cooldown are enforced atomically. The
+    // caller hashes the canonical scope/body/subject/epoch fingerprint;
+    // changed use of a stable request ID never returns an old receipt.
+    claimStart({ claimKey, fingerprintHash, grantId, roomEpoch, maxPerDay,
+                 maxStartsPerDay, cooldownSeconds, now }) {
+      const validCap = n => Number.isInteger(n) && n >= 0 && n <= 1000;
+      if (!(maxPerDay === "unlimited" || validCap(maxPerDay)) ||
+          !validCap(maxStartsPerDay) || !Number.isInteger(cooldownSeconds) ||
+          cooldownSeconds < 0 || cooldownSeconds > 86400 ||
+          typeof claimKey !== "string" || !/^[a-f0-9]{64}$/.test(claimKey) ||
+          typeof fingerprintHash !== "string" || !/^[a-f0-9]{64}$/.test(fingerprintHash) ||
+          typeof grantId !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(grantId) ||
+          typeof roomEpoch !== "string" || !/^[a-f0-9]{32}$/.test(roomEpoch)) {
+        return { state: "denied", code: "start_grant_not_configured" };
+      }
+      return transaction(() => {
+        // Retain released start IDs/fingerprints past their 24 h input-ID
+        // lifetime. Unlike replies, changing the same start request ID
+        // after a definitive denial must not silently become a new send.
+        pruneStartClaims(now);
+        const existing = row(claimKey);
+        if (existing && (existing.action !== "start" || existing.body_hash !== fingerprintHash ||
+            existing.start_grant_id !== grantId || existing.start_room_epoch !== roomEpoch)) {
+          return { state: "denied", code: "id_conflict" };
+        }
+        const day = dayOf(now);
+        const repliesToday = exec("SELECT COUNT(*) AS n FROM replies WHERE day=? AND state IN ('claimed','sent')",day)[0].n;
+        const startsToday = exec("SELECT COUNT(*) AS n FROM replies WHERE day=? AND action='start' AND state IN ('claimed','sent')",day)[0].n;
+        if (existing?.state === "sent") return view(existing,{duplicate:true,repliesToday,startsToday});
+        if (existing?.state === "claimed" && existing.day === day) return view(existing,{resumed:true,repliesToday,startsToday});
+        const denial = maxPerDay !== "unlimited" && repliesToday >= maxPerDay
+          ? "daily_limit_exceeded" : startsToday >= maxStartsPerDay
+          ? "start_daily_limit_exceeded" : null;
+        if (denial) {
+          if (existing?.state === "claimed" && existing.attempted_at == null) {
+            exec("UPDATE replies SET state='released',updated_at=? WHERE claim_key=?",now,claimKey);
+          }
+          return { state:"denied",code:denial,repliesToday,startsToday,
+            claimRetained: Boolean(existing?.attempted_at != null) };
+        }
+        // Cross-midnight identical resume may already have reached the
+        // relay; reuse the persisted envelope, checking both today's caps.
+        if (existing?.state === "claimed") {
+          exec("UPDATE replies SET day=?,updated_at=? WHERE claim_key=?",day,now,claimKey);
+          return view(row(claimKey),{resumed:true,repliesToday:repliesToday+1,startsToday:startsToday+1});
+        }
+        const last = exec("SELECT MAX(created_at) AS t FROM replies WHERE action='start' AND state IN ('claimed','sent') AND claim_key<>?",claimKey)[0].t;
+        if (last != null && now - last < cooldownSeconds * 1000) {
+          return {state:"denied",code:"start_cooldown",retryAfter:Math.ceil((last + cooldownSeconds*1000 - now)/1000),repliesToday,startsToday};
+        }
+        if (existing?.state === "released") {
+          exec("UPDATE replies SET state='claimed',day=?,created_at=?,updated_at=?,attempted_at=NULL,envelope_hash=NULL,start_attempt_count=0 WHERE claim_key=?",day,now,now,claimKey);
+          return view(row(claimKey),{resumed:true,repliesToday:repliesToday+1,startsToday:startsToday+1});
+        }
+        const outgoingId=outgoingIdFor(claimKey), envelopeCreated=new Date(now).toISOString();
+        exec(`INSERT INTO replies (claim_key,outgoing_id,state,day,reply_to,body_hash,envelope_created,receipt,created_at,updated_at,action,start_grant_id,start_room_epoch)
+          VALUES (?,?,'claimed',?,'null',?,?,NULL,?,?,'start',?,?)`,
+          claimKey,outgoingId,day,fingerprintHash,envelopeCreated,now,now,grantId,roomEpoch);
+        return view(row(claimKey),{resumed:false,repliesToday:repliesToday+1,startsToday:startsToday+1});
+      });
+    },
+
     // Record, transactionally and BEFORE the relay send, that this
     // envelope may reach the relay. From here the reservation is
     // immutable: ageing and cap blocks retain it (see header).
@@ -238,12 +323,14 @@ export function createLedger({ exec, transaction }) {
         if (!existing) return { state: "missing" };
         if (existing.state === "sent") return view(existing,
           { duplicate: true });
+        if (existing.action === "start" && existing.state !== "claimed") return view(existing);
+        if (existing.action === "start") exec("UPDATE replies SET start_attempt_count=start_attempt_count+1 WHERE claim_key=?",claimKey);
         exec("UPDATE replies SET attempted_at = " +
              "COALESCE(attempted_at, ?), envelope_hash = " +
              "COALESCE(envelope_hash, ?), updated_at = ? " +
              "WHERE claim_key = ?",
           now, envelopeHash ?? null, now, claimKey);
-        return view(row(claimKey));
+        return view(row(claimKey), { previouslyAttempted: existing.attempted_at != null });
       });
     },
 
@@ -264,11 +351,18 @@ export function createLedger({ exec, transaction }) {
 
     // Relay definitively denied the send: free the claim and its cap
     // slot. Never releases a sent row.
-    release({ claimKey }) {
+    release({ claimKey, now = Date.now() }) {
       return transaction(() => {
         const existing = row(claimKey);
         if (!existing) return { state: "missing" };
         if (existing.state === "sent") return view(existing);
+        if (existing.action === "start") {
+          // A definitive refusal clears a single attempt only. If another
+          // identical call reached markAttempted, it may still be in flight.
+          if (existing.start_attempt_count > 1) return view(existing,{claimRetained:true});
+          exec("UPDATE replies SET state='released',updated_at=? WHERE claim_key=?",now,claimKey);
+          return { state: "released" };
+        }
         exec("DELETE FROM replies WHERE claim_key = ?", claimKey);
         return { state: "released" };
       });
@@ -306,6 +400,7 @@ export class ReplyLedger extends DurableObjectBase {
     });
   }
   async claim(args) { return this.ledger.claim(args); }
+  async claimStart(args) { return this.ledger.claimStart(args); }
   async markAttempted(args) { return this.ledger.markAttempted(args); }
   async complete(args) { return this.ledger.complete(args); }
   async release(args) { return this.ledger.release(args); }

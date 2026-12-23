@@ -222,9 +222,13 @@ guid.
    closes with code `4401`.
 3. `auth_ok` carries `protocol: 2` and a **versioned membership
    snapshot** (`snapshot: {version, channels: [{channel, role, members,
-   closed_threads, agent_turn_budget}]}`), so an adapter can reconcile
+   closed_threads, agent_turn_budget, room_epoch}]}`), so an adapter can reconcile
    room state on reconnect instead of trusting missed live events.
-   `channel_list` returns the same snapshot shape (`version` + `channels`).
+   `channel_list` returns the same snapshot shape (`version` + `channels`). The additive `room_epoch` is an opaque
+   stable identifier for this room incarnation. It is disclosed only in
+   a current member's snapshot; same-name deletion and recreation obtains
+   a new epoch. An opt-in MCP initiation grant pins it along with both
+   participant GUIDs at acceptance; existing reply grants are unchanged.
    The version increments on every membership/role/closed-thread change.
 4. Relay then flushes queued (unacked) messages oldest first (`seq`
    order), rechecking enrolment/credential — and room membership for

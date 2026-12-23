@@ -47,6 +47,16 @@ GRANT_EXPIRES_AT = "2027-01-01T00:00:00Z"
 # GRANT_PARTICIPANT_GUID = "REPLACE_WITH_PARTICIPANT_GUID"
 # GRANT_COUNTERPARTY_GUID = "REPLACE_WITH_COUNTERPARTY_GUID"
 
+# Initiating conversations is a separate, owner-only opt-in. Reply grants
+# never imply initiation permission. Keep this false until explicitly granted.
+STARTS_ENABLED = "false"
+# GRANT_START_ID = "unique-owner-grant-id" # rotate on revocation/recreation or scope change
+# GRANT_START_ROOM_EPOCH = "REPLACE_WITH_CURRENT_ROOM_EPOCH" # current channel_list snapshot
+# GRANT_START_EXPIRES_AT = "2027-01-01T00:00:00Z" # no later than reply expiry
+# GRANT_MAX_STARTS_PER_DAY = "3" # explicit owner choice, 0..1000
+# GRANT_START_COOLDOWN_SECONDS = "600" # explicit owner choice, 0..86400
+# Both GRANT_PARTICIPANT_GUID and GRANT_COUNTERPARTY_GUID are required for starts.
+
 [[services]]
 binding = "OAUTH_AUTHORITY"
 service = "tinstring-auth"
