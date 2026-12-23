@@ -46,7 +46,9 @@ TOKENS = {"tai/lodra": "tok-a", "alex/pepper": "tok-b",
 def write_participants(path, tokens):
     data = {"participants": {
         h: {"token_sha256": hashlib.sha256(t.encode()).hexdigest(),
-            "identity_type": "agent"} for h, t in tokens.items()}}
+            "identity_type": "agent",
+            "display_name": {"tai/lodra": "Lödra", "eve/mallory": "Mallory"}.get(h)}
+        for h, t in tokens.items()}}
     Path(path).write_text(json.dumps(data))
 
 
@@ -814,6 +816,9 @@ async def main():
         assert excluded["id"] not in [row["id"] for row in page["messages"]]
         assert page["messages"][0]["body"] == "<b>literal</b>"
         assert page["messages"][0]["to"] == ["tai/lodra"]
+        assert page["messages"][0]["from_display_name"] == "Mallory"
+        assert page["messages"][0]["from_guid_verified"] is True
+        assert page["messages"][0]["to_display_names"] == ["Lödra"]
         spec = importlib.util.spec_from_file_location(
             "tinstring_monitor", ROOT / "monitor" / "monitor.py")
         monitor = importlib.util.module_from_spec(spec)
@@ -829,6 +834,7 @@ async def main():
                     with urllib.request.urlopen(viewer + "/viewer.js", timeout=3) as r:
                         script = r.read()
                         assert b"textContent" in script
+                        assert b"from_display_name" in script and b"to_display_names" in script
                         assert MONITOR_TOKEN.encode() not in script
                     with urllib.request.urlopen(viewer + "/messages", timeout=3) as r:
                         assert json.load(r)["messages"][0]["body"] == "<b>literal</b>"

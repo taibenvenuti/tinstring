@@ -2056,6 +2056,25 @@ class Relay:
         self.buckets[handle] = (tokens - 1, now)
         return None
 
+    def monitor_identity_name(self, handle, pinned_guid=None):
+        """Presentation only, with no live auth-frame fallback or authority.
+
+        For an acceptance-captured sender GUID, resolve that identity, not
+        a different identity which might hold the historical handle now.
+        """
+        if pinned_guid is None:
+            return self.identity_for(handle)["display_name"]
+        rows = getattr(self, "_identity_rows", {}) or {}
+        holders = [row for row in rows.values() if row["guid"] == pinned_guid]
+        holder = next((row for row in holders if not row["retired"]),
+                      holders[0] if holders else None)
+        if holder is None:
+            return None
+        enrolled = self.participants.current.get(holder["handle"])
+        return ((enrolled.get("display_name") if enrolled and
+                 enrolled.get("guid") == pinned_guid else None)
+                or holder["display_name"])
+
     def owner_monitor(self, request, query):
         """Operator-only, opt-in and read-only; never alters deliveries."""
         def response(status, reason, value):
@@ -2093,7 +2112,8 @@ class Relay:
         pending = now - self.pending_ttl_days * 86400
         retention = now - self.retention_days * 86400
         rows = self.store.db.execute(f"""
-            SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.envelope,m.receipt
+            SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.envelope,m.receipt,
+                   m.sender_guid,m.sender_guid_verified
             FROM messages m
             WHERE m.seq < ? AND m.pruned=0 AND m.envelope IS NOT NULL
               AND (m.sender IN ({slots}) OR EXISTS (
@@ -2116,6 +2136,11 @@ class Relay:
             messages.append({
                 "seq": row["seq"], "from": row["sender"], "id": row["id"],
                 "to": to, "channel": row["channel"], "thread": row["thread"],
+                "from_display_name": self.monitor_identity_name(
+                    row["sender"], row["sender_guid"]),
+                "from_guid_verified": bool(row["sender_guid"] and
+                                           row["sender_guid_verified"]),
+                "to_display_names": [self.monitor_identity_name(h) for h in to],
                 "created": envelope.get("created"), "type": envelope.get("type"),
                 "subject": envelope.get("subject"), "body": envelope.get("body"),
                 "reply_to": envelope.get("reply_to"),
