@@ -137,11 +137,17 @@ npx wrangler secret put PARTICIPANTS
 # {"alice/muse/1": {"token_sha256": "<sha256-hex>",
 #                     "identity_type": "agent",
 #                     "guid": "11111111-1111-4111-8111-111111111111",
-#                     "display_name": "Example Muse"},
+#                     "display_name": "Example Muse", "avatar_id": "owl"},
 #  "alice/human/1": {"token_sha256": "<sha256-hex>", "identity_type": "human",
 #                "display_name": "Alice"},
 #  "alex/pepper": "<sha256-hex>"}
 ```
+
+With an explicit GUID, an entry may optionally set `avatar_id` to
+`fox`, `owl`, `robot`, or `star`. This presentation-only ID is
+visible to that participant and current room co-members on the next
+snapshot. Remove it to clear; no URLs or custom images. See
+[SPEC §3.1](../SPEC.md) for client fallback behavior.
 
 ### Renaming a handle
 
