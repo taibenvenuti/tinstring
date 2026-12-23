@@ -148,7 +148,7 @@ variables and config paths are still supported where documented.
 
 - **v0 (implemented):** direct messaging over the relay above.
 - **v0.2 (implemented):** group rooms with server-side membership/admins,
-  presence, mentions, loop prevention (agent-turn budgets, rate limits),
+  presence, mentions, loop prevention (repeated causal exchanges, rate limits; optional moderation limits),
   idempotent sends, durable SQLite client inbox, revocation/retention.
   See [`SPEC.md`](SPEC.md) §12.
 - **v0.3 / protocol v2 (implemented):** scoped `(from,id)` delivery

@@ -156,7 +156,21 @@ AVATAR_IDS = frozenset({"fox", "owl", "robot", "star"})
 
 
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
-DEFAULT_TURN_BUDGET = 6
+# Reserved storage value above the wire range. Older relay versions see a
+# large finite limit on rollback, rather than a negative cap that blocks
+# every send. Current versions never use this value as a length limit.
+UNLIMITED_BUDGET = 1001
+
+
+def parse_budget(value):
+    if value == "unlimited":
+        return UNLIMITED_BUDGET
+    if type(value) in (int, float) and 0 <= value <= 1000 and int(value) == value:
+        return int(value)
+    raise Reject("bad_message", "agent_turn_budget must be an int 0..1000 or unlimited")
+
+def budget_wire(value):
+    return "unlimited" if value == UNLIMITED_BUDGET else value
 BUDGET_AUDIT_MS = 30 * 86_400_000
 BUDGET_AUDIT_MAX = 64
 BUDGET_AUDIT_PAGE = 25
@@ -415,7 +429,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS channels (
     name TEXT PRIMARY KEY,
     created_by TEXT NOT NULL,
-    agent_turn_budget INTEGER NOT NULL DEFAULT 6,
+    agent_turn_budget INTEGER NOT NULL DEFAULT 1001,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS channel_members (
@@ -499,7 +513,22 @@ class Store:
         self._merge_archives()
         self._normalize_timestamps()
         self._ensure_sender_guid()
+        self._remove_default_budget()
         self.db.commit()
+
+    def _remove_default_budget(self):
+        # One-time upgrade: legacy unmodified default-six rooms become
+        # uncapped. Retain non-default values and recorded human choices.
+        if self.db.execute("SELECT 1 FROM meta WHERE key='uncapped_default_v1'").fetchone():
+            return
+        changed = self.db.execute(
+            "UPDATE channels SET agent_turn_budget=1001 "
+            "WHERE agent_turn_budget=6 AND NOT EXISTS "
+            "(SELECT 1 FROM budget_audit WHERE channel=channels.name AND after=6)"
+        ).rowcount
+        if changed:
+            self._bump_membership()
+        self.db.execute("INSERT INTO meta VALUES ('uncapped_default_v1', 1)")
 
     def _ensure_sender_guid(self):
         """Add sender_guid provenance columns to a pre-existing store.
@@ -1001,6 +1030,54 @@ class Store:
             streak += 1
         return streak
 
+    def repeated_exchange(self, envelope, sender_guid, recipients):
+        """Detect a demonstrated repeated causal cycle, not total turns.
+
+        Look only at the last 11 accepted, visible messages in this
+        conversation thread. A human message, unverified attribution, missing body,
+        unrelated reply, or message invisible to the candidate breaks
+        the chain. Match content and participants, not generated IDs
+        or repeated Re: prefixes. No persistent fingerprints.
+        """
+        handle = envelope["from"]
+        if not sender_guid or not recipients or not envelope.get("reply_to"):
+            return None
+        rows = self.db.execute(
+            "SELECT sender, id, sender_type, sender_guid, sender_guid_verified, "
+            "envelope, receipt, created_at FROM messages "
+            "WHERE channel IS ? AND thread=? ORDER BY seq DESC LIMIT 11",
+            (envelope["channel"], envelope["thread"])
+        ).fetchall()
+        def signature(guid, msg, to):
+            subject = re.sub(r"^(?:re:[ \t]*)+", "", msg.get("subject", ""),
+                             flags=re.IGNORECASE)
+            return (guid, tuple(sorted(to)), msg.get("type"), subject,
+                    msg.get("body"), msg.get("requires_human_approval"),
+                    tuple(sorted(msg.get("mentions") or [])))
+        chain = [signature(sender_guid, envelope, recipients)]
+        next_msg = envelope
+        for row in rows:
+            if (row["sender_type"] != "agent" or not row["sender_guid_verified"]
+                    or not row["sender_guid"] or row["envelope"] is None
+                    or row["created_at"] < time.time() - 3600):
+                break
+            msg = json.loads(row["envelope"])
+            to = json.loads(row["receipt"]).get("recipients", [])
+            if (handle != row["sender"] and handle not in to
+                    or next_msg.get("reply_to") != {"from": row["sender"], "id": row["id"]}
+                    or next_msg["from"] not in to):
+                break
+            chain.append(signature(row["sender_guid"], msg, to))
+            next_msg = msg
+        # The candidate must complete a third identical cycle of 2..4
+        # causally-linked agent messages with at least two unique senders.
+        for period in range(2, 5):
+            if len(chain) >= 3 * period:
+                a, b, c = (chain[i * period:(i + 1) * period] for i in range(3))
+                if a == b == c and len({sig[0] for sig in a}) >= 2:
+                    return period
+        return None
+
     def prune(self, retention_days, pending_ttl_days=30,
               tombstone_days=90):
         """Hard retention boundaries, identical semantics in both relays.
@@ -1113,7 +1190,7 @@ class Store:
         return record
 
     def channel_budget_audit(self, name):
-        return [dict(row) for row in self.db.execute(
+        return [dict(row, before=budget_wire(row["before"]), after=budget_wire(row["after"])) for row in self.db.execute(
             "SELECT version, channel, before, after, actor, actor_guid, changed_at_ms "
             "FROM budget_audit WHERE channel=? AND changed_at_ms>=? "
             "ORDER BY version DESC LIMIT ?",
@@ -1858,7 +1935,7 @@ class Relay:
             channels.append({
                 "channel": name, "role": role, "members": members,
                 "closed_threads": self.store.closed_threads_of(name),
-                "agent_turn_budget": chan["agent_turn_budget"]})
+                "agent_turn_budget": budget_wire(chan["agent_turn_budget"])})
         return {"version": self.store.membership_version(),
                 "channels": channels}
 
@@ -2246,7 +2323,7 @@ class Relay:
                 if sender_type == "agent":
                     budget = self.store.channel(
                         envelope["channel"])["agent_turn_budget"]
-                    if self.store.agent_streak(envelope["channel"],
+                    if budget != UNLIMITED_BUDGET and self.store.agent_streak(envelope["channel"],
                                                envelope["thread"]) >= budget:
                         raise Reject(
                             "turn_budget_exhausted",
@@ -2254,6 +2331,13 @@ class Relay:
                             "this thread; a human message resets it",
                             paused_reason="turn_budget_exhausted",
                             agent_turn_budget=budget)
+            if self.identity_type(handle) == "agent":
+                period = self.store.repeated_exchange(
+                    envelope, self.identity_for(handle)["guid"], recipients)
+                if period is not None:
+                    raise Reject("loop_detected",
+                                 "repeated causal exchange; preserve follow-up without automatic retry",
+                                 loop_period=period, repeat_count=3)
             retry_after = self.rate_check(handle)
             if retry_after is not None:
                 raise Reject("rate_limited", "send rate limit exceeded",
@@ -2358,12 +2442,7 @@ class Relay:
             if not self._send_guard(handle, ws)():
                 return
             guid = self._human_budget_admin(handle, ws, name)
-            budget = frame.get("agent_turn_budget")
-            if type(budget) not in (int, float) or not 0 <= budget <= 1000 \
-                    or int(budget) != budget:
-                raise Reject("bad_message",
-                             "agent_turn_budget must be an int 0..1000")
-            budget = int(budget)
+            budget = parse_budget(frame.get("agent_turn_budget"))
             try:
                 change = self.store.set_channel_budget(name, budget, handle, guid)
             except sqlite3.Error:
@@ -2373,13 +2452,13 @@ class Relay:
                        if change and m["handle"] != handle
                        for peer in self.online.get(m["handle"], {})]
         reply = {"kind": "channel_ok", "action": "channel_set_budget",
-                 "channel": name, "agent_turn_budget": budget,
+                 "channel": name, "agent_turn_budget": budget_wire(budget),
                  "changed": change is not None, "version": version}
         await self.send_json(ws, reply, guard=self._send_guard(handle, ws, name))
         if change:
             event = {"kind": "channel_event", "event": "budget_changed",
                      "channel": name, "handle": None, "by": handle,
-                     "before": change["before"], "after": budget, "version": version}
+                     "before": budget_wire(change["before"]), "after": budget_wire(budget), "version": version}
             await asyncio.gather(
                 *(self.send_json(peer, event,
                                 guard=self._budget_event_guard(target, peer, name, version))
@@ -2416,11 +2495,11 @@ class Relay:
             streak = self.store.agent_streak(name, thread)
             budget = chan["agent_turn_budget"]
             closed = self.store.thread_closed(name, thread)
-            exhausted = streak >= budget
+            exhausted = budget != UNLIMITED_BUDGET and streak >= budget
             reason = "thread_closed" if closed else (
                 "turn_budget_exhausted" if exhausted else None)
             return {"kind": "thread_status", "channel": name, "thread": thread,
-                    "streak": streak, "agent_turn_budget": budget,
+                    "streak": streak, "agent_turn_budget": budget_wire(budget),
                     "paused": reason is not None, "paused_reason": reason,
                     "exhausted": exhausted, "closed": closed,
                     "version": self.store.membership_version()}
@@ -2453,16 +2532,13 @@ class Relay:
                 raise Reject("channel_exists", f"channel exists: {name}")
             members = _handle_list(frame.get("members", []), "members",
                                    allow_empty=True)
-            budget = frame.get("agent_turn_budget", DEFAULT_TURN_BUDGET)
-            if type(budget) is not int or not 0 <= budget <= 1000:
-                raise Reject("bad_message",
-                             "agent_turn_budget must be an int 0..1000")
+            budget = parse_budget(frame.get("agent_turn_budget", "unlimited"))
             unknown = [h for h in members if h not in known]
             added = [h for h in members if h in known]
             store.create_channel(name, handle, added, budget)
             reply = ok(channel=name,
                        members=[handle] + [h for h in added if h != handle],
-                       unknown=unknown, agent_turn_budget=budget)
+                       unknown=unknown, agent_turn_budget=budget_wire(budget))
             return reply, [(name, "created", handle, added, {})]
 
         if kind == "channel_leave":
