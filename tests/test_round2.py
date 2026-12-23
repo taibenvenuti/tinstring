@@ -459,7 +459,151 @@ async def budget_control_tests(db_path=":memory:"):
           "restart and retention")
 
 
+async def causal_loop_tests(db_path):
+    owner, a, b, c = "alice/human/1", "alice/muse/1", "alice/dot/1", "alice/openclaw/1"
+    entries = {h: {"identity_type": "human" if h == owner else "agent",
+                   "token_sha256": hashlib.sha256(h.encode()).hexdigest()}
+               for h in (owner, a, b, c)}
+
+    class Config:
+        current = parse_participants(entries)
+        config_nonempty = True
+        def reload_if_changed(self):
+            return False
+
+    # Simulate the predecessor database: default six room, explicit
+    # non-default room, and a recorded human choice of six.
+    store = Store(db_path)
+    store.create_channel("old-default", owner, [a,b], 6)
+    store.create_channel("old-manual", owner, [a,b], 3)
+    store.create_channel("old-audited", owner, [a,b], 4)
+    store.set_channel_budget("old-audited", 6, owner, "synthetic-guid")
+    store.db.execute("DELETE FROM meta WHERE key='uncapped_default_v1'")
+    store.db.commit()
+    store.db.close()
+    store = Store(db_path)
+    assert store.channel("old-default")["agent_turn_budget"] == 1001
+    assert store.channel("old-manual")["agent_turn_budget"] == 3
+    assert store.channel("old-audited")["agent_turn_budget"] == 6
+    version = store.membership_version()
+    store.db.close()
+    store = Store(db_path)
+    assert store.membership_version() == version
+    relay = Relay(Config(), store)
+    relay.rate_burst = relay.rate_per_hour = 1000
+
+    async def req(ws, frame, expected):
+        await ws.send(json.dumps(frame))
+        while True:
+            result = json.loads(await asyncio.wait_for(ws.recv(), 3))
+            if result["kind"] in (expected, "error"):
+                return result
+
+    try:
+        async with serve(relay.handle, "127.0.0.1", 0) as listener, AsyncExitStack() as stack:
+            url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+            sockets = {}
+            for h in (owner,a,b,c):
+                sockets[h] = await stack.enter_async_context(connect(url))
+                assert (await req(sockets[h], {"kind":"auth","handle":h,"token":h}, "auth_ok"))["kind"] == "auth_ok"
+            room = "loop-room"
+            created = await req(sockets[owner], {"kind":"channel_create","channel":room,"members":[a,b,c]}, "channel_ok")
+            assert created["agent_turn_budget"] == "unlimited", created
+
+            async def turn(handle, other, thread, body, previous=None, subject="progress", channel=room):
+                msg = make_message({"handle":handle}, other, channel, "message",
+                                   subject, body, thread=thread, reply_to=previous)
+                result = await req(sockets[handle], {"kind":"send","message":msg}, "sent")
+                return result, {"from":handle,"id":msg["id"]}
+
+            thread, previous = new_id(), None
+            for i in range(1002):
+                sender, target = (a,b) if i % 2 == 0 else (b,a)
+                result, previous = await turn(sender,target,thread,f"real progress {i}",previous)
+                assert result["kind"] == "sent", result
+            status = await req(sockets[a], {"kind":"thread_status","channel":room,"thread":thread}, "thread_status")
+            assert status["streak"] == 1002 and not status["paused"], status
+
+            thread, previous = new_id(), None
+            for i in range(6):
+                sender, target = (a,b) if i % 2 == 0 else (b,a)
+                result, new_key = await turn(sender,target,thread,"ping" if sender==a else "pong",
+                                             previous, "Re: " * i + "cycle")
+                if i < 5:
+                    assert result["kind"] == "sent", result
+                    previous = new_key
+                else:
+                    assert result["code"] == "loop_detected" and result["loop_period"] == 2, result
+            result, previous = await turn(b,a,thread,"new finding",previous,"Re: cycle")
+            assert result["kind"] == "sent", result
+            # A human reply breaks a previously repetitive causal chain.
+            thread, previous = new_id(), None
+            for i in range(5):
+                sender, target = (a,b) if i % 2 == 0 else (b,a)
+                result, previous = await turn(sender,target,thread,
+                                              "ping" if sender==a else "pong",
+                                              previous,"cycle")
+                assert result["kind"] == "sent", result
+            result, previous = await turn(owner,b,thread,"human intervention")
+            assert result["kind"] == "sent", result
+            for i in range(5):
+                sender, target = (b,a) if i % 2 == 0 else (a,b)
+                result, previous = await turn(sender,target,thread,
+                                              "ping" if sender==a else "pong",
+                                              previous,"cycle")
+                assert result["kind"] == "sent", result
+            # Repeated but non-causal notifications from one sender are not loops.
+            thread = new_id()
+            for _ in range(8):
+                result, _ = await turn(a,b,thread,"same alert")
+                assert result["kind"] == "sent", result
+
+            # A causal group broadcast may have a three-agent cycle.
+            thread, previous = new_id(), None
+            for i in range(9):
+                sender = (a,b,c)[i % 3]
+                result,key = await turn(sender,"all",thread,f"cycle phase {i%3}",previous)
+                if i < 8:
+                    assert result["kind"] == "sent", result
+                    previous = key
+                else:
+                    assert result["code"] == "loop_detected" and result["loop_period"] == 3, result
+            # Same length/wording through private subsets lacks candidate-visible
+            # evidence; do not infer a loop from messages the sender cannot see.
+            thread, previous = new_id(), None
+            for i in range(12):
+                sender, target = (a,b,c)[i%3], (b,c,a)[i%3]
+                result,previous = await turn(sender,target,thread,f"cycle phase {i%3}",previous)
+                assert result["kind"] == "sent", result
+
+            # Direct conversations use the same causal detector.
+            thread, previous = new_id(), None
+            for i in range(6):
+                sender, target = (a,b) if i % 2 == 0 else (b,a)
+                result, key = await turn(sender,target,thread,
+                                         "ping" if sender==a else "pong",
+                                         previous,"direct-cycle",channel=None)
+                if i < 5:
+                    assert result["kind"] == "sent", result
+                    previous = key
+                else:
+                    assert result["code"] == "loop_detected", result
+
+            # Human can still set an explicit budget and remove it.
+            for value in (0, "unlimited"):
+                r = await req(sockets[owner], {"kind":"channel_set_budget","channel":room,
+                                               "agent_turn_budget":value}, "channel_ok")
+                assert r["agent_turn_budget"] == value, r
+            r = await req(sockets[owner], {"kind":"channel_budget_audit","channel":room}, "channel_budget_audit")
+            assert r["changes"][0]["after"] == "unlimited", r
+    finally:
+        store.db.close()
+    print("PASS uncapped defaults, legacy migration and causal loop detection")
+
+
 async def main():
+    with tempfile.TemporaryDirectory(prefix="tinstring-loop-") as tmp:
+        await causal_loop_tests(str(Path(tmp) / "loop.db"))
     await unit_write_boundary_race()
     with tempfile.TemporaryDirectory(prefix="tinstring-budget-") as tmp:
         await budget_control_tests(str(Path(tmp) / "budget.db"))

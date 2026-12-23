@@ -54,7 +54,7 @@
 //   RETENTION_DAYS    prune bodies this long after final ack (default 30)
 //   PENDING_TTL_DAYS  expire unacked deliveries after this (default 30)
 //   TOMBSTONE_DAYS    delete idempotency tombstones after this (default 90)
-//   AGENT_TURN_BUDGET consecutive agent messages per room thread (default 6)
+//   Legacy AGENT_TURN_BUDGET ignored; rooms default to unlimited.
 //
 // Adapter RPC: the RelayAdapter WorkerEntrypoint (bottom of file) exposes
 // ping/inbox/ack/lookup/send for a named participant over a service
@@ -331,6 +331,13 @@ function envNumber(env, name, fallback,
   if (!Number.isFinite(n) || n < min || (positive && n <= 0)) return fallback;
   return integer ? Math.floor(n) : n;
 }
+
+// Positive reserved value outside the owner-settable range: predecessor
+// versions see a large finite cap on rollback, never an all-sends denial.
+const UNLIMITED_BUDGET = 1001;
+const budgetWire = (n) => n === UNLIMITED_BUDGET ? "unlimited" : n;
+const parseBudget = (value) => value === "unlimited" ? UNLIMITED_BUDGET :
+  Number.isInteger(value) && value >= 0 && value <= 1000 ? value : null;
 
 function sanitizeCapabilities(v) {
   if (!Array.isArray(v)) return [];
@@ -924,6 +931,18 @@ export class TinstringRelay extends DurableObjectBase {
     if (!cols.some((c) => c.name === "agent_turn_budget")) {
       this.sql.exec("ALTER TABLE channels ADD COLUMN agent_turn_budget INTEGER");
     }
+    // One-time migration of unmodified legacy defaults only. Keep explicit
+    // non-default values and recorded human choices.
+    this.ctx.storage.transactionSync(() => {
+      if (this.sql.exec("SELECT 1 AS x FROM meta WHERE key='uncapped_default_v1'").toArray().length) return;
+      const changeWhere = `WHERE (agent_turn_budget IS NULL OR agent_turn_budget=6)
+        AND NOT EXISTS (SELECT 1 FROM budget_audit
+          WHERE channel=channels.channel AND after=6)`;
+      const changed = this.sql.exec(`SELECT COUNT(*) AS n FROM channels ${changeWhere}`).toArray()[0].n;
+      this.sql.exec(`UPDATE channels SET agent_turn_budget=1001 ${changeWhere}`);
+      if (changed) this.bumpMembership();
+      this.sql.exec("INSERT INTO meta VALUES ('uncapped_default_v1', 1)");
+    });
   }
 
   // Effective participants: active entries only (retired tombstones and
@@ -1243,9 +1262,7 @@ export class TinstringRelay extends DurableObjectBase {
           };
         }),
         closed_threads: this.closedThreadsOf(channel),
-        agent_turn_budget: budget ??
-          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
-            { min: 0, integer: true }),
+        agent_turn_budget: budgetWire(budget ?? UNLIMITED_BUDGET),
       })),
     };
   }
@@ -1714,8 +1731,8 @@ export class TinstringRelay extends DurableObjectBase {
           else recipients.push(h);
         }
       }
-      if (identity === "agent") {
-        const budget = this.channelTurnBudget(channel);
+      const budget = this.channelTurnBudget(channel);
+      if (identity === "agent" && budget !== UNLIMITED_BUDGET) {
         const recent = this.sql.exec(
           `SELECT sender_identity FROM messages
            WHERE channel=? AND thread=? ORDER BY seq DESC LIMIT ?`,
@@ -1733,6 +1750,17 @@ export class TinstringRelay extends DurableObjectBase {
               agent_turn_budget: budget } } };
         }
       }
+    }
+
+    const loopPinError = this.adapterPinError(handle, expect, envelope);
+    if (loopPinError) return { error: loopPinError };
+    if (identity === "agent") {
+      const senderGuid = this.participants().get(handle)?.guid ??
+        this.identityFor(handle).guid;
+      const period = this.repeatedExchange(envelope, senderGuid, recipients);
+      if (period !== null) return { error: { code: "loop_detected",
+        detail: "repeated causal exchange; preserve follow-up without automatic retry",
+        extra: { loop_period: period, repeat_count: 3 } } };
     }
 
     const retryAfter = this.consumeRateToken(handle);
@@ -2346,11 +2374,48 @@ export class TinstringRelay extends DurableObjectBase {
     return { channel, role };
   }
 
+  repeatedExchange(envelope, senderGuid, recipients) {
+    // Match the exact causal chain, not conversation length. Read only a
+    // bounded suffix of retained, candidate-visible room messages.
+    const handle = envelope.from;
+    if (!senderGuid || !recipients.length || !envelope.reply_to) return null;
+    const signature = (guid, msg, to) => JSON.stringify([
+      guid, [...to].sort(), msg.type, (msg.subject ?? "").replace(/^(?:re:[ \t]*)+/i, ""),
+      msg.body, msg.requires_human_approval, [...(msg.mentions ?? [])].sort(),
+    ]);
+    const chain = [{ guid: senderGuid, sig: signature(senderGuid, envelope, recipients) }];
+    let next = envelope;
+    const cutoff = Date.now() - 3_600_000;
+    const rows = this.sql.exec(`SELECT sender, id, sender_identity, sender_guid,
+        sender_guid_verified, payload, recipients, received_at FROM messages
+        WHERE channel IS ? AND thread=? ORDER BY seq DESC LIMIT 11`,
+      envelope.channel, envelope.thread).toArray();
+    for (const row of rows) {
+      if (row.sender_identity !== "agent" || !row.sender_guid_verified ||
+          !row.sender_guid || row.payload === null || row.received_at < cutoff) break;
+      const msg = JSON.parse(row.payload);
+      const to = JSON.parse(row.recipients);
+      if ((handle !== row.sender && !to.includes(handle)) ||
+          next.reply_to?.from !== row.sender || next.reply_to?.id !== row.id ||
+          !to.includes(next.from)) break;
+      chain.push({ guid: row.sender_guid, sig: signature(row.sender_guid, msg, to) });
+      next = msg;
+    }
+    for (let period = 2; period <= 4; period++) {
+      if (chain.length < 3 * period) continue;
+      const pattern = chain.slice(0, period);
+      if (new Set(pattern.map(x => x.guid)).size >= 2 &&
+          chain.slice(0, 3 * period).every((x, i) => x.sig === pattern[i % period].sig)) {
+        return period;
+      }
+    }
+    return null;
+  }
+
   channelTurnBudget(channel) {
     return this.sql.exec(
       "SELECT agent_turn_budget FROM channels WHERE channel=?",
-      channel).toArray()[0]?.agent_turn_budget ??
-      envNumber(this.env, "AGENT_TURN_BUDGET", 6, { min: 0, integer: true });
+      channel).toArray()[0]?.agent_turn_budget ?? UNLIMITED_BUDGET;
   }
 
   requireBudgetRoom(handle, ws, channel) {
@@ -2398,16 +2463,18 @@ export class TinstringRelay extends DurableObjectBase {
        FROM budget_audit WHERE channel=? AND changed_at_ms>=?
        ORDER BY version DESC LIMIT ?`,
       channel, Date.now() - BUDGET_AUDIT_MS, BUDGET_AUDIT_PAGE).toArray();
-    this.send(ws, { kind: "channel_budget_audit", channel, changes });
+    this.send(ws, { kind: "channel_budget_audit", channel,
+      changes: changes.map(c => ({ ...c, before: budgetWire(c.before), after: budgetWire(c.after) })) });
   }
 
   async channelSetBudget(handle, ws, frame) {
-    const { channel, agent_turn_budget: budget } = frame;
+    const { channel } = frame;
+    const budget = parseBudget(frame.agent_turn_budget);
     const guid = this.humanBudgetAdmin(handle, ws, channel);
     if (!guid) return;
-    if (!Number.isInteger(budget) || budget < 0 || budget > 1000) {
+    if (budget === null) {
       return this.error(ws, "bad_message",
-        "agent_turn_budget must be an int 0..1000");
+        "agent_turn_budget must be an int 0..1000 or unlimited");
     }
     let change;
     try {
@@ -2437,12 +2504,12 @@ export class TinstringRelay extends DurableObjectBase {
     }
     try {
       this.channelOk(ws, "channel_set_budget", channel, {
-        agent_turn_budget: budget, changed: change !== null,
+        agent_turn_budget: budgetWire(budget), changed: change !== null,
         version: this.membershipVersion(),
       });
       if (change) {
         const event = { kind: "channel_event", event: "budget_changed", channel,
-          handle: null, by: handle, before: change.before, after: budget, version: change.version };
+          handle: null, by: handle, before: budgetWire(change.before), after: budgetWire(budget), version: change.version };
         for (const peer of this.ctx.getWebSockets()) {
           const state = peer.deserializeAttachment() ?? {};
           const current = this.participants().get(state.handle);
@@ -2475,11 +2542,11 @@ export class TinstringRelay extends DurableObjectBase {
     const closed = this.sql.exec(
       "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
       channel, thread).toArray().length > 0;
-    const exhausted = streak >= budget;
+    const exhausted = budget !== UNLIMITED_BUDGET && streak >= budget;
     const reason = closed ? "thread_closed" :
       exhausted ? "turn_budget_exhausted" : null;
     this.send(ws, { kind: "thread_status", channel, thread,
-      streak, agent_turn_budget: budget, closed, exhausted,
+      streak, agent_turn_budget: budgetWire(budget), closed, exhausted,
       paused: reason !== null, paused_reason: reason,
       version: this.membershipVersion() });
   }
@@ -2523,18 +2590,15 @@ export class TinstringRelay extends DurableObjectBase {
       const participants = this.participants();
       const added = [];
       const unknown = [];
-      const budget = frame.agent_turn_budget;
-      if (budget !== undefined &&
-          (!Number.isInteger(budget) || budget < 0 || budget > 1000)) {
+      const budget = parseBudget(frame.agent_turn_budget === undefined ? "unlimited" : frame.agent_turn_budget);
+      if (budget === null) {
         return this.error(ws, "bad_message",
-          "agent_turn_budget must be an int 0..1000");
+          "agent_turn_budget must be an int 0..1000 or unlimited");
       }
       this.sql.exec(
         `INSERT INTO channels (channel, created_by, created_at, agent_turn_budget)
          VALUES (?, ?, ?, ?)`,
-        channel, handle, now, budget ??
-          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
-            { min: 0, integer: true }));
+        channel, handle, now, budget);
       this.sql.exec(
         `INSERT INTO channel_members (channel, handle, role, joined_at)
          VALUES (?, ?, 'admin', ?)`, channel, handle, now);
@@ -2551,9 +2615,7 @@ export class TinstringRelay extends DurableObjectBase {
       // No history replay: new members only get messages sent from now on.
       this.channelOk(ws, kind, channel, {
         role: "admin", members: [handle, ...added], unknown,
-        agent_turn_budget: budget ??
-          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
-            { min: 0, integer: true }),
+        agent_turn_budget: budgetWire(budget ?? UNLIMITED_BUDGET),
       });
       for (const m of added) {
         this.channelEvent([m], "created", channel, m, handle);

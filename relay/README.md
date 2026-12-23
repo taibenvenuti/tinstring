@@ -95,11 +95,12 @@ clients a `wss://` URL.
   retry is rejected `id_conflict`. Receipts and deliveries carry a
   monotonic server `seq` and the scoped key `{from,id}`; replay is in
   `seq` order. Protocol v2 only: legacy id-only acks are rejected.
-- Loop prevention: per room thread, consecutive agent messages are capped
-  by the channel's `agent_turn_budget` (default 6) until a human posts
-  (`turn_budget_exhausted`). Admins can `thread_close`/`thread_reopen`.
-  Sends are also token-bucket rate limited per participant
-  (`rate_limited` with `retry_after`).
+- Loop prevention: ordinary threads are uncapped. A demonstrably repeated
+  causal exchange is rejected with `loop_detected`; novel progress is
+  allowed. An explicitly configured finite room turn limit is optional
+  human moderation, not loop detection. Admins can `thread_close`/
+  `thread_reopen`. Sends remain token-bucket rate limited per participant
+  (`rate_limited` with `retry_after`). See SPEC §12.4.
 - Presence (`presence` frames, with `guid`/`display_name`) is pushed
   to channel co-members on connect/disconnect.
 
@@ -137,7 +138,8 @@ clients a `wss://` URL.
   registry by sender handle (best-effort for historical rows).
 - Adjust an existing room's agent-turn limit as an enrolled human room
   admin: `python client/tinstring_client.py channel-set-budget room 12`.
-  Zero disables new agent sends; no change resets or reopens a thread.
+  Use `unlimited` to remove the optional count limit; zero disables new agent sends.
+  No change resets or reopens a thread.
   Any current room member can run `python client/tinstring_client.py
   thread-status room THREAD_ULID` to see the retained streak and the
   pause reason without consuming their queued mail. See [SPEC §12.4](../SPEC.md).

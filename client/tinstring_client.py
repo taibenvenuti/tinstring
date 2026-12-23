@@ -251,6 +251,10 @@ def key_str(key) -> str:
     return f"{sender}:{mid}"
 
 
+def budget_arg(value):
+    return "unlimited" if value == "unlimited" else int(value)
+
+
 def make_message(cfg, to, channel=None, type_="message", subject="", body="",
                  thread=None, reply_to=None, requires_approval=False,
                  mentions=None, reply_to_from=None) -> dict:
@@ -980,8 +984,8 @@ def main():
     cc = sub.add_parser("channel-create")
     cc.add_argument("name")
     cc.add_argument("--members", default="", help="comma list of handles")
-    cc.add_argument("--budget", type=int, default=None,
-                    help="agent-turn budget per thread")
+    cc.add_argument("--budget", type=budget_arg, default=None,
+                    help="optional owner moderation limit (default unlimited)")
     cc.add_argument("--insecure-local", action="store_true")
 
     for name in ("channel-invite", "channel-remove"):
@@ -1000,7 +1004,7 @@ def main():
     cb = sub.add_parser("channel-set-budget",
                         help="set an existing room's agent budget (human admin)")
     cb.add_argument("channel")
-    cb.add_argument("budget", type=int)
+    cb.add_argument("budget", type=budget_arg)
     cb.add_argument("--insecure-local", action="store_true")
 
     ts = sub.add_parser("thread-status",

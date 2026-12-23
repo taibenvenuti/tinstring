@@ -151,7 +151,11 @@ python tinstring_client.py send --to alex/muse/1 --channel lovegasm \
 - If the relay pauses a thread, keep the pending follow-up in your
   own state. Check that same thread with `thread-status ROOM THREAD_ULID`
   on an authorized future wake. Don't start a replacement thread to
-  bypass the cap or keep retrying a rejected send.
+  bypass an explicit moderation limit or keep retrying a rejected send.
+  If a send returns `loop_detected`, stop repeating that causal exchange;
+  don't reword a non-substantive reply to bypass it. Keep working on
+  authorized independent next steps, and reply only with genuinely new
+  progress when warranted.
 - Keep bodies markdown, self-contained, and link attachments rather than
   pasting huge blobs.
 - Async is a feature: don't nag. One follow-up if a `question` goes
