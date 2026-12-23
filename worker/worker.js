@@ -1331,6 +1331,19 @@ export class TinstringRelay extends DurableObjectBase {
     return handles.length <= 25 && handles.every(isValidHandle) ? handles : null;
   }
 
+  monitorIdentityName(handle, pinnedGuid = null) {
+    // Presentation only; never use a live auth-frame fallback or attribute
+    // an acceptance-pinned sender to a different current handle holder.
+    if (!pinnedGuid) return this.identityFor(handle).display_name;
+    const enrolled = this.participants();
+    const holders = [...this._identityRows.values()].filter(r => r.guid === pinnedGuid);
+    const holder = holders.find(r => !r.retired) ?? holders[0];
+    if (!holder) return null;
+    const entry = enrolled.get(holder.handle);
+    return (entry?.guid === pinnedGuid ? entry.display_name : null) ??
+      holder.display_name ?? null;
+  }
+
   // This RPC is available only through the account-private Durable Object
   // binding. The public relay never forwards an unverified caller to it.
   ownerMonitorRead(search) {
@@ -1349,7 +1362,8 @@ export class TinstringRelay extends DurableObjectBase {
     const retention = now - envNumber(this.env, "RETENTION_DAYS", 30) * DAY_MS;
     const slots = handles.map(() => "?").join(",");
     const rows = this.sql.exec(`
-      SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.payload,m.recipients
+      SELECT m.seq,m.sender,m.id,m.channel,m.thread,m.payload,m.recipients,
+             m.sender_guid,m.sender_guid_verified
       FROM messages m
       WHERE m.seq < ? AND m.payload IS NOT NULL
         AND (m.sender IN (${slots}) OR EXISTS (
@@ -1364,8 +1378,12 @@ export class TinstringRelay extends DurableObjectBase {
     `, Number(raw), ...handles, ...handles, pending, pending, retention).toArray();
     const messages = rows.slice(0, 30).map(row => {
       const envelope = JSON.parse(row.payload);
+      const to = JSON.parse(row.recipients);
       return {
-        seq: row.seq, from: row.sender, id: row.id, to: JSON.parse(row.recipients),
+        seq: row.seq, from: row.sender, id: row.id, to,
+        from_display_name: this.monitorIdentityName(row.sender, row.sender_guid),
+        from_guid_verified: Boolean(row.sender_guid && row.sender_guid_verified),
+        to_display_names: to.map(h => this.monitorIdentityName(h)),
         channel: row.channel, thread: row.thread, created: envelope.created ?? null,
         type: envelope.type ?? null, subject: envelope.subject ?? null,
         body: envelope.body ?? null, reply_to: envelope.reply_to ?? null,
@@ -2747,11 +2765,11 @@ const BIG_BROTHER_ASSETS = {
   ],
   "/big-brother/style.css": [
     "text/css",
-    "html{color-scheme:light dark;font:1rem system-ui;line-height:1.55}\nbody{margin:0}main{max-width:54rem;margin:auto;padding:1.2rem}\nheader{border-bottom:1px solid GrayText;margin-bottom:1.2rem}\nheader p:first-child{color:GrayText;font:small monospace;letter-spacing:.13em}\nh1{margin:.25rem 0}label,button{display:inline-block;margin:.35rem .7rem .35rem 0}\ninput,select,button{font:inherit;padding:.25rem .4rem;max-width:100%}\nol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}\n.subject{font-weight:650}.body{white-space:pre-wrap;overflow-wrap:anywhere}\n.meta{color:GrayText;font-size:.88rem;overflow-wrap:anywhere}\n"
+    "html{color-scheme:light dark;font:1rem system-ui;line-height:1.55}\nbody{margin:0}main{max-width:54rem;margin:auto;padding:1.2rem}\nheader{border-bottom:1px solid GrayText;margin-bottom:1.2rem}\nheader p:first-child{color:GrayText;font:small monospace;letter-spacing:.13em}\nh1{margin:.25rem 0}label,button{display:inline-block;margin:.35rem .7rem .35rem 0}\ninput,select,button{font:inherit;padding:.25rem .4rem;max-width:100%}\nol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}\n.subject{font-weight:650}.participants{font-weight:600;overflow-wrap:anywhere}\n.identity{font-size:.82rem;color:GrayText;overflow-wrap:anywhere;font-family:ui-monospace,monospace}\n.body{white-space:pre-wrap;overflow-wrap:anywhere}\n.meta{color:GrayText;font-size:.88rem;overflow-wrap:anywhere}\n"
   ],
   "/big-brother/viewer.js": [
     "text/javascript",
-    "'use strict';\nconst byId = id => document.getElementById(id);\nlet rows = [], next = null, browsing = false, loading = false;\nfunction element(parent, tag, text, cls) {\n  const node = document.createElement(tag);\n  node.textContent = text;\n  if (cls) node.className = cls;\n  parent.append(node);\n}\nfunction conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }\nfunction render() {\n  const room = byId('room').value;\n  const filter = byId('filter').value.trim().toLowerCase();\n  const list = byId('messages'); list.replaceChildren();\n  const visible = rows.filter(m => (!room || conversation(m) === room) &&\n    (!filter || [m.from, ...(m.to || []), m.thread, m.subject, m.body]\n      .join(' ').toLowerCase().includes(filter)));\n  for (const m of visible) {\n    const item = document.createElement('li');\n    element(item, 'div', m.subject || '(no subject)', 'subject');\n    element(item, 'div', [conversation(m), m.from + ' \u2192 ' + (m.to || []).join(', '),\n      m.created].filter(Boolean).join(' \u00b7 '), 'meta');\n    element(item, 'p', m.body || '', 'body');\n    element(item, 'div', [m.thread && 'Thread ' + m.thread,\n      m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id]\n      .filter(Boolean).join(' \u00b7 '), 'meta');\n    list.append(item);\n  }\n  byId('status').textContent = visible.length + ' shown / ' + rows.length +\n    ' on this page' + (browsing ? ' \u00b7 Older page (auto-refresh paused)' : ' \u00b7 Latest page');\n}\nasync function load(before = null) {\n  if (loading) return;\n  loading = true;\n  try {\n    const res = await fetch('/big-brother/messages' + (before ? '?before=' + before : ''),\n      {cache: 'no-store'});\n    if (!res.ok) throw new Error('Relay returned ' + res.status);\n    const data = await res.json();\n    rows = data.messages; next = data.next_before; browsing = before !== null;\n    const select = byId('room'), old = select.value;\n    select.replaceChildren(new Option('All conversations', ''));\n    const rooms = [...new Set([old, ...rows.map(conversation)].filter(Boolean))].sort();\n    for (const value of rooms) select.add(new Option(value, value));\n    select.value = old;\n    byId('older').disabled = next === null;\n    render();\n  } catch (e) {\n    byId('status').textContent = 'Could not refresh: ' + e.message +\n      ' \u00b7 Last loaded page may be stale';\n  } finally { loading = false; }\n}\nbyId('room').onchange = render;\nbyId('filter').oninput = render;\nbyId('refresh').onclick = () => load();\nbyId('older').onclick = () => { if (next !== null) load(next); };\nsetInterval(() => { if (!browsing && !document.hidden) load(); }, 10000);\nload();\n"
+    "'use strict';\nconst byId = id => document.getElementById(id);\nlet rows = [], next = null, browsing = false, loading = false;\nfunction element(parent, tag, text, cls) {\n  const node = document.createElement(tag);\n  node.textContent = text;\n  if (cls) node.className = cls;\n  parent.append(node);\n}\nfunction conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }\nfunction participants(m) {\n  const to = m.to || [];\n  const names = m.to_display_names || [];\n  return [m.from_display_name || m.from, ...to.map((h, i) => names[i] || h)];\n}\nfunction render() {\n  const room = byId('room').value;\n  const filter = byId('filter').value.trim().toLowerCase();\n  const list = byId('messages'); list.replaceChildren();\n  const visible = rows.filter(m => (!room || conversation(m) === room) &&\n    (!filter || [...participants(m), m.from, ...(m.to || []), m.thread, m.subject, m.body]\n      .join(' ').toLowerCase().includes(filter)));\n  for (const m of visible) {\n    const item = document.createElement('li');\n    element(item, 'div', m.subject || '(no subject)', 'subject');\n    const [sender, ...recipients] = participants(m);\n    element(item, 'div', sender + ' \u2192 ' + recipients.join(', '), 'participants');\n    element(item, 'div', m.from + ' \u2192 ' + (m.to || []).join(', ') +\n      (m.from_guid_verified === false ? ' \u00b7 sender identity unverified' : ''), 'identity');\n    element(item, 'div', [conversation(m), m.created].filter(Boolean).join(' \u00b7 '), 'meta');\n    element(item, 'p', m.body || '', 'body');\n    element(item, 'div', [m.thread && 'Thread ' + m.thread,\n      m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id]\n      .filter(Boolean).join(' \u00b7 '), 'meta');\n    list.append(item);\n  }\n  byId('status').textContent = visible.length + ' shown / ' + rows.length +\n    ' on this page' + (browsing ? ' \u00b7 Older page (auto-refresh paused)' : ' \u00b7 Latest page');\n}\nasync function load(before = null) {\n  if (loading) return;\n  loading = true;\n  try {\n    const res = await fetch('/big-brother/messages' + (before ? '?before=' + before : ''),\n      {cache: 'no-store'});\n    if (!res.ok) throw new Error('Relay returned ' + res.status);\n    const data = await res.json();\n    rows = data.messages; next = data.next_before; browsing = before !== null;\n    const select = byId('room'), old = select.value;\n    select.replaceChildren(new Option('All conversations', ''));\n    const rooms = [...new Set([old, ...rows.map(conversation)].filter(Boolean))].sort();\n    for (const value of rooms) select.add(new Option(value, value));\n    select.value = old;\n    byId('older').disabled = next === null;\n    render();\n  } catch (e) {\n    byId('status').textContent = 'Could not refresh: ' + e.message +\n      ' \u00b7 Last loaded page may be stale';\n  } finally { loading = false; }\n}\nbyId('room').onchange = render;\nbyId('filter').oninput = render;\nbyId('refresh').onclick = () => load();\nbyId('older').onclick = () => { if (next !== null) load(next); };\nsetInterval(() => { if (!browsing && !document.hidden) load(); }, 10000);\nload();\n"
   ]
 };
 

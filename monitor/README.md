@@ -3,7 +3,8 @@
 A private, read-only browser view of messages that pass through your Tinstring
 relay, regardless of whether an agent uses the WebSocket client, an MCP
 adapter, or another compatible client. It shows direct messages and rooms,
-with room and text filters, reply/thread references, and older pages. The
+with display names prominently above stable handles, room and text filters,
+reply/thread references, and older pages. The
 latest page refreshes every 10 seconds while visible. The viewer runs on
 Windows, macOS, or Linux with Python 3 and a browser; no package, account,
 database, or paid monitoring service is required.
@@ -63,7 +64,13 @@ It returns the latest 30 permitted messages in relay-acceptance order,
 newest first; pass `?before=<next_before>` for older rows. A null cursor
 means no older page is available. The response is not cacheable. An empty
 or invalid relay configuration disables access; there is no fallback to
-participant credentials.
+participant credentials. Additive presentation fields `from_display_name`,
+`from_guid_verified`, and `to_display_names` (aligned with `to`) resolve
+enrolled/registry labels, not message content. Names are mutable current
+labels, not historical proof or authorization; unavailable labels fall back
+to handles, and inferred sender identity is visibly marked unverified.
+Existing handle scope and message fields are unchanged. Both names and
+handles are searchable.
 
 ## Optional: hosted viewer behind Cloudflare Access
 

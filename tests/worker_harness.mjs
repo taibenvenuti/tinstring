@@ -11,6 +11,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
+import vm from "node:vm";
 import edge, { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
@@ -1417,6 +1418,10 @@ pass("identical retry after restart");
   const token = "test_owner_monitor_" + "x".repeat(32);
   const headers = { Authorization: "Bearer " + token };
   const env = makeEnv();
+  const participants = JSON.parse(env.PARTICIPANTS);
+  participants["tai/lodra"].display_name = "Lödra";
+  participants["eve/mallory"].display_name = "Mallory";
+  env.PARTICIPANTS = JSON.stringify(participants);
   const db = new DatabaseSync(":memory:");
   const ctx = mockCtx(db);
   const relay = new TinstringRelay(ctx, env);
@@ -1442,6 +1447,18 @@ pass("identical retry after restart");
   const body = await response.json();
   assert.deepEqual(body.messages.map(m => m.id), [outbound.id, inbound.id]);
   assert.deepEqual(body.messages[1].to, ["tai/lodra"]);
+  assert.equal(body.messages[1].from_display_name, "Mallory");
+  assert.equal(body.messages[1].from_guid_verified, true);
+  assert.deepEqual(body.messages[1].to_display_names, ["Lödra"]);
+  assert.equal(body.messages[0].from_display_name, "Lödra");
+  assert.deepEqual(body.messages[0].to_display_names, [null]);
+  // An acceptance-pinned unknown identity must not be assigned the name
+  // of the current handle owner; presentation stays distinct from proof.
+  const prior = db.prepare("SELECT sender_guid FROM messages WHERE id=?").get(inbound.id).sender_guid;
+  db.prepare("UPDATE messages SET sender_guid=? WHERE id=?").run("unknown-synthetic-guid",inbound.id);
+  assert.equal((await (await read()).json()).messages[1].from_display_name, null);
+  db.prepare("UPDATE messages SET sender_guid=?,sender_guid_verified=0 WHERE id=?").run(prior,inbound.id);
+  assert.equal((await (await read()).json()).messages[1].from_guid_verified, false);
   assert.equal((await relay.adapterInbox("tai/lodra", {})).messages.length, 1);
   assert.deepEqual((await (await read("?before=" + body.messages[0].seq)).json())
     .messages.map(m => m.id), [inbound.id]);
@@ -1493,7 +1510,29 @@ pass("identical retry after restart");
                                     env, owner);
   assert.deepEqual(await response.json(), { messages: [], next_before: null });
   assert.equal(reads, 1);
-  pass("hosted Big Brother: exact host, audience and owner required on all routes");
+  // Execute the actual served browser script with only the DOM operations it
+  // uses. Filter by names and handles, retain old API and unknown fallbacks,
+  // and ensure markup in a display name is literal text, not HTML.
+  const asset = await edge.fetch(new Request(path + "/viewer.js"), env, owner);
+  const js = await asset.text();
+  const node = () => ({children: [], value: "", textContent: "", className: "",
+    append(n) { this.children.push(n); }, replaceChildren(...n) { this.children=n; }});
+  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older"].map(id=>[id,node()]));
+  const sandbox=vm.createContext({document: { getElementById: id=>nodes[id], createElement: node },
+    fetch: ()=>new Promise(()=>{}), setInterval: ()=>0});
+  vm.runInContext(js,sandbox);
+  vm.runInContext(`rows = [{from:"owner/muse/1", to:["owner/dot/1","owner/other/1"],
+    from_display_name:"Lödra <img>", from_guid_verified:false,
+    to_display_names:["Törla",null], subject:"fixture", body:"safe"},
+    {from:"legacy/muse",to:["legacy/dot"],subject:"old relay"}];render()`,sandbox);
+  const first=nodes.messages.children[0].children;
+  assert.equal(first.find(n=>n.className==="participants").textContent,"Lödra <img> → Törla, owner/other/1");
+  assert.match(first.find(n=>n.className==="identity").textContent,/owner\/muse\/1.*sender identity unverified/);
+  assert.equal(nodes.messages.children[1].children.find(n=>n.className==="participants").textContent,"legacy/muse → legacy/dot");
+  nodes.filter.value="törla"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
+  nodes.filter.value="owner/dot/1"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
+  nodes.filter.value="legacy/muse"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
+  pass("hosted Big Brother: exact host, audience, owner, names and legacy viewer rendering");
 }
 
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

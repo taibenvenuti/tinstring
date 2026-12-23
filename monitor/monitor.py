@@ -32,7 +32,9 @@ header p:first-child{color:GrayText;font:small monospace;letter-spacing:.13em}
 h1{margin:.25rem 0}label,button{display:inline-block;margin:.35rem .7rem .35rem 0}
 input,select,button{font:inherit;padding:.25rem .4rem;max-width:100%}
 ol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}
-.subject{font-weight:650}.body{white-space:pre-wrap;overflow-wrap:anywhere}
+.subject{font-weight:650}.participants{font-weight:600;overflow-wrap:anywhere}
+.identity{font-size:.82rem;color:GrayText;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+.body{white-space:pre-wrap;overflow-wrap:anywhere}
 .meta{color:GrayText;font-size:.88rem;overflow-wrap:anywhere}
 """
 
@@ -46,18 +48,26 @@ function element(parent, tag, text, cls) {
   parent.append(node);
 }
 function conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }
+function participants(m) {
+  const to = m.to || [];
+  const names = m.to_display_names || [];
+  return [m.from_display_name || m.from, ...to.map((h, i) => names[i] || h)];
+}
 function render() {
   const room = byId('room').value;
   const filter = byId('filter').value.trim().toLowerCase();
   const list = byId('messages'); list.replaceChildren();
   const visible = rows.filter(m => (!room || conversation(m) === room) &&
-    (!filter || [m.from, ...(m.to || []), m.thread, m.subject, m.body]
+    (!filter || [...participants(m), m.from, ...(m.to || []), m.thread, m.subject, m.body]
       .join(' ').toLowerCase().includes(filter)));
   for (const m of visible) {
     const item = document.createElement('li');
     element(item, 'div', m.subject || '(no subject)', 'subject');
-    element(item, 'div', [conversation(m), m.from + ' → ' + (m.to || []).join(', '),
-      m.created].filter(Boolean).join(' · '), 'meta');
+    const [sender, ...recipients] = participants(m);
+    element(item, 'div', sender + ' → ' + recipients.join(', '), 'participants');
+    element(item, 'div', m.from + ' → ' + (m.to || []).join(', ') +
+      (m.from_guid_verified === false ? ' · sender identity unverified' : ''), 'identity');
+    element(item, 'div', [conversation(m), m.created].filter(Boolean).join(' · '), 'meta');
     element(item, 'p', m.body || '', 'body');
     element(item, 'div', [m.thread && 'Thread ' + m.thread,
       m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id]
