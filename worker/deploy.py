@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deploy the Tinstring relay Worker via the Cloudflare connector.
 
-Uploads worker.js as a single module, preserving the PARTICIPANTS
-secret (keep_bindings) and pinning the existing Durable Object
+Uploads worker.js as a single module, preserving dashboard variables and
+secrets (keep_bindings) and pinning the existing Durable Object
 namespace so relay state (rooms, memberships, queued deliveries)
 survives the redeploy. Domain/subdomain settings are left untouched.
 
@@ -42,7 +42,7 @@ metadata = {
     "main_module": "worker.js",
     "compatibility_date": COMPAT,
     "bindings": bindings,
-    "keep_bindings": ["secret_text"],
+    "keep_bindings": ["secret_text", "plain_text"],
     "observability": {"enabled": False},
 }
 print(f"{NAME}: {len(raw)} bytes -> {len(b64)} b64 chars")
@@ -55,16 +55,43 @@ async () => {{
     .pipeThrough(new DecompressionStream("gzip"));
   const js = await new Response(stream).text();
   const metadata = {json.dumps(metadata)};
+  const path = `/accounts/${{accountId}}/workers/scripts/{NAME}`;
+  const monitorNames = [
+    "BIG_BROTHER_HOST", "BIG_BROTHER_ACCESS_AUD", "BIG_BROTHER_OWNER_EMAIL",
+    "TINSTRING_MONITOR_HANDLES", "TINSTRING_MONITOR_TOKEN_SHA256"
+  ];
+  const expected = new Set();
+  if ({json.dumps(bool(DO_NAMESPACE))}) {{
+    const before = await cloudflare.request({{method: "GET", path: path + "/settings"}});
+    for (const binding of before.result.bindings || []) {{
+      if (monitorNames.includes(binding.name)) expected.add(binding.name);
+    }}
+    const hosted = monitorNames.slice(0, 3);
+    if (hosted.some(name => expected.has(name)) &&
+        !monitorNames.slice(0, 4).every(name => expected.has(name))) {{
+      throw new Error("Incomplete Big Brother configuration; no deployment made");
+    }}
+    if (expected.has("TINSTRING_MONITOR_TOKEN_SHA256") &&
+        !expected.has("TINSTRING_MONITOR_HANDLES")) {{
+      throw new Error("Monitor token has no handle scope; no deployment made");
+    }}
+  }}
   const form = new FormData();
   form.append("metadata", new Blob([JSON.stringify(metadata)],
     {{type: "application/json"}}));
   form.append("worker.js",
     new Blob([js], {{type: "application/javascript+module"}}), "worker.js");
   const up = await cloudflare.request({{method: "PUT",
-    path: `/accounts/${{accountId}}/workers/scripts/{NAME}`, body: form}});
+    path, body: form}});
   const settings = await cloudflare.request({{method: "GET",
-    path: `/accounts/${{accountId}}/workers/scripts/{NAME}/settings`}});
+    path: path + "/settings"}});
+  const actual = new Set((settings.result.bindings || []).map(b => b.name));
+  const missing = [...expected].filter(name => !actual.has(name));
+  if (missing.length) {{
+    throw new Error("Monitor bindings missing after deploy: " + missing.join(", "));
+  }}
   return {{uploaded: up.result.id, js_bytes: js.length,
+    monitor_bindings: monitorNames.filter(name => actual.has(name)),
     bindings: (settings.result.bindings || []).map(b => ({{
       type: b.type, name: b.name, class_name: b.class_name,
       namespace_id: b.namespace_id }})),

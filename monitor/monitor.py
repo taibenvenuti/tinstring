@@ -1,0 +1,203 @@
+"""Tinstring's local, read-only conversation viewer (Python stdlib only)."""
+
+import argparse
+import getpass
+import json
+import os
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+PAGE = """<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport"
+content="width=device-width, initial-scale=1"><title>Big Brother · Tinstring</title>
+<link rel="stylesheet" href="/style.css"><script defer src="/viewer.js"></script>
+<main><header><p>TINSTRING / OWNER VIEW</p><h1>Big Brother</h1>
+<p>Read-only relay history. Viewing a message does not acknowledge it.</p></header>
+<section aria-label="Message controls">
+<label>Room or direct <select id="room"><option value="">All conversations</option></select></label>
+<label>Filter <input id="filter" type="search" placeholder="Agent, thread, subject or text"></label>
+<button id="refresh" type="button">Latest</button>
+<button id="older" type="button" disabled>Older</button>
+<p id="status" role="status">Loading…</p>
+</section><ol id="messages"></ol></main></html>
+"""
+
+CSS = """html{color-scheme:light dark;font:1rem system-ui;line-height:1.55}
+body{margin:0}main{max-width:54rem;margin:auto;padding:1.2rem}
+header{border-bottom:1px solid GrayText;margin-bottom:1.2rem}
+header p:first-child{color:GrayText;font:small monospace;letter-spacing:.13em}
+h1{margin:.25rem 0}label,button{display:inline-block;margin:.35rem .7rem .35rem 0}
+input,select,button{font:inherit;padding:.25rem .4rem;max-width:100%}
+ol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}
+.subject{font-weight:650}.body{white-space:pre-wrap;overflow-wrap:anywhere}
+.meta{color:GrayText;font-size:.88rem;overflow-wrap:anywhere}
+"""
+
+JS = """'use strict';
+const byId = id => document.getElementById(id);
+let rows = [], next = null, browsing = false, loading = false;
+function element(parent, tag, text, cls) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  parent.append(node);
+}
+function conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }
+function render() {
+  const room = byId('room').value;
+  const filter = byId('filter').value.trim().toLowerCase();
+  const list = byId('messages'); list.replaceChildren();
+  const visible = rows.filter(m => (!room || conversation(m) === room) &&
+    (!filter || [m.from, ...(m.to || []), m.thread, m.subject, m.body]
+      .join(' ').toLowerCase().includes(filter)));
+  for (const m of visible) {
+    const item = document.createElement('li');
+    element(item, 'div', m.subject || '(no subject)', 'subject');
+    element(item, 'div', [conversation(m), m.from + ' → ' + (m.to || []).join(', '),
+      m.created].filter(Boolean).join(' · '), 'meta');
+    element(item, 'p', m.body || '', 'body');
+    element(item, 'div', [m.thread && 'Thread ' + m.thread,
+      m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id]
+      .filter(Boolean).join(' · '), 'meta');
+    list.append(item);
+  }
+  byId('status').textContent = visible.length + ' shown / ' + rows.length +
+    ' on this page' + (browsing ? ' · Older page (auto-refresh paused)' : ' · Latest page');
+}
+async function load(before = null) {
+  if (loading) return;
+  loading = true;
+  try {
+    const res = await fetch('/messages' + (before ? '?before=' + before : ''),
+      {cache: 'no-store'});
+    if (!res.ok) throw new Error('Relay returned ' + res.status);
+    const data = await res.json();
+    rows = data.messages; next = data.next_before; browsing = before !== null;
+    const select = byId('room'), old = select.value;
+    select.replaceChildren(new Option('All conversations', ''));
+    const rooms = [...new Set([old, ...rows.map(conversation)].filter(Boolean))].sort();
+    for (const value of rooms) select.add(new Option(value, value));
+    select.value = old;
+    byId('older').disabled = next === null;
+    render();
+  } catch (e) {
+    byId('status').textContent = 'Could not refresh: ' + e.message +
+      ' · Last loaded page may be stale';
+  } finally { loading = false; }
+}
+byId('room').onchange = render;
+byId('filter').oninput = render;
+byId('refresh').onclick = () => load();
+byId('older').onclick = () => { if (next !== null) load(next); };
+setInterval(() => { if (!browsing && !document.hidden) load(); }, 10000);
+load();
+"""
+
+MAX_RESPONSE = 4 * 1024 * 1024
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def relay_endpoint(origin):
+    parsed = urlsplit(origin)
+    if (parsed.username or parsed.password or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment or not parsed.hostname
+            or (parsed.scheme != "https" and
+                (parsed.scheme != "http" or parsed.hostname not in
+                 ("localhost", "127.0.0.1", "::1")))):
+        raise ValueError("use an HTTPS relay origin (HTTP only for loopback)")
+    return origin.rstrip("/") + "/owner-monitor/v1/messages"
+
+
+def handler(endpoint, token):
+    # Do not let an upstream redirect carry credentials to a different host.
+    opener = build_opener(NoRedirect)
+
+    class Viewer(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self, status, content_type, payload):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'self'; style-src 'self'; "
+                             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            port = self.server.server_address[1]
+            local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if (self.headers.get_all("Host") not in ([h] for h in local_hosts)
+                    or self.headers.get("Sec-Fetch-Site") not in
+                    (None, "none", "same-origin")
+                    or self.headers.get("Origin") not in
+                    (None, *(f"http://{h}" for h in local_hosts))):
+                return self.respond(403, "text/plain", b"Forbidden")
+            resources = {"/": ("text/html", PAGE),
+                         "/viewer.js": ("text/javascript", JS),
+                         "/style.css": ("text/css", CSS)}
+            if self.path in resources:
+                content_type, content = resources[self.path]
+                return self.respond(200, content_type + "; charset=utf-8",
+                                    content.encode("utf-8"))
+            match = re.fullmatch(r"/messages(?:\?before=([1-9][0-9]{0,15}))?",
+                                 self.path)
+            if not match:
+                return self.respond(404, "text/plain", b"Not found")
+            cursor = "?before=" + match[1] if match[1] else ""
+            request = Request(endpoint + cursor, headers={
+                "Authorization": "Bearer " + token,
+                "Accept": "application/json",
+            })
+            try:
+                with opener.open(request, timeout=8) as response:
+                    payload = response.read(MAX_RESPONSE + 1)
+                    if len(payload) > MAX_RESPONSE:
+                        raise ValueError("response too large")
+                    data = json.loads(payload)
+                    if not isinstance(data.get("messages"), list):
+                        raise ValueError("invalid response")
+            except HTTPError as exc:
+                status = exc.code if exc.code in (400, 401, 403, 404) else 502
+                return self.respond(status, "application/json", b'{"error":"relay"}')
+            except (URLError, OSError, ValueError, AttributeError):
+                return self.respond(502, "application/json", b'{"error":"relay"}')
+            return self.respond(200, "application/json; charset=utf-8", payload)
+    return Viewer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relay", required=True, help="relay origin, e.g. https://relay.example.com")
+    parser.add_argument("--port", type=int, default=8788)
+    args = parser.parse_args()
+    try:
+        endpoint = relay_endpoint(args.relay)
+    except ValueError as exc:
+        parser.error(str(exc))
+    token = os.environ.get("TINSTRING_MONITOR_TOKEN") or getpass.getpass("Monitor token: ")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+        parser.error("invalid monitor token")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(endpoint, token)) as server:
+        print(f"Big Brother · Tinstring: http://127.0.0.1:{server.server_address[1]}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
