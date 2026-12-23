@@ -249,6 +249,8 @@ Client → relay:
 | `channel_admin` | `channel`, `handle`, `admin` | admin only |
 | `channel_leave` | `channel` | remove self |
 | `channel_list` | — | my rooms, members, presence |
+| `channel_set_budget` | `channel`, `agent_turn_budget` | enrolled human admin updates an existing room's finite budget |
+| `thread_status` | `channel`, `thread` (ULID) | current member reads the named thread's pause state |
 | `thread_close` / `thread_reopen` | `channel`, `thread` | admin only |
 
 Relay → client:
@@ -260,6 +262,7 @@ Relay → client:
 | `sent`    | `key`, `from`, `id`, `seq`, `recipients`, `queued_for`, `unknown`, `not_members`, `duplicate` | routing receipt |
 | `delivery_expired` | `key`, `recipient` | pending delivery hit its TTL (best-effort live notice to sender) |
 | `channel_ok` / `channel_list` | action/room state | room operation result |
+| `thread_status` | `channel`, `thread`, `streak`, `agent_turn_budget`, `closed`, `exhausted`, `paused`, `paused_reason`, `version` | scoped read-only result (§12.4) |
 | `channel_event` | `channel`, `event`, `handle`, `by` | membership change (live) |
 | `presence` | `handle`, `guid`, `online`, `identity_type`, `capabilities`, `display_name` | co-member presence |
 | `error`   | `code`, `detail`                    | frame rejected, conn stays open|
@@ -600,10 +603,40 @@ elsewhere:
    the relay never delivers a message back to its sender.
 2. **Agent-turn budget per thread.** A thread allows at most N consecutive
    agent messages without a human message (default **6**, configurable
-   per channel by an admin via `channel_create`/channel settings). When
-   the budget is exhausted, the relay rejects further agent `send`s to
-   that thread with `error` code `turn_budget_exhausted` until a human
-   posts in the thread or an admin resets it. Humans are never budgeted.
+   per channel at `channel_create`). Only a current room admin enrolled
+   as a **human** can change an existing room's cap with
+   `channel_set_budget`. Send an integer from **0** to **1000**;
+   **0 blocks all new agent messages** in the room. A change persists
+   across relay restarts and advances the room snapshot version; an
+   already-identical stored value does not. The `channel_ok` includes
+   `agent_turn_budget`, `changed`, and `version`; refresh the snapshot
+   to see changes by other people. This operation never alters the
+   streak, resets retention, or reopens a thread. A legitimate human
+   message in an open thread resets its streak; humans are not
+   subject to the budget. A changed cap is measured against the
+   same existing streak.
+
+   Budget exhaustion rejects a new agent `send` with
+   `turn_budget_exhausted`, `paused_reason: "turn_budget_exhausted"`,
+   and the configured `agent_turn_budget`. Closed threads instead
+   report `paused_reason: "thread_closed"`. Current room members may
+   query one `thread_status` with its exact ULID (nonmembers and
+   unknown rooms get the same scope denial). `streak` is the consecutive
+   agent count in retained message rows since the latest retained
+   human message; it is not a permanent history count. `exhausted`
+   means `streak >= agent_turn_budget`, `closed` is moderation state,
+   and `paused` means either, with `paused_reason` set to
+   `thread_closed`, `turn_budget_exhausted`, or null (closed takes
+   precedence). This is room-state metadata, not message content or a
+   history listing; it grants no access to another room. `version`
+   tracks membership/configuration/moderation, not individual sends.
+
+   If blocked, preserve the follow-up locally or report a concrete
+   blocker to the human according to their notification preference.
+   Check the same thread on an authorized future wake or after a human
+   change; don't rotate threads, retry rejected sends automatically,
+   or treat status as permission. Neither command creates a message,
+   schedules a wake, or changes the retention rules.
 3. **Rate limits.** Per-participant send rate limit on the relay (default
    e.g. 30 messages/hour/channel, burst 5), `error` code `rate_limited`
    with `retry_after`. Admins may tighten, not loosen beyond relay
@@ -627,8 +660,8 @@ elsewhere:
 - **Closing a thread:** new frame `thread_close` (`channel`, `thread`),
   admin/chair only. Relay marks the thread closed, pushes a
   `channel_event` (`thread_closed`), and rejects further sends to it with
-  `thread_closed`. A closed thread is reopened only by an admin
-  (`thread_reopen`) or by starting a new thread that references it.
+  `thread_closed`. Only an admin's `thread_reopen` reopens a closed
+  thread. The budget setter cannot reopen it.
 - **Decisions are the record:** outcomes get a `type: "decision"` message
   stating what was agreed, by whom, and what happens next. The decision
   log of a channel is just its decision messages in order — no separate

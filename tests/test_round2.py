@@ -11,6 +11,7 @@ Run:  PYTHONPATH=<websockets> python tests/test_round2.py
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import hashlib
 import importlib.util
 import threading
@@ -26,13 +27,14 @@ import urllib.request
 from pathlib import Path
 
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "relay"))
-from tinstring_client import make_message, new_id  # noqa: E402
-from relay import Relay  # noqa: E402
+from tinstring_client import channel_command, make_message, new_id  # noqa: E402
+from relay import Relay, Store, parse_participants  # noqa: E402
 
 MONITOR_TOKEN = "test_owner_monitor_" + "x"*32
 PORT = 18767
@@ -170,8 +172,204 @@ async def unit_write_boundary_race():
     print("PASS revocation at write boundary (queued behind send lock)")
 
 
+async def budget_control_tests(db_path=":memory:"):
+    """Drive both new operations through the real loopback wire/CLI."""
+    admin, human, agent, outsider = (
+        "alice/human/1", "bob/human/1", "cy/muse/1", "dee/muse/1")
+    roles = {admin: "human", human: "human", agent: "agent", outsider: "agent"}
+    entries = {h: {"identity_type": role, "token_sha256":
+                   hashlib.sha256(h.encode()).hexdigest()}
+               for h, role in roles.items()}
+
+    class Config:
+        current = parse_participants(entries)
+        config_nonempty = True
+
+        def reload_if_changed(self):
+            return False
+
+    channel, thread = "budget-room", new_id()
+
+    async def exchange(socket, payload, expected):
+        await socket.send(json.dumps(payload))
+        while True:
+            frame = json.loads(await asyncio.wait_for(socket.recv(), 3))
+            if frame["kind"] in (expected, "error"):
+                return frame
+
+    async def login(stack, url, handle):
+        socket = await stack.enter_async_context(connect(url))
+        hello = await exchange(socket, {"kind": "auth", "handle": handle,
+                                        "token": handle, "identity_type": "human"},
+                               "auth_ok")
+        assert hello["identity_type"] == roles[handle], hello
+        return socket, hello
+
+    async def budget(socket, value, room=channel):
+        return await exchange(socket, {"kind": "channel_set_budget",
+                                       "channel": room,
+                                       "agent_turn_budget": value}, "channel_ok")
+
+    async def status(socket, room=channel, key=thread):
+        return await exchange(socket, {"kind": "thread_status", "channel": room,
+                                       "thread": key}, "thread_status")
+
+    async def send(socket, handle):
+        msg = make_message({"handle": handle}, "all", channel, "message",
+                           "synthetic turn", "", thread=thread)
+        return await exchange(socket, {"kind": "send", "message": msg}, "sent")
+
+    store = Store(db_path)
+    reopened = None
+    try:
+        relay = Relay(Config(), store)
+        async with serve(relay.handle, "127.0.0.1", 0) as listener, AsyncExitStack() as stack:
+            url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+            a, _ = await login(stack, url, admin)
+            b, _ = await login(stack, url, human)
+            c, _ = await login(stack, url, agent)
+            d, _ = await login(stack, url, outsider)
+            assert (await exchange(a, {"kind": "channel_create", "channel": channel,
+                                       "members": [human, agent],
+                                       "agent_turn_budget": 2},
+                                   "channel_ok"))["kind"] == "channel_ok"
+            assert (await exchange(a, {"kind": "channel_admin", "channel": channel,
+                                       "handle": agent, "admin": True},
+                                   "channel_ok"))["kind"] == "channel_ok"
+            initial = await status(c)
+            assert initial["streak"] == 0 and not initial["paused"], initial
+            assert (await budget(b, 5))["code"] == "not_admin"
+            assert (await budget(c, 5))["code"] == "human_required"
+            assert (await budget(d, 5))["code"] == "not_member"
+            assert (await status(d)) == (await status(d, "nonexistent"))
+            assert (await status(d))["code"] == "not_member"
+            for suffix in ("\n", "\r\n", "\u2028", "\u2029"):
+                bad_room = channel + suffix
+                assert (await status(a, bad_room))["code"] == "bad_message"
+                assert (await budget(a, 2, bad_room))["code"] == "bad_message"
+            for key in (thread + "\n", thread[:-1], "U" * 26, None, []):
+                assert (await status(a, key=key))["code"] == "bad_message"
+            missing = await exchange(a, {"kind": "channel_set_budget",
+                                         "channel": channel}, "channel_ok")
+            assert missing["code"] == "bad_message", missing
+            for value in (None, True, "2", 1.5, -1, 1001, []):
+                assert (await budget(a, value))["code"] == "bad_message"
+            assert (await status(c))["version"] == initial["version"]
+
+            assert (await send(c, agent))["kind"] == "sent"
+            assert (await send(c, agent))["kind"] == "sent"
+            denied = await send(c, agent)
+            assert denied["code"] == "turn_budget_exhausted", denied
+            assert denied["paused_reason"] == denied["code"], denied
+            queued_before = store.queued_for(human)
+            via_cli = await channel_command(
+                {"relay_url": url, "handle": human, "token": human,
+                 "inbox_db": ":memory:"}, "thread_status", channel, thread=thread)
+            assert via_cli["streak"] == 2 and via_cli["paused"], via_cli
+            assert queued_before and store.queued_for(human) == queued_before
+
+            lowered = await budget(a, 1)
+            assert lowered["changed"] and lowered["version"] == initial["version"] + 1
+            same = await budget(a, 1)
+            assert not same["changed"] and same["version"] == lowered["version"]
+            paused = await status(c)
+            assert paused["streak"] == 2 and paused["exhausted"], paused
+            assert (await budget(a, 3))["changed"]
+            ready = await status(c)
+            assert ready["streak"] == 2 and not ready["paused"], ready
+            assert (await send(c, agent))["kind"] == "sent"
+            assert (await send(c, agent))["code"] == "turn_budget_exhausted"
+
+            assert (await exchange(a, {"kind": "thread_close", "channel": channel,
+                                       "thread": thread}, "channel_ok"))["kind"] == "channel_ok"
+            assert (await budget(a, 4))["changed"]
+            closed = await status(c)
+            assert closed["closed"] and closed["paused_reason"] == "thread_closed", closed
+            assert (await send(a, admin))["code"] == "thread_closed"
+            assert (await exchange(a, {"kind": "thread_reopen", "channel": channel,
+                                       "thread": thread}, "channel_ok"))["kind"] == "channel_ok"
+            assert (await budget(a, 0))["changed"]
+            assert (await send(a, admin))["kind"] == "sent"
+            assert (await send(c, agent))["code"] == "turn_budget_exhausted"
+            zero = await status(c)
+            assert zero["streak"] == 0 and zero["exhausted"] and zero["agent_turn_budget"] == 0
+            persisted = await budget(a, 2)
+            assert (await send(c, agent))["kind"] == "sent"
+
+        if db_path == ":memory:":
+            reopened = Store(":memory:")
+            store.db.backup(reopened.db)
+        else:
+            store.db.close()
+            store = None
+            reopened = Store(db_path)
+        relay = Relay(Config(), reopened)
+        async with serve(relay.handle, "127.0.0.1", 0) as listener, AsyncExitStack() as stack:
+            url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+            c, hello = await login(stack, url, agent)
+            assert hello["snapshot"]["version"] == persisted["version"]
+            resumed = await status(c)
+            assert resumed["agent_turn_budget"] == 2 and resumed["streak"] == 1, resumed
+            reopened.db.execute("UPDATE messages SET created_at=? WHERE seq="
+                                "(SELECT MAX(seq) FROM messages)",
+                                (time.time() - 100 * 86400,))
+            reopened.db.commit()
+            reopened.prune(30)
+            assert (await status(c))["streak"] == 0
+            # Hold the outbound lock until the query reaches its write
+            # boundary, then remove the member. No stale status can escape.
+            peer = next(ws for ws in relay.online[agent]
+                        if ws.remote_address == c.local_address)
+            lock = relay.send_locks[id(peer)]
+            waiting = asyncio.Event()
+            send_json = relay.send_json
+
+            async def observe_reply(ws, frame, guard=None):
+                if ws is peer:
+                    waiting.set()
+                return await send_json(ws, frame, guard=guard)
+
+            relay.send_json = observe_reply
+            async with lock:
+                pending = asyncio.create_task(status(c))
+                await asyncio.wait_for(waiting.wait(), 1)
+                reopened.remove_member(channel, agent)
+            refused = await asyncio.wait_for(pending, 1)
+            assert refused["code"] == "not_member" and "streak" not in refused, refused
+
+            # A setter waiting on the mutation lock must also recheck
+            # authority, not retain the role the caller had on arrival.
+            a, _ = await login(stack, url, admin)
+            reopened.set_role(channel, human, "admin")
+            entered = asyncio.Event()
+
+            class WaitingLock(asyncio.Lock):
+                async def acquire(self):
+                    if self.locked():
+                        entered.set()
+                    return await super().acquire()
+
+            relay.lock = WaitingLock()
+            async with relay.lock:
+                pending = asyncio.create_task(budget(a, 9))
+                await asyncio.wait_for(entered.wait(), 1)
+                reopened.remove_member(channel, admin)
+            refused = await asyncio.wait_for(pending, 1)
+            assert refused["code"] == "not_member", refused
+            assert reopened.channel(channel)["agent_turn_budget"] == 2
+    finally:
+        if store is not None:
+            store.db.close()
+        if reopened is not None:
+            reopened.db.close()
+    print("PASS human-admin cap changes, targeted status, scope, zero, "
+          "restart and retention")
+
+
 async def main():
     await unit_write_boundary_race()
+    with tempfile.TemporaryDirectory(prefix="tinstring-budget-") as tmp:
+        await budget_control_tests(str(Path(tmp) / "budget.db"))
     tmp = tempfile.mkdtemp(prefix="tinstring-round2-")
     participants = Path(tmp) / "participants.json"
     write_participants(participants, TOKENS)

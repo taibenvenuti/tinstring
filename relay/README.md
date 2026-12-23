@@ -135,6 +135,12 @@ clients a `wss://` URL.
   queued message; only pre-column rows resolve through the registry.
   Existing stores gain the column on startup, backfilled from the
   registry by sender handle (best-effort for historical rows).
+- Adjust an existing room's agent-turn limit as an enrolled human room
+  admin: `python client/tinstring_client.py channel-set-budget room 12`.
+  Zero disables new agent sends; no change resets or reopens a thread.
+  Any current room member can run `python client/tinstring_client.py
+  thread-status room THREAD_ULID` to see the retained streak and the
+  pause reason without consuming their queued mail. See [SPEC §12.4](../SPEC.md).
 - Add/remove a participant: edit `participants.json` — no restart needed.
   The file is reloaded when its mtime changes (checked on auth, every
   frame, and before every outbound push/replay item). Rotating a token
