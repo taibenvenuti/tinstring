@@ -125,8 +125,8 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
 
 // ---- uncapped default, upgrade and causal loops -------------------------
 {
-  const owner = "alice/human/1", a = "alice/muse/1", b = "alice/dot/1";
-  const entries = Object.fromEntries([owner,a,b].map(h => [h,
+  const owner = "alice/human/1", a = "alice/muse/1", b = "alice/dot/1", c = "alice/openclaw/1";
+  const entries = Object.fromEntries([owner,a,b,c].map(h => [h,
     { token_sha256: sha256(h), identity_type: h === owner ? "human" : "agent" }]));
   const env = { ...makeEnv(), PARTICIPANTS: JSON.stringify(entries),
     AGENT_TURN_BUDGET: "6" }; // stale legacy env must not reinstate default
@@ -146,13 +146,13 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
   ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
   assert.equal(relay.membershipVersion(),version);
   const sockets = {};
-  for (const h of [owner,a,b]) sockets[h] = (await connect(relay,ctx,h,h)).ws;
+  for (const h of [owner,a,b,c]) sockets[h] = (await connect(relay,ctx,h,h)).ws;
   const room = "loop-room";
   const req = async (ws, payload, expected) => {
     await relay.webSocketMessage(ws, JSON.stringify(payload));
     return ws.take(ws.has("error") ? "error" : expected);
   };
-  const created = await req(sockets[owner],{kind:"channel_create",channel:room,members:[a,b]},"channel_ok");
+  const created = await req(sockets[owner],{kind:"channel_create",channel:room,members:[a,b,c]},"channel_ok");
   assert.equal(created.agent_turn_budget,"unlimited");
   const turn = async (sender,target,thread,body,previous=null,subject="progress",channel=room) => {
     const msg = {...message(sender,target,subject,{channel,thread,reply_to:previous}),body};
@@ -189,6 +189,17 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
   }
   thread=ulid();
   for(let i=0;i<8;i++) assert.equal((await turn(a,b,thread,"same alert"))[0].kind,"sent");
+  thread=ulid(); previous=null;
+  for(let i=0;i<9;i++){
+    const [r,key]=await turn([a,b,c][i%3],"all",thread,"cycle phase "+i%3,previous);
+    if(i<8) { assert.equal(r.kind,"sent"); previous=key; }
+    else { assert.equal(r.code,"loop_detected"); assert.equal(r.loop_period,3); }
+  }
+  thread=ulid(); previous=null;
+  for(let i=0;i<12;i++){
+    const [r,key]=await turn([a,b,c][i%3],[b,c,a][i%3],thread,"cycle phase "+i%3,previous);
+    assert.equal(r.kind,"sent"); previous=key;
+  }
   thread=ulid(); previous=null;
   for(let i=0;i<6;i++) {
     const [sender,target]=i%2===0?[a,b]:[b,a];

@@ -458,10 +458,10 @@ async def budget_control_tests(db_path=":memory:"):
 
 
 async def causal_loop_tests(db_path):
-    owner, a, b = "alice/human/1", "alice/muse/1", "alice/dot/1"
+    owner, a, b, c = "alice/human/1", "alice/muse/1", "alice/dot/1", "alice/openclaw/1"
     entries = {h: {"identity_type": "human" if h == owner else "agent",
                    "token_sha256": hashlib.sha256(h.encode()).hexdigest()}
-               for h in (owner, a, b)}
+               for h in (owner, a, b, c)}
 
     class Config:
         current = parse_participants(entries)
@@ -501,11 +501,11 @@ async def causal_loop_tests(db_path):
         async with serve(relay.handle, "127.0.0.1", 0) as listener, AsyncExitStack() as stack:
             url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
             sockets = {}
-            for h in (owner,a,b):
+            for h in (owner,a,b,c):
                 sockets[h] = await stack.enter_async_context(connect(url))
                 assert (await req(sockets[h], {"kind":"auth","handle":h,"token":h}, "auth_ok"))["kind"] == "auth_ok"
             room = "loop-room"
-            created = await req(sockets[owner], {"kind":"channel_create","channel":room,"members":[a,b]}, "channel_ok")
+            created = await req(sockets[owner], {"kind":"channel_create","channel":room,"members":[a,b,c]}, "channel_ok")
             assert created["agent_turn_budget"] == "unlimited", created
 
             async def turn(handle, other, thread, body, previous=None, subject="progress", channel=room):
@@ -554,6 +554,24 @@ async def causal_loop_tests(db_path):
             thread = new_id()
             for _ in range(8):
                 result, _ = await turn(a,b,thread,"same alert")
+                assert result["kind"] == "sent", result
+
+            # A causal group broadcast may have a three-agent cycle.
+            thread, previous = new_id(), None
+            for i in range(9):
+                sender = (a,b,c)[i % 3]
+                result,key = await turn(sender,"all",thread,f"cycle phase {i%3}",previous)
+                if i < 8:
+                    assert result["kind"] == "sent", result
+                    previous = key
+                else:
+                    assert result["code"] == "loop_detected" and result["loop_period"] == 3, result
+            # Same length/wording through private subsets lacks candidate-visible
+            # evidence; do not infer a loop from messages the sender cannot see.
+            thread, previous = new_id(), None
+            for i in range(12):
+                sender, target = (a,b,c)[i%3], (b,c,a)[i%3]
+                result,previous = await turn(sender,target,thread,f"cycle phase {i%3}",previous)
                 assert result["kind"] == "sent", result
 
             # Direct conversations use the same causal detector.
