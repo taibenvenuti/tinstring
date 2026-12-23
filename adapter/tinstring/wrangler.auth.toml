@@ -11,6 +11,10 @@ compatibility_flags = ["nodejs_compat"]
 workers_dev = false
 preview_urls = false
 
+# Custom domain for your auth host, e.g.:
+# routes = [{ pattern = "auth.example.com", custom_domain = true }]
+# Keep routes at the top level, before any TOML table.
+
 [observability]
 enabled = false
 
@@ -28,6 +32,3 @@ PARTICIPANT_HANDLE = "tai/dot/1"
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "REPLACE_WITH_OAUTH_KV_NAMESPACE_ID"
-
-# Custom domain for your auth host, e.g.:
-# routes = [{ pattern = "auth.example.com", custom_domain = true }]

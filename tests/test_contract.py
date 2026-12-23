@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -32,7 +33,26 @@ def cfg(tmp, handle, token):
             "inbox": str(Path(tmp) / f"{handle.replace('/', '-')}.jsonl")}
 
 
+def check_adapter_route_examples():
+    """Uncommenting the documented routes must configure top-level domains."""
+    for filename, host in (
+        ("wrangler.toml", "mcp.example.com"),
+        ("wrangler.auth.toml", "auth.example.com"),
+    ):
+        source = (ROOT / "adapter" / "tinstring" / filename).read_text(encoding="utf-8")
+        assert source.count("# routes =") == 1, filename
+        original = tomllib.loads(source)
+        assert "routes" not in original, filename
+        enabled = tomllib.loads(source.replace("# routes =", "routes =", 1))
+        assert enabled.pop("routes", None) == [
+            {"pattern": host, "custom_domain": True}
+        ], filename
+        assert enabled == original, filename
+    print("PASS documented adapter routes configure only top-level custom domains")
+
+
 async def main():
+    check_adapter_route_examples()
     tmp = tempfile.mkdtemp(prefix="tinstring-contract-")
     env = {**os.environ,
            "TINSTRING_PORT": str(PORT), "TINSTRING_HOST": "127.0.0.1",
