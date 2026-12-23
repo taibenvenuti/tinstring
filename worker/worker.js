@@ -332,8 +332,11 @@ function envNumber(env, name, fallback,
   return integer ? Math.floor(n) : n;
 }
 
-const budgetWire = (n) => n === -1 ? "unlimited" : n;
-const parseBudget = (value) => value === "unlimited" ? -1 :
+// Positive reserved value outside the owner-settable range: predecessor
+// versions see a large finite cap on rollback, never an all-sends denial.
+const UNLIMITED_BUDGET = 1001;
+const budgetWire = (n) => n === UNLIMITED_BUDGET ? "unlimited" : n;
+const parseBudget = (value) => value === "unlimited" ? UNLIMITED_BUDGET :
   Number.isInteger(value) && value >= 0 && value <= 1000 ? value : null;
 
 function sanitizeCapabilities(v) {
@@ -936,7 +939,7 @@ export class TinstringRelay extends DurableObjectBase {
         AND NOT EXISTS (SELECT 1 FROM budget_audit
           WHERE channel=channels.channel AND after=6)`;
       const changed = this.sql.exec(`SELECT COUNT(*) AS n FROM channels ${changeWhere}`).toArray()[0].n;
-      this.sql.exec(`UPDATE channels SET agent_turn_budget=-1 ${changeWhere}`);
+      this.sql.exec(`UPDATE channels SET agent_turn_budget=1001 ${changeWhere}`);
       if (changed) this.bumpMembership();
       this.sql.exec("INSERT INTO meta VALUES ('uncapped_default_v1', 1)");
     });
@@ -1259,7 +1262,7 @@ export class TinstringRelay extends DurableObjectBase {
           };
         }),
         closed_threads: this.closedThreadsOf(channel),
-        agent_turn_budget: budgetWire(budget ?? -1),
+        agent_turn_budget: budgetWire(budget ?? UNLIMITED_BUDGET),
       })),
     };
   }
@@ -1711,7 +1714,7 @@ export class TinstringRelay extends DurableObjectBase {
         }
       }
       const budget = this.channelTurnBudget(channel);
-      if (identity === "agent" && budget >= 0) {
+      if (identity === "agent" && budget !== UNLIMITED_BUDGET) {
         const recent = this.sql.exec(
           `SELECT sender_identity FROM messages
            WHERE channel=? AND thread=? ORDER BY seq DESC LIMIT ?`,
@@ -2394,7 +2397,7 @@ export class TinstringRelay extends DurableObjectBase {
   channelTurnBudget(channel) {
     return this.sql.exec(
       "SELECT agent_turn_budget FROM channels WHERE channel=?",
-      channel).toArray()[0]?.agent_turn_budget ?? -1;
+      channel).toArray()[0]?.agent_turn_budget ?? UNLIMITED_BUDGET;
   }
 
   requireBudgetRoom(handle, ws, channel) {
@@ -2521,7 +2524,7 @@ export class TinstringRelay extends DurableObjectBase {
     const closed = this.sql.exec(
       "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
       channel, thread).toArray().length > 0;
-    const exhausted = budget >= 0 && streak >= budget;
+    const exhausted = budget !== UNLIMITED_BUDGET && streak >= budget;
     const reason = closed ? "thread_closed" :
       exhausted ? "turn_budget_exhausted" : null;
     this.send(ws, { kind: "thread_status", channel, thread,
@@ -2594,7 +2597,7 @@ export class TinstringRelay extends DurableObjectBase {
       // No history replay: new members only get messages sent from now on.
       this.channelOk(ws, kind, channel, {
         role: "admin", members: [handle, ...added], unknown,
-        agent_turn_budget: budgetWire(budget ?? -1),
+        agent_turn_budget: budgetWire(budget ?? UNLIMITED_BUDGET),
       });
       for (const m of added) {
         this.channelEvent([m], "created", channel, m, handle);

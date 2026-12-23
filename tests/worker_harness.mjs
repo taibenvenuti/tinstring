@@ -139,7 +139,7 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
     .run(1,"old-audited",4,6,owner,"synthetic-guid",Date.now());
   db.exec("DELETE FROM meta WHERE key='uncapped_default_v1'");
   ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
-  assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-default").agent_turn_budget,-1);
+  assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-default").agent_turn_budget,1001);
   assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-manual").agent_turn_budget,3);
   assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-audited").agent_turn_budget,6);
   const version=relay.membershipVersion();
@@ -159,13 +159,13 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
     return [await send(relay,sockets[sender],msg), {from:sender,id:msg.id}];
   };
   let thread = ulid(), previous = null;
-  for (let i=0;i<16;i++) {
+  for (let i=0;i<1002;i++) {
     const [sender,target] = i%2===0 ? [a,b]:[b,a];
     const [r,key]=await turn(sender,target,thread,"real progress "+i,previous);
     assert.equal(r.kind,"sent"); previous=key;
   }
   const status=await req(sockets[a],{kind:"thread_status",channel:room,thread},"thread_status");
-  assert.equal(status.streak,16); assert(!status.paused);
+  assert.equal(status.streak,1002); assert(!status.paused);
   thread=ulid(); previous=null;
   for (let i=0;i<6;i++) {
     const [sender,target] = i%2===0 ? [a,b]:[b,a];

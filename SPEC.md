@@ -632,7 +632,11 @@ elsewhere:
    retained explicit choices are preserved. Older stores cannot
    distinguish an unaudited explicit six from the old default. Legacy
    Worker environment default AGENT_TURN_BUDGET is ignored; set any
-   deliberate finite room limit explicitly. A change persists
+   deliberate finite room limit explicitly. The persisted unlimited marker
+   is outside the owner-settable range (1001); a rollback to a predecessor
+   relay temporarily sees a finite limit of 1001 rather than an invalid
+   negative budget that blocks all agent sends. On the new relay the
+   marker is never a length limit. A change persists
    across relay restarts and advances the room snapshot version; an
    already-identical stored value does not. The `channel_ok` includes
    `agent_turn_budget`, `changed`, and `version`. This operation never alters the

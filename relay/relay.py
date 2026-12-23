@@ -156,15 +156,21 @@ AVATAR_IDS = frozenset({"fox", "owl", "robot", "star"})
 
 
 MAX_FRAME = 262144          # bytes/chars per frame; body cap is 20000 chars
+# Reserved storage value above the wire range. Older relay versions see a
+# large finite limit on rollback, rather than a negative cap that blocks
+# every send. Current versions never use this value as a length limit.
+UNLIMITED_BUDGET = 1001
+
+
 def parse_budget(value):
     if value == "unlimited":
-        return -1
+        return UNLIMITED_BUDGET
     if type(value) in (int, float) and 0 <= value <= 1000 and int(value) == value:
         return int(value)
     raise Reject("bad_message", "agent_turn_budget must be an int 0..1000 or unlimited")
 
 def budget_wire(value):
-    return "unlimited" if value == -1 else value
+    return "unlimited" if value == UNLIMITED_BUDGET else value
 BUDGET_AUDIT_MS = 30 * 86_400_000
 BUDGET_AUDIT_MAX = 64
 BUDGET_AUDIT_PAGE = 25
@@ -423,7 +429,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS channels (
     name TEXT PRIMARY KEY,
     created_by TEXT NOT NULL,
-    agent_turn_budget INTEGER NOT NULL DEFAULT -1,
+    agent_turn_budget INTEGER NOT NULL DEFAULT 1001,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS channel_members (
@@ -516,7 +522,7 @@ class Store:
         if self.db.execute("SELECT 1 FROM meta WHERE key='uncapped_default_v1'").fetchone():
             return
         changed = self.db.execute(
-            "UPDATE channels SET agent_turn_budget=-1 "
+            "UPDATE channels SET agent_turn_budget=1001 "
             "WHERE agent_turn_budget=6 AND NOT EXISTS "
             "(SELECT 1 FROM budget_audit WHERE channel=channels.name AND after=6)"
         ).rowcount
@@ -2317,7 +2323,7 @@ class Relay:
                 if sender_type == "agent":
                     budget = self.store.channel(
                         envelope["channel"])["agent_turn_budget"]
-                    if budget >= 0 and self.store.agent_streak(envelope["channel"],
+                    if budget != UNLIMITED_BUDGET and self.store.agent_streak(envelope["channel"],
                                                envelope["thread"]) >= budget:
                         raise Reject(
                             "turn_budget_exhausted",
@@ -2489,7 +2495,7 @@ class Relay:
             streak = self.store.agent_streak(name, thread)
             budget = chan["agent_turn_budget"]
             closed = self.store.thread_closed(name, thread)
-            exhausted = budget >= 0 and streak >= budget
+            exhausted = budget != UNLIMITED_BUDGET and streak >= budget
             reason = "thread_closed" if closed else (
                 "turn_budget_exhausted" if exhausted else None)
             return {"kind": "thread_status", "channel": name, "thread": thread,

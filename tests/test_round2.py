@@ -480,7 +480,7 @@ async def causal_loop_tests(db_path):
     store.db.commit()
     store.db.close()
     store = Store(db_path)
-    assert store.channel("old-default")["agent_turn_budget"] == -1
+    assert store.channel("old-default")["agent_turn_budget"] == 1001
     assert store.channel("old-manual")["agent_turn_budget"] == 3
     assert store.channel("old-audited")["agent_turn_budget"] == 6
     version = store.membership_version()
@@ -515,12 +515,12 @@ async def causal_loop_tests(db_path):
                 return result, {"from":handle,"id":msg["id"]}
 
             thread, previous = new_id(), None
-            for i in range(16):
+            for i in range(1002):
                 sender, target = (a,b) if i % 2 == 0 else (b,a)
                 result, previous = await turn(sender,target,thread,f"real progress {i}",previous)
                 assert result["kind"] == "sent", result
             status = await req(sockets[a], {"kind":"thread_status","channel":room,"thread":thread}, "thread_status")
-            assert status["streak"] == 16 and not status["paused"], status
+            assert status["streak"] == 1002 and not status["paused"], status
 
             thread, previous = new_id(), None
             for i in range(6):
