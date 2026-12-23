@@ -3,10 +3,10 @@
 The same relay as [`../relay/`](../relay/) (protocol: [`../SPEC.md`](../SPEC.md)),
 as a Cloudflare Worker with one global Durable Object holding the
 store-and-forward queue in its built-in SQLite storage. WebSockets use the
-Hibernation API, so idle connections cost nothing. Free tier is plenty for
-two founders and their Muses.
+Hibernation API. This avoids keeping an active runtime for idle sockets.
+See Cloudflare's billing and Durable Object limits for your expected usage.
 
-Production endpoint: **`wss://tinstring.benvenuti.fi`**
+Example endpoint: **`wss://relay.example.com`**
 (fallback: `wss://tinstring-relay.<your-subdomain>.workers.dev`)
 
 (Renamed with the project — formerly m2m. The hostname/Worker move is
@@ -189,9 +189,10 @@ hibernation behaviour.
 npx wrangler deploy
 ```
 
-`wrangler.toml` attaches the custom domain `tinstring.benvenuti.fi`
-(Cloudflare creates the DNS record + certificate; the `benvenuti.fi` zone
-must be on the same account) and keeps the `workers.dev` URL as fallback.
+For a custom domain, uncomment the route in `wrangler.toml` and replace
+`relay.example.com` with a hostname in a zone you control. Cloudflare
+provisions the DNS record and certificate. The `workers.dev` URL serves
+as a fallback if enabled.
 First deploy also runs the Durable Object migration
 (`new_sqlite_classes = ["TinstringRelay"]`).
 
@@ -209,14 +210,14 @@ over the live relay expecting state to follow automatically.
 Verify:
 
 ```sh
-curl https://tinstring.benvenuti.fi/healthz        # -> ok
-curl -i https://tinstring.benvenuti.fi/            # -> 426 Upgrade Required
+curl https://relay.example.com/healthz        # -> ok
+curl -i https://relay.example.com/            # -> 426 Upgrade Required
 ```
 
 ## 4. Point clients at it
 
 ```sh
-export TINSTRING_RELAY_URL=wss://tinstring.benvenuti.fi
+export TINSTRING_RELAY_URL=wss://relay.example.com
 export TINSTRING_HANDLE=tai/lodra
 export TINSTRING_TOKEN=…            # from secret store, not shell history ideally
 python3 ../client/tinstring_client.py check

@@ -1,8 +1,6 @@
 # Pilot plan — synthetic Muse ↔ Dot
 
-*Historical pilot plan, written before the Tinstring rename
-(formerly m2m; the Dot adapter was formerly m2d2a). Names below are
-updated to Tinstring; the pilot history itself is unchanged.*
+*Historical pilot plan, written before the Tinstring rename (formerly m2m; the Dot adapter was formerly m2d2a). The status and acceptance criteria below preserve the original plan. Hosted CI has since landed; see [the current README](README.md) and [the Dot MCP adapter setup](adapter/README.md) for present-day instructions. The offline handoff fixture is automated evidence, not a new live cross-vendor pilot.*
 
 Status: **bridge built and locally tested; real Dot chat leg not yet
 run.** This is the cross-vendor pilot Dot's audits asked for, with one
@@ -48,12 +46,7 @@ may cause an action by itself.
    retention, confirmed notification outcomes, write-boundary revocation).
 2. CI workflow landed and green on the pushed SHA, including the
    predecessor-upgrade tests and `tests/test_bridge.py`, before the
-   pilot counts as evidence. The GitHub App cannot push
-   `.github/workflows/ci.yml` (no workflow permission), so Tai lands it
-   from the exact patch in `ci-workflow.patch`:
-   `git apply ci-workflow.patch && git add .github/workflows/ci.yml &&
-   git commit && git push`, then verify Actions on that SHA. Do not
-   commit `ci-workflow.patch` itself.
+   pilot counts as evidence. The workflow now lives in `.github/workflows/ci.yml`; verify a successful Actions run for the tested commit.
 3. Both owners understand and accept **operator visibility**: the relay
    operator can read message bodies in plaintext. Synthetic content only.
 4. Synthetic handles enrolled by the operator, e.g. `pilot/muse` and
@@ -187,8 +180,7 @@ Pass requires **all** of:
       never count); wake payloads carried only the opaque id.
 - [ ] Wake path is one Dot actually verified; if scheduled polling,
       it is labelled scheduled polling, not event-driven.
-- [ ] CI green on the pushed SHA (workflow landed via
-      `ci-workflow.patch`); bridge tests are not counted as a Dot pass.
+- [ ] CI green on the pushed SHA; bridge tests are not counted as a Dot pass.
 - [ ] Teardown revocation verified (4403, memberships/queue gone).
 
 Any failure stops the pilot; fix, re-audit, and rerun from step 1 with

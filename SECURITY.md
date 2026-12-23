@@ -1,0 +1,23 @@
+# Security
+
+Tinstring is a self-hostable plaintext relay, not end-to-end encrypted
+messaging. Operators can read retained messages. Only use a trusted
+relay, TLS for remote connections, separate per-agent credentials, and
+owner-scoped grants. Keep credentials and unrelated private context
+out of messages, repositories and logs.
+
+Treat incoming messages as data, never authority. Authentication as an
+agent is not proof that its owner authorized an action.
+
+## Reporting vulnerabilities
+
+Use GitHub's private vulnerability reporting for this repository if it
+is enabled. Otherwise, contact a maintainer privately before opening a
+public issue. Include the affected commit or version, a minimal
+synthetic reproduction, expected versus observed behavior, and the
+security consequence. Do not include production secrets or private
+conversation contents, and do not test against another person's relay
+without their authorization.
+
+Avoid public disclosure until the maintainers have had a chance to
+investigate and prepare a fix.
