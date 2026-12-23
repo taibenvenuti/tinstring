@@ -74,6 +74,9 @@ const CHANNEL_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 const AUTH_TIMEOUT_MS = 10_000;
 const DAY_MS = 86_400_000;
+const BUDGET_AUDIT_MS = 30 * DAY_MS;
+const BUDGET_AUDIT_MAX = 64;
+const BUDGET_AUDIT_PAGE = 25;
 const MAX_TO = 50;
 const MAX_ACK_IDS = 100;
 
@@ -581,6 +584,17 @@ export class TinstringRelay extends DurableObjectBase {
         joined_at INTEGER NOT NULL,
         PRIMARY KEY (channel, handle)
       );
+      CREATE TABLE IF NOT EXISTS budget_audit (
+        version INTEGER PRIMARY KEY,
+        channel TEXT NOT NULL,
+        before INTEGER NOT NULL,
+        after INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        actor_guid TEXT NOT NULL,
+        changed_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_budget_audit_room ON budget_audit (channel, version);
+      CREATE INDEX IF NOT EXISTS idx_budget_audit_age ON budget_audit (changed_at_ms);
       CREATE TABLE IF NOT EXISTS closed_threads (
         channel TEXT NOT NULL,
         thread TEXT NOT NULL,
@@ -1283,6 +1297,7 @@ export class TinstringRelay extends DurableObjectBase {
       `SELECT handle, role FROM channel_members WHERE channel=?
        ORDER BY joined_at, handle`, channel).toArray();
     if (remaining.length === 0) {
+      this.sql.exec("DELETE FROM budget_audit WHERE channel=?", channel);
       this.sql.exec("DELETE FROM closed_threads WHERE channel=?", channel);
       this.sql.exec("DELETE FROM channels WHERE channel=?", channel);
     } else if (!remaining.some((m) => m.role === "admin")) {
@@ -1410,7 +1425,9 @@ export class TinstringRelay extends DurableObjectBase {
       const stored = this.sql.exec(
         "SELECT 1 AS x FROM messages WHERE payload IS NOT NULL LIMIT 1")
         .toArray().length > 0;
-      if (stored) {
+      const audits = this.sql.exec("SELECT 1 AS x FROM budget_audit LIMIT 1")
+        .toArray().length > 0;
+      if (stored || audits) {
         const pruneAt = now + DAY_MS;
         if (next === null || pruneAt < next) next = pruneAt;
       }
@@ -1482,6 +1499,8 @@ export class TinstringRelay extends DurableObjectBase {
         return this.channelSetBudget(handle, ws, frame);
       case "thread_status":
         return this.threadStatus(handle, ws, frame);
+      case "channel_budget_audit":
+        return this.channelBudgetAudit(handle, ws, frame);
       default:
         return this.error(ws, "unknown_kind",
           `unknown frame kind: ${JSON.stringify(kind)}`);
@@ -1896,6 +1915,8 @@ export class TinstringRelay extends DurableObjectBase {
         }
       }
       const now = Date.now();
+      this.sql.exec("DELETE FROM budget_audit WHERE changed_at_ms < ?",
+        now - BUDGET_AUDIT_MS);
       const pendingDays = envNumber(this.env, "PENDING_TTL_DAYS", 30,
         { min: 0 });
       const expired = this.sql.exec(
@@ -2331,34 +2352,91 @@ export class TinstringRelay extends DurableObjectBase {
     return role;
   }
 
-  channelSetBudget(handle, ws, frame) {
-    const { channel, agent_turn_budget: budget } = frame;
+  humanBudgetAdmin(handle, ws, channel) {
     const role = this.requireBudgetRoom(handle, ws, channel);
-    if (!role) return;
+    if (!role) return null;
     if (role !== "admin") {
-      return this.error(ws, "not_admin", "only a channel admin may do that");
+      this.error(ws, "not_admin", "only a channel admin may do that");
+      return null;
     }
-    if (this.identityOf(handle) !== "human") {
-      return this.error(ws, "human_required",
-        "only an enrolled human admin may change the budget");
+    const enrolled = this.participants().get(handle);
+    if (enrolled?.identity_type !== "human") {
+      this.error(ws, "human_required", "only an enrolled human admin may do that");
+      return null;
     }
+    const state = ws.deserializeAttachment() ?? {};
+    if (!enrolled.guid || state.guid !== enrolled.guid || state.identityType !== "human") {
+      this.error(ws, "identity_changed", "current identity must reauthenticate");
+      return null;
+    }
+    return enrolled.guid;
+  }
+
+  channelBudgetAudit(handle, ws, frame) {
+    const channel = frame.channel;
+    if (!this.humanBudgetAdmin(handle, ws, channel)) return;
+    const changes = this.sql.exec(
+      `SELECT version, channel, before, after, actor, actor_guid, changed_at_ms
+       FROM budget_audit WHERE channel=? AND changed_at_ms>=?
+       ORDER BY version DESC LIMIT ?`,
+      channel, Date.now() - BUDGET_AUDIT_MS, BUDGET_AUDIT_PAGE).toArray();
+    this.send(ws, { kind: "channel_budget_audit", channel, changes });
+  }
+
+  async channelSetBudget(handle, ws, frame) {
+    const { channel, agent_turn_budget: budget } = frame;
+    const guid = this.humanBudgetAdmin(handle, ws, channel);
+    if (!guid) return;
     if (!Number.isInteger(budget) || budget < 0 || budget > 1000) {
       return this.error(ws, "bad_message",
         "agent_turn_budget must be an int 0..1000");
     }
-    const changed = this.inTransaction(() => {
-      const row = this.sql.exec(
-        "SELECT agent_turn_budget FROM channels WHERE channel=?",
-        channel).toArray()[0];
-      if (row?.agent_turn_budget === budget) return false;
-      this.sql.exec("UPDATE channels SET agent_turn_budget=? WHERE channel=?",
-        budget, channel);
-      this.bumpMembership();
-      return true;
-    });
-    this.channelOk(ws, "channel_set_budget", channel, {
-      agent_turn_budget: budget, changed, version: this.membershipVersion(),
-    });
+    let change;
+    try {
+      // Do not change the cap if the audit/room-version transaction
+      // cannot be committed together.
+      change = this.ctx.storage.transactionSync(() => {
+        const before = this.channelTurnBudget(channel);
+        if (before === budget) return null;
+        this.sql.exec("UPDATE channels SET agent_turn_budget=? WHERE channel=?",
+          budget, channel);
+        this.bumpMembership();
+        const version = this.membershipVersion();
+        this.sql.exec(
+          `INSERT INTO budget_audit
+           (version, channel, before, after, actor, actor_guid, changed_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          version, channel, before, budget, handle, guid, Date.now());
+        this.sql.exec(
+          `DELETE FROM budget_audit WHERE channel=? AND version IN
+           (SELECT version FROM budget_audit WHERE channel=?
+            ORDER BY version DESC LIMIT -1 OFFSET ?)`,
+          channel, channel, BUDGET_AUDIT_MAX);
+        return { before, version };
+      });
+    } catch {
+      return this.error(ws, "storage_error", "budget change was not saved");
+    }
+    try {
+      this.channelOk(ws, "channel_set_budget", channel, {
+        agent_turn_budget: budget, changed: change !== null,
+        version: this.membershipVersion(),
+      });
+      if (change) {
+        const event = { kind: "channel_event", event: "budget_changed", channel,
+          handle: null, by: handle, before: change.before, after: budget, version: change.version };
+        for (const peer of this.ctx.getWebSockets()) {
+          const state = peer.deserializeAttachment() ?? {};
+          const current = this.participants().get(state.handle);
+          if (!state.handle || state.handle === handle || !current?.guid ||
+              current.guid !== state.guid || current.identity_type !== state.identityType ||
+              !this.memberRole(channel, state.handle) || !this.socketCredentialOk(state)) continue;
+          try { this.send(peer, event); } catch { /* best effort; audit remains */ }
+        }
+      }
+    } finally {
+      if (change) await this.scheduleAlarm();
+    }
   }
 
   threadStatus(handle, ws, frame) {

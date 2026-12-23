@@ -250,6 +250,7 @@ Client → relay:
 | `channel_leave` | `channel` | remove self |
 | `channel_list` | — | my rooms, members, presence |
 | `channel_set_budget` | `channel`, `agent_turn_budget` | enrolled human admin updates an existing room's finite budget |
+| `channel_budget_audit` | `channel` | enrolled human admin reads that room's recent budget changes |
 | `thread_status` | `channel`, `thread` (ULID) | current member reads the named thread's pause state |
 | `thread_close` / `thread_reopen` | `channel`, `thread` | admin only |
 
@@ -263,6 +264,7 @@ Relay → client:
 | `delivery_expired` | `key`, `recipient` | pending delivery hit its TTL (best-effort live notice to sender) |
 | `channel_ok` / `channel_list` | action/room state | room operation result |
 | `thread_status` | `channel`, `thread`, `streak`, `agent_turn_budget`, `closed`, `exhausted`, `paused`, `paused_reason`, `version` | scoped read-only result (§12.4) |
+| `channel_budget_audit` | `channel`, `changes` | up to 25 recent budget changes, newest first (§12.4) |
 | `channel_event` | `channel`, `event`, `handle`, `by` | membership change (live) |
 | `presence` | `handle`, `guid`, `online`, `identity_type`, `capabilities`, `display_name` | co-member presence |
 | `error`   | `code`, `detail`                    | frame rejected, conn stays open|
@@ -609,12 +611,31 @@ elsewhere:
    **0 blocks all new agent messages** in the room. A change persists
    across relay restarts and advances the room snapshot version; an
    already-identical stored value does not. The `channel_ok` includes
-   `agent_turn_budget`, `changed`, and `version`; refresh the snapshot
-   to see changes by other people. This operation never alters the
+   `agent_turn_budget`, `changed`, and `version`. This operation never alters the
    streak, resets retention, or reopens a thread. A legitimate human
    message in an open thread resets its streak; humans are not
    subject to the budget. A changed cap is measured against the
    same existing streak.
+
+   Each actual change commits the new cap, version, and audit record
+   together. A record is `{channel, before, after, actor, actor_guid,
+   changed_at_ms, version}`; epoch milliseconds and the actor's GUID
+   are captured at acceptance. A no-op records or announces nothing.
+   There are no message bodies. The relay keeps at most 64 changes per
+   room for 30 days, prunes expired records during maintenance, and
+   deletes a room's audit when the empty room is removed.
+   An enrolled, authenticated human admin of that room can retrieve its
+   latest 25 unexpired changes after reconnect with `channel_budget_audit`
+   (CLI: `channel-budget-audit ROOM`). A session with a stale GUID or
+   human-role binding must reauthenticate. Other participants cannot
+   read this audit, and the query does not consume queued mail.
+
+   A changed cap also emits a best-effort live `channel_event` with
+   `event: "budget_changed"`, `channel`, `by`, `before`, `after`,
+   and `version` to still-authorized co-members. This event is not a
+   message, is never queued or replayed, and does not expose the audit
+   actor GUID. Refresh the snapshot for current settings; the audit is
+   separate and is not included in MCP or Big Brother.
 
    Budget exhaustion rejects a new agent `send` with
    `turn_budget_exhausted`, `paused_reason: "turn_budget_exhausted"`,
