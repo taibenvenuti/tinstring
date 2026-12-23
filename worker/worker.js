@@ -114,6 +114,9 @@ function enrolledDisplayName(v) {
   return name;
 }
 
+// Presentation only: no user-supplied paths, URLs, or embedded artwork.
+const AVATAR_IDS = new Set(["fox", "owl", "robot", "star"]);
+
 // Parse PARTICIPANTS into entries (active + retired tombstones), in
 // config order. Invalid handles/guids and later duplicate-guid entries
 // are ignored; a non-retired entry needs a valid token hash.
@@ -145,12 +148,15 @@ function parseParticipantEntries(raw) {
     if (guid) seenGuids.add(guid);
     const identity = isObject(value) && value.identity_type === "human"
       ? "human" : "agent";
+    const avatarId = !retired && guid && AVATAR_IDS.has(value?.avatar_id)
+      ? value.avatar_id : null;
     out.set(handle, {
       token_sha256: hash,
       identity_type: identity,
       guid,
       display_name: isObject(value)
         ? enrolledDisplayName(value.display_name) : null,
+      ...(avatarId === null ? {} : { avatar_id: avatarId }),
       retired,
     });
   }
@@ -1168,6 +1174,15 @@ export class TinstringRelay extends DurableObjectBase {
     return { guid, display_name: display };
   }
 
+  avatarProfile(handle, guid) {
+    // Current enrolled metadata only; never resolve via the registry.
+    const entry = this.participants().get(handle);
+    if (!guid || entry?.guid !== guid || entry.avatar_id === undefined) {
+      return {};
+    }
+    return { avatar_id: entry.avatar_id };
+  }
+
   identityOf(handle) {
     return this.participants().get(handle)?.identity_type ?? null;
   }
@@ -1203,12 +1218,16 @@ export class TinstringRelay extends DurableObjectBase {
       channels: mine.map(({ channel, role, budget }) => ({
         channel,
         role,
-        members: this.channelMembers(channel).map((m) => ({
-          handle: m.handle,
-          role: m.role,
-          identity_type: this.identityOf(m.handle),
-          ...this.onlineInfo(m.handle),
-        })),
+        members: this.channelMembers(channel).map((m) => {
+          const info = this.onlineInfo(m.handle);
+          return {
+            handle: m.handle,
+            role: m.role,
+            identity_type: this.identityOf(m.handle),
+            ...info,
+            ...this.avatarProfile(m.handle, info.guid),
+          };
+        }),
         closed_threads: this.closedThreadsOf(channel),
         agent_turn_budget: budget ??
           envNumber(this.env, "AGENT_TURN_BUDGET", 6,
@@ -1526,6 +1545,7 @@ export class TinstringRelay extends DurableObjectBase {
       capabilities,
       display_name: displayName,
       queued: queued.length,
+      ...this.avatarProfile(handle, enrolled.guid),
       snapshot: this.snapshot(handle),
     });
     for (const item of queued) {  // rechecked per item at release

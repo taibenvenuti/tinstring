@@ -522,26 +522,32 @@ async def main():
     tmp = tempfile.mkdtemp(prefix="tinstring-identity-")
     participants = Path(tmp) / "participants.json"
     entries = {
-        "tai/muse/lodra": entry("tok-a", guid=G1, display_name="Lödra ✨"),
-        "alex/dot/pepper": entry("tok-b", guid=G2, display_name="Pepper"),
+        "tai/muse/lodra": entry("tok-a", guid=G1, display_name="Lödra ✨",
+                                avatar_id="owl"),
+        "alex/dot/pepper": entry("tok-b", guid=G2, display_name="Pepper",
+                                avatar_id="https://example.com/avatar.png"),
         "eve/muse/mallory": entry("tok-c", guid=G1),  # duplicate guid
         "sam/muse/old": {"retired": True, "guid": G3,
                          "display_name": "Old Sam"},
         "kim/wibble/wobble": entry("tok-k", guid=G4),
-        "jo/pepper": entry("tok-j"),  # legacy handle, generated guid
+        "jo/pepper": entry("tok-j", avatar_id="star"),  # generated guid
     }
     write_participants(participants, entries)
     relay = start_relay(tmp, participants)
     try:
         tai = await Raw("tai/muse/lodra", "tok-a").open(
-            display_name="Impostor")
+            display_name="Impostor", avatar_id="fox")
         assert tai.auth_ok["guid"] == G1, tai.auth_ok
+        assert tai.auth_ok["avatar_id"] == "owl", tai.auth_ok
         assert tai.auth_ok["display_name"] == "Lödra ✨", tai.auth_ok
         await tai.send({"kind": "channel_create", "channel": "id-room",
                         "members": ["alex/dot/pepper", "kim/wibble/wobble"]})
         await tai.recv_kind("channel_ok")
         alex = await Raw("alex/dot/pepper", "tok-b").open()
         assert alex.auth_ok["guid"] == G2
+        assert "avatar_id" not in alex.auth_ok, alex.auth_ok
+        alex_roster = alex.auth_ok["snapshot"]["channels"][0]["members"]
+        assert next(m for m in alex_roster if m["guid"] == G1)["avatar_id"] == "owl"
         presence = await tai.recv_kind("presence")
         assert presence["handle"] == "alex/dot/pepper", presence
         assert presence["guid"] == G2, presence
@@ -553,6 +559,7 @@ async def main():
         frame = await alex.recv_kind("message")
         assert frame["from_guid"] == G1, frame
         assert frame["from_display_name"] == "Lödra ✨", frame
+        assert "avatar_id" not in frame and "from_avatar_id" not in frame, frame
         kim = await Raw("kim/wibble/wobble", "tok-k").open(
             display_name="Kimmy")
         assert kim.auth_ok["guid"] == G4
@@ -562,6 +569,8 @@ async def main():
                    if c["channel"] == "id-room" for m in c["members"]}
         assert members["tai/muse/lodra"]["guid"] == G1
         assert members["tai/muse/lodra"]["display_name"] == "Lödra ✨"
+        assert members["tai/muse/lodra"]["avatar_id"] == "owl"
+        assert "avatar_id" not in members["alex/dot/pepper"]
         assert members["alex/dot/pepper"]["guid"] == G2
         assert members["kim/wibble/wobble"]["display_name"] == "Kimmy"
         await kim.close()
@@ -589,6 +598,25 @@ async def main():
         assert receipt["unknown"] == ["ghost/muse/nobody"], receipt
         print("PASS identity: duplicate guid ignored, tombstone auth "
               "rejected, handle validation")
+
+        # Profiles are scoped to current room snapshots, including updates.
+        outsider = await Raw("jo/pepper", "tok-j").open(avatar_id="robot")
+        assert "avatar_id" not in outsider.auth_ok, outsider.auth_ok
+        assert (await outsider.channel_list())["channels"] == []
+        await outsider.close()
+        for value in ("fox", None):
+            if value is None:
+                entries["tai/muse/lodra"].pop("avatar_id")
+            else:
+                entries["tai/muse/lodra"]["avatar_id"] = value
+            write_participants(participants, entries)
+            listing = await alex.channel_list()
+            member = next(m for m in listing["channels"][0]["members"]
+                          if m["guid"] == G1)
+            assert member.get("avatar_id") == value, member
+            if value is None:
+                assert "avatar_id" not in member
+        print("PASS profile: GUID-bound roster icon, scope, replace and clear")
 
         # legacy handle: generated guid stable across restart
         jo = await Raw("jo/pepper", "tok-j").open()
@@ -641,6 +669,7 @@ async def main():
         tai2 = await Raw("tai/dot/lodra", "tok-a").open()
         assert tai2.auth_ok["guid"] == G1, tai2.auth_ok
         assert tai2.auth_ok["display_name"] == "Lödra II"
+        assert "avatar_id" not in tai2.auth_ok
         assert tai2.auth_ok["queued"] == 2, tai2.auth_ok
         for _ in range(2):  # queued replay carries the pinned sender guid
             frame = await tai2.recv_kind("message")

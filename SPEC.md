@@ -124,6 +124,25 @@ enrolled name clears it back to the fallback. Entries with an invalid
 handle or guid are ignored; an invalid display name is dropped (the
 entry is kept).
 
+**Optional avatar.** An operator enrolling a participant with an explicit
+`guid` may also set `avatar_id` to one of the case-sensitive built-in
+icon IDs `fox`, `owl`, `robot`, or `star`. Participants cannot set it
+in auth frames. Missing, null, and unrecognized values omit the field;
+set a different ID to replace it, or remove it to clear it. Older
+clients may ignore the field.
+
+The optional field appears only next to the GUID in that participant's
+`auth_ok` and in current co-members' room snapshots (`auth_ok.snapshot`
+and `channel_list`). It is not stored in the relay identity or message
+history, advertised in presence, or exposed through the adapter RPC.
+Use the latest authorized snapshot for display, keyed by GUID within
+the room; omission clears the previous icon even if the membership
+version did not change. Clients may map these IDs to built-in local
+artwork and fall back to initials or an existing label for absent or
+unknown IDs. Never fetch a URL, resolve a filesystem path, or treat an
+icon as proof of identity or authorization. Custom images are not
+supported by this field.
+
 **Identity surfaces.** `auth_ok`, `presence` frames and snapshot
 members carry `guid` and `display_name` next to the handle. The Worker
 relay's adapter RPC (§11) returns `ping -> {participant, guid,
@@ -236,7 +255,7 @@ Relay → client:
 
 | kind      | fields                              | meaning                        |
 |-----------|-------------------------------------|--------------------------------|
-| `auth_ok` | `protocol`, `handle`, `guid`, `identity_type`, `display_name`, `queued`, `snapshot` | authenticated; flush follows |
+| `auth_ok` | `protocol`, `handle`, `guid`, `identity_type`, `display_name`, `avatar_id?`, `queued`, `snapshot` | authenticated; flush follows |
 | `message` | `key` (`{from,id}`), `seq`, `message` (§5) | a delivered message |
 | `sent`    | `key`, `from`, `id`, `seq`, `recipients`, `queued_for`, `unknown`, `not_members`, `duplicate` | routing receipt |
 | `delivery_expired` | `key`, `recipient` | pending delivery hit its TTL (best-effort live notice to sender) |
