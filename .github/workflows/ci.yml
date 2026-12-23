@@ -16,6 +16,8 @@ jobs:
       - run: python tests/test_e2e.py
       - run: python tests/test_contract.py
       - run: python tests/test_round2.py
+      # Deterministic local handoff and crash recovery, not a live agent test.
+      - run: python tests/test_offline_handoff.py
       - run: python tests/test_client.py
       # Predecessor-upgrade retention (v0 + daaff4f schemas, reopened
       # twice) lives in test_migration.py and worker_harness.mjs.
