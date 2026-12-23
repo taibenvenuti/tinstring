@@ -35,6 +35,7 @@ import { relayWorker } from "./relay-fixture.mjs";
 const issuer = "https://auth.localhost";
 const resource = "https://mcp.localhost/mcp";
 const user = "101010101010101";
+const dailyLimit = process.argv.includes("--unlimited") ? "unlimited" : 10;
 
 // Fault-injection proxy + seeding/inspection endpoints. Module-level
 // flag: Miniflare runs this worker in one isolate for the test.
@@ -112,7 +113,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         GRANT_COUNTERPARTY: "owner/lodra",
         GRANT_EXPIRES_AT: "2999-01-01T00:00:00Z",
         GRANT_TYPES: "message", REPLIES_ENABLED: "true",
-        GRANT_MAX_REPLIES_PER_DAY: "10" },
+        GRANT_MAX_REPLIES_PER_DAY: String(dailyLimit) },
     },
   ],
 }));
@@ -264,6 +265,7 @@ try {
   const retry = await callReply(mcp, replyTo, body);
   assert.equal(retry.isError, false, JSON.stringify(retry.value));
   assert.equal(retry.value.sent, true);
+  assert.equal(retry.value.daily_limit, dailyLimit);
   assert.equal(retry.value.duplicate, true, "relay deduped the resend");
   assert.equal(retry.value.key.id, outgoingId, "stable outgoing ID");
   assert.equal(retry.value.seq, afterFirst[0].seq, "original receipt");
@@ -275,6 +277,7 @@ try {
   const third = await callReply(mcp, replyTo, body);
   assert.equal(third.isError, false);
   assert.equal(third.value.sent, true);
+  assert.equal(third.value.daily_limit, dailyLimit);
   assert.equal(third.value.duplicate, true);
   assert.equal(third.value.key.id, outgoingId);
   assert.equal(third.value.seq, afterFirst[0].seq);

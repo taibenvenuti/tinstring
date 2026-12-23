@@ -122,7 +122,7 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
-| `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (default 10) |
+| `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (integer 0–1000, default 10; `0` blocks new replies). Set the exact value `unlimited` to disable only the daily quota. |
 | `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
 | `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (passed into every relay RPC, enforced inside the operation) |
 | `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (lookup: acceptance-time sender GUID; send: current counterparty GUID at insert) |
@@ -138,6 +138,12 @@ error code (`replies_disabled`, `grant_expired`, `wrong_room`,
 `wrong_counterparty`, `wrong_type`, `human_approval_required`,
 `guid_mismatch`, `sender_identity_unverified`,
 `daily_limit_exceeded`, …).
+
+Choosing `unlimited` leaves grant scope, expiry, human-approval checks,
+relay rate limits and reply deduplication in place. The ledger continues
+counting reservations and replies, so restoring a numeric cap accounts for
+that day’s existing activity. Successful replies report `daily_limit` as
+the number configured or the string `"unlimited"`.
 
 The daily cap and duplicate guard are transactional, in the
 `ReplyLedger` Durable Object (`tinstring/ledger.mjs`, SQLite): claiming a

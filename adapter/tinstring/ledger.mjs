@@ -160,6 +160,13 @@ export function createLedger({ exec, transaction }) {
     //   {state:"denied", code:"daily_limit_exceeded", repliesToday,
     //    claimExpired?|claimRetained?}
     claim({ claimKey, replyTo, bodyHash, maxPerDay, now }) {
+      const unlimited = maxPerDay === "unlimited";
+      if (!unlimited &&
+          (!Number.isInteger(maxPerDay) || maxPerDay < 0 || maxPerDay > 1000)) {
+        return { state: "denied", code: "grant_not_configured" };
+      }
+      // Unlimited skips only the quota comparison. Keep day accounting and
+      // receipt/claim handling intact, including when a cap is restored.
       return transaction(() => {
         // Ageing deletes only never-attempted claims: an attempted
         // reservation may correspond to a relay-accepted envelope
@@ -182,7 +189,7 @@ export function createLedger({ exec, transaction }) {
             // Resumed after UTC midnight: the send will be accepted
             // today, so it must count against today's cap, not
             // yesterday's reservation.
-            if (repliesToday >= maxPerDay) {
+            if (!unlimited && repliesToday >= maxPerDay) {
               if (existing.attempted_at != null) {
                 // The relay may already have accepted this envelope.
                 // Keep the immutable reservation; deny for today
@@ -203,7 +210,7 @@ export function createLedger({ exec, transaction }) {
           }
           return view(existing, { resumed: true, repliesToday });
         }
-        if (repliesToday >= maxPerDay) {
+        if (!unlimited && repliesToday >= maxPerDay) {
           return { state: "denied", code: "daily_limit_exceeded",
                    repliesToday };
         }

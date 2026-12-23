@@ -20,7 +20,8 @@
 //                             grant covers (e.g. "message"); required
 //                             when replies are enabled
 //   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working
-//   GRANT_MAX_REPLIES_PER_DAY daily reply cap (UTC day), default 10
+//   GRANT_MAX_REPLIES_PER_DAY daily cap (UTC day), default 10;
+//                             "unlimited" disables only the daily cap
 //   GRANT_MAX_BODY_CHARS      reply body cap, default 4000
 //   GRANT_PARTICIPANT_GUID    optional pin: passed into every relay
 //                             RPC; the relay enforces it inside the
@@ -87,10 +88,10 @@ export function parseGrantConfig(env) {
   const room = env?.GRANT_ROOM;
   const counterparty = env?.GRANT_COUNTERPARTY;
   const expiresAt = Date.parse(env?.GRANT_EXPIRES_AT ?? "");
-  const maxPerDay = env?.GRANT_MAX_REPLIES_PER_DAY === undefined ||
-      env?.GRANT_MAX_REPLIES_PER_DAY === ""
+  const configuredCap = env?.GRANT_MAX_REPLIES_PER_DAY;
+  const maxPerDay = configuredCap === undefined || configuredCap === ""
     ? DEFAULT_MAX_REPLIES_PER_DAY
-    : Number(env.GRANT_MAX_REPLIES_PER_DAY);
+    : configuredCap === "unlimited" ? configuredCap : Number(configuredCap);
   const maxBodyChars = env?.GRANT_MAX_BODY_CHARS === undefined ||
       env?.GRANT_MAX_BODY_CHARS === ""
     ? DEFAULT_MAX_BODY_CHARS
@@ -106,8 +107,9 @@ export function parseGrantConfig(env) {
   if (!Number.isFinite(expiresAt)) {
     return bad("GRANT_EXPIRES_AT is not a valid ISO 8601 instant");
   }
-  if (!Number.isInteger(maxPerDay) || maxPerDay < 0 || maxPerDay > 1000) {
-    return bad("GRANT_MAX_REPLIES_PER_DAY must be an integer 0..1000");
+  if (maxPerDay !== "unlimited" &&
+      (!Number.isInteger(maxPerDay) || maxPerDay < 0 || maxPerDay > 1000)) {
+    return bad('GRANT_MAX_REPLIES_PER_DAY must be an integer 0..1000 or "unlimited"');
   }
   if (!Number.isInteger(maxBodyChars) || maxBodyChars < 1 ||
       maxBodyChars > 20000) {
