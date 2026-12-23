@@ -516,9 +516,92 @@ def rename_resolution_tests():
     print("PASS identity: sender_guid migration backfill unverified, "
           "fresh accept verified")
 
+async def profile_snapshot_write_boundary_tests():
+    """A queued roster reply reflects changes before the socket write."""
+    owner, peer = "alice/muse/1", "bob/dot/1"
+    config = {owner: entry("tok-owner", guid=G1, avatar_id="owl"),
+              peer: entry("tok-peer", guid=G2)}
+
+    class ParticipantsFixture:
+        dirty = True
+
+        def reload_if_changed(self):
+            if not self.dirty:
+                return False
+            self.raw_current, self.raw_retired_entries = (
+                parse_participants_detailed({"participants": config}))
+            self.dirty = False
+            return True
+
+    class SocketFixture:
+        def __init__(self):
+            self.frames = []
+
+        async def send(self, raw):
+            self.frames.append(json.loads(raw))
+
+    class QueuedSendLock(asyncio.Lock):
+        def __init__(self):
+            super().__init__()
+            self.waiting = asyncio.Event()
+
+        async def acquire(self):
+            if self.locked():
+                self.waiting.set()
+            return await super().acquire()
+
+    participants = ParticipantsFixture()
+    participants.reload_if_changed()
+    store = Store(":memory:")
+    try:
+        relay = Relay(participants, store)
+        store.create_channel("profile-room", owner, [peer], 6)
+        peer_ws = SocketFixture()
+        relay.online[peer] = {peer_ws: config[peer]["token_sha256"]}
+        roster = relay.snapshot(peer)["channels"][0]["members"]
+        assert next(m for m in roster if m["guid"] == G1)["avatar_id"] == "owl"
+        lock = QueuedSendLock()
+        relay.send_locks[id(peer_ws)] = lock
+
+        async def queued_list(change):
+            lock.waiting.clear()
+            async with lock:
+                request = asyncio.create_task(relay.dispatch(
+                    peer, peer_ws, json.dumps({"kind": "channel_list"})))
+                await asyncio.wait_for(lock.waiting.wait(), 1)
+                change()
+            assert await asyncio.wait_for(request, 1)
+            reply = peer_ws.frames.pop()
+            assert reply["kind"] == "channel_list", reply
+            return reply["channels"]
+
+        def update_icon(value):
+            if value is None:
+                config[owner].pop("avatar_id")
+            else:
+                config[owner]["avatar_id"] = value
+            participants.dirty = True
+
+        for value in ("fox", None):
+            channels = await queued_list(lambda: update_icon(value))
+            member = next(m for m in channels[0]["members"] if m["guid"] == G1)
+            assert member.get("avatar_id") == value, member
+            if value is None:
+                assert "avatar_id" not in member
+        update_icon("owl")
+        await relay.reload_participants()
+        removed = await queued_list(
+            lambda: store.remove_member("profile-room", peer))
+        assert removed == [], removed
+    finally:
+        store.db.close()
+    print("PASS profile: queued snapshot follows enrolment and membership at write")
+
+
 async def main():
     unit_tests()
     rename_resolution_tests()
+    await profile_snapshot_write_boundary_tests()
     tmp = tempfile.mkdtemp(prefix="tinstring-identity-")
     participants = Path(tmp) / "participants.json"
     entries = {
