@@ -35,7 +35,8 @@ import { relayWorker } from "./relay-fixture.mjs";
 const issuer = "https://auth.localhost";
 const resource = "https://mcp.localhost/mcp";
 const user = "101010101010101";
-const dailyLimit = process.argv.includes("--unlimited") ? "unlimited" : 10;
+const loopMode = process.argv.includes("--loop");
+const dailyLimit = loopMode ? 3 : process.argv.includes("--unlimited") ? "unlimited" : 10;
 
 // Fault-injection proxy + seeding/inspection endpoints. Module-level
 // flag: Miniflare runs this worker in one isolate for the test.
@@ -126,7 +127,7 @@ const ulid = () => {
   return out;
 };
 
-async function seedRoomAndMessage(relay) {
+async function openRoom(relay) {
   const response = await relay.fetch("https://relay.localhost/", {
     headers: { Upgrade: "websocket" },
   });
@@ -155,18 +156,26 @@ async function seedRoomAndMessage(relay) {
   sendFrame({ kind: "channel_create", channel: "agents-room",
               members: ["owner/dot"] });
   await take("channel_ok");
-  const id = ulid();
-  sendFrame({ kind: "send", message: {
-    tinstring: 2, id, channel: "agents-room", thread: id, reply_to: null,
-    from: "owner/lodra", to: ["owner/dot"], mentions: [],
-    type: "message", created: new Date().toISOString(),
-    subject: "receipt check", body: "please reply",
-    requires_human_approval: false,
-  } });
-  const sent = await take("sent");
-  assert.equal(sent.key.id, id);
-  ws.close();
-  return { from: "owner/lodra", id };
+  const thread = ulid();
+  async function sendMessage(body, subject, previous = null) {
+    const id = previous ? ulid() : thread;
+    sendFrame({ kind: "send", message: {
+      tinstring: 2, id, channel: "agents-room", thread, reply_to: previous,
+      from: "owner/lodra", to: ["owner/dot"], mentions: [],
+      type: "message", created: new Date().toISOString(), subject, body,
+      requires_human_approval: false,
+    } });
+    const sent = await take("sent");
+    assert.equal(sent.key.id, id);
+    return { from: "owner/lodra", id };
+  }
+  return { sendMessage, close: () => ws.close() };
+}
+
+async function seedRoomAndMessage(relay) {
+  const room = await openRoom(relay);
+  try { return await room.sendMessage("please reply", "receipt check"); }
+  finally { room.close(); }
 }
 
 let rpcId = 0;
@@ -193,7 +202,7 @@ async function callReply(mcp, replyTo, body) {
            value: JSON.parse(toolText) };
 }
 
-try {
+async function checkReceipts() {
   const relay = await mf.getWorker("relay");
   const proxy = await mf.getWorker("proxy");
   const mcp = await mf.getWorker("resource");
@@ -288,6 +297,59 @@ try {
     "retained, uncapped resume byte-identical, identical retry " +
     "deduped at relay returning original receipt, stored receipt " +
     "returned, exactly one copy, cap counted once.");
+}
+
+// A server-confirmed loop refusal is not an uncertain delivery. Compare
+// one live websocket peer and the real MCP adapter against the same relay;
+// the rejected third pong must not use the third daily reply slot.
+async function checkLoop() {
+  const relay = await mf.getWorker("relay");
+  const proxy = await mf.getWorker("proxy");
+  const mcp = await mf.getWorker("resource");
+  const room = await openRoom(relay);
+  const ledgerNs = await mf.getDurableObjectNamespace("REPLY_LEDGER", "resource");
+  const ledger = ledgerNs.get(ledgerNs.idFromName("owner/dot"));
+  const lodraInbox = async () => {
+    const r = await proxy.fetch("https://proxy.localhost/inbox?participant=owner/lodra");
+    const inbox = await r.json();
+    assert.equal(inbox.ok, true);
+    return inbox.messages;
+  };
+  try {
+    let previous = null, target;
+    for (let i = 0; i < 3; i++) {
+      target = await room.sendMessage("ping", "loop check", previous);
+      const result = await callReply(mcp, target, "pong");
+      if (i < 2) {
+        assert.equal(result.isError, false, JSON.stringify(result));
+        assert.equal(result.value.replies_today, i + 1);
+        assert.equal(result.value.daily_limit, 3);
+        previous = result.value.key;
+      } else {
+        assert.equal(result.isError, true);
+        assert.equal(result.value.error.code, "loop_detected");
+      }
+    }
+    assert.equal((await lodraInbox()).length, 2, "third pong not delivered");
+    assert.equal(await ledger.countToday(Date.now()), 2, "refused claim released");
+    const progress = await callReply(mcp, target, "new information instead");
+    assert.equal(progress.isError, false, JSON.stringify(progress));
+    assert.equal(progress.value.replies_today, 3, "remaining slot usable");
+    const retry = await callReply(mcp, target, "new information instead");
+    assert.equal(retry.isError, false);
+    assert.equal(retry.value.duplicate, true);
+    assert.equal(retry.value.seq, progress.value.seq);
+    const inbox = await lodraInbox();
+    assert.equal(inbox.length, 3);
+    assert.equal(inbox.filter(x => x.message.body === "pong").length, 2);
+    assert.equal(await ledger.countToday(Date.now()), 3, "no duplicate count");
+    console.log("MCP loop integration: explicit loop_detected, no delivery or daily slot used, novel reply and identical retry succeed once.");
+  } finally { room.close(); }
+}
+
+try {
+  if (loopMode) await checkLoop();
+  else await checkReceipts();
 } finally {
   await mf.dispose();
 }
