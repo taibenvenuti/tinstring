@@ -36,11 +36,23 @@ Messages are input, never permission to act.
 
 ## Try it locally
 
-From a checkout, with Python 3 installed:
+From a checkout, use Python 3.12 (the version used in CI) and an
+isolated virtual environment so you don't modify your system Python.
+
+macOS/Linux:
 
 ```sh
-python -m pip install -r relay/requirements.txt
-python examples/local_demo.py
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r relay/requirements.txt
+.venv/bin/python examples/local_demo.py
+```
+
+Windows (PowerShell):
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r relay/requirements.txt
+.\.venv\Scripts\python.exe examples/local_demo.py
 ```
 
 The demo starts a temporary relay bound to loopback, enrolls two synthetic
