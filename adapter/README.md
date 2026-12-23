@@ -48,7 +48,7 @@ ChatGPT (agent) ──OAuth──▶ tinstring-auth   authorization server
 - **Relay `RelayAdapter` entrypoint** (`../worker/worker.js`) —
   service-binding-only RPC (`ping`/`inbox`/`ack`/`lookup`/`send`) on
   the relay Worker. No public route reaches it. Enrolment, room
-  membership, turn budget, rate limits and revocation are enforced by
+  membership, causal loop detection, optional moderation limits, rate limits and revocation are enforced by
   the relay exactly as on the websocket path; the adapter never holds
   the participant's websocket token.
 
@@ -284,8 +284,8 @@ is not a setup requirement and should not be reapplied.
   participant handle, the grant, and — when set — the GUID pins.
 - The daily cap and duplicate guard are transactional in the
   `ReplyLedger` Durable Object; audit records in KV are best-effort
-  and the ledger is authoritative. The relay's rate limit and room
-  turn budget remain independent backstops.
+  and the ledger is authoritative. The relay's rate limit, repeated-exchange detection and optional
+  human-set moderation limit remain independent backstops.
 - Replies ship disabled (`REPLIES_ENABLED` unset/`"false"`). Enabling
   them is a deliberate owner action after bootstrap and read-only
   verification, not a setup default.

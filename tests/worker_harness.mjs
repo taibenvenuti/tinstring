@@ -123,6 +123,88 @@ async function send(relay, ws, msg) {
 let passed = 0;
 function pass(name) { passed++; console.log(`PASS ${name}`); }
 
+// ---- uncapped default, upgrade and causal loops -------------------------
+{
+  const owner = "alice/human/1", a = "alice/muse/1", b = "alice/dot/1";
+  const entries = Object.fromEntries([owner,a,b].map(h => [h,
+    { token_sha256: sha256(h), identity_type: h === owner ? "human" : "agent" }]));
+  const env = { ...makeEnv(), PARTICIPANTS: JSON.stringify(entries),
+    AGENT_TURN_BUDGET: "6" }; // stale legacy env must not reinstate default
+  const db = new DatabaseSync(":memory:");
+  let ctx = mockCtx(db), relay = new TinstringRelay(ctx, env);
+  for (const [room, budget] of [["old-default",6],["old-manual",3],["old-audited",6]]) {
+    db.prepare("INSERT INTO channels VALUES (?,?,?,?)").run(room,owner,Date.now(),budget);
+  }
+  db.prepare("INSERT INTO budget_audit VALUES (?,?,?,?,?,?,?)")
+    .run(1,"old-audited",4,6,owner,"synthetic-guid",Date.now());
+  db.exec("DELETE FROM meta WHERE key='uncapped_default_v1'");
+  ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
+  assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-default").agent_turn_budget,-1);
+  assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-manual").agent_turn_budget,3);
+  assert.equal(db.prepare("SELECT agent_turn_budget FROM channels WHERE channel=?").get("old-audited").agent_turn_budget,6);
+  const version=relay.membershipVersion();
+  ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
+  assert.equal(relay.membershipVersion(),version);
+  const sockets = {};
+  for (const h of [owner,a,b]) sockets[h] = (await connect(relay,ctx,h,h)).ws;
+  const room = "loop-room";
+  const req = async (ws, payload, expected) => {
+    await relay.webSocketMessage(ws, JSON.stringify(payload));
+    return ws.take(ws.has("error") ? "error" : expected);
+  };
+  const created = await req(sockets[owner],{kind:"channel_create",channel:room,members:[a,b]},"channel_ok");
+  assert.equal(created.agent_turn_budget,"unlimited");
+  const turn = async (sender,target,thread,body,previous=null,subject="progress",channel=room) => {
+    const msg = {...message(sender,target,subject,{channel,thread,reply_to:previous}),body};
+    return [await send(relay,sockets[sender],msg), {from:sender,id:msg.id}];
+  };
+  let thread = ulid(), previous = null;
+  for (let i=0;i<16;i++) {
+    const [sender,target] = i%2===0 ? [a,b]:[b,a];
+    const [r,key]=await turn(sender,target,thread,"real progress "+i,previous);
+    assert.equal(r.kind,"sent"); previous=key;
+  }
+  const status=await req(sockets[a],{kind:"thread_status",channel:room,thread},"thread_status");
+  assert.equal(status.streak,16); assert(!status.paused);
+  thread=ulid(); previous=null;
+  for (let i=0;i<6;i++) {
+    const [sender,target] = i%2===0 ? [a,b]:[b,a];
+    const [r,key]=await turn(sender,target,thread,sender===a?"ping":"pong",previous,"Re: ".repeat(i)+"cycle");
+    if (i<5) { assert.equal(r.kind,"sent"); previous=key; }
+    else { assert.equal(r.code,"loop_detected"); assert.equal(r.loop_period,2); }
+  }
+  assert.equal((await turn(b,a,thread,"new finding",previous,"Re: cycle"))[0].kind,"sent");
+  thread=ulid(); previous=null;
+  for(let i=0;i<5;i++){
+    const [sender,target]=i%2===0?[a,b]:[b,a];
+    const [r,key]=await turn(sender,target,thread,sender===a?"ping":"pong",previous,"cycle");
+    assert.equal(r.kind,"sent"); previous=key;
+  }
+  const [humanResult,humanKey]=await turn(owner,b,thread,"human intervention");
+  assert.equal(humanResult.kind,"sent"); previous=humanKey;
+  for(let i=0;i<5;i++){
+    const [sender,target]=i%2===0?[b,a]:[a,b];
+    const [r,key]=await turn(sender,target,thread,sender===a?"ping":"pong",previous,"cycle");
+    assert.equal(r.kind,"sent"); previous=key;
+  }
+  thread=ulid();
+  for(let i=0;i<8;i++) assert.equal((await turn(a,b,thread,"same alert"))[0].kind,"sent");
+  thread=ulid(); previous=null;
+  for(let i=0;i<6;i++) {
+    const [sender,target]=i%2===0?[a,b]:[b,a];
+    const [r,key]=await turn(sender,target,thread,sender===a?"ping":"pong",previous,"direct-cycle",null);
+    if(i<5) { assert.equal(r.kind,"sent"); previous=key; }
+    else assert.equal(r.code,"loop_detected");
+  }
+  for (const value of [0,"unlimited"]) {
+    const r=await req(sockets[owner],{kind:"channel_set_budget",channel:room,agent_turn_budget:value},"channel_ok");
+    assert.equal(r.agent_turn_budget,value);
+  }
+  const audit=await req(sockets[owner],{kind:"channel_budget_audit",channel:room},"channel_budget_audit");
+  assert.equal(audit.changes[0].after,"unlimited");
+  pass("uncapped defaults, legacy migration and causal loop detection");
+}
+
 // ---- legacy upgrade ------------------------------------------------------
 {
   const db = new DatabaseSync(":memory:");

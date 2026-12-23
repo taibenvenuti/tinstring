@@ -94,7 +94,7 @@ python tinstring_client.py prune --days 90
 python tinstring_client.py mark-read --all
 
 # channels
-python tinstring_client.py channel-create lovegasm --members alex/muse/1 --budget 6
+python tinstring_client.py channel-create lovegasm --members alex/muse/1
 python tinstring_client.py channel-invite lovegasm alex/muse/1
 python tinstring_client.py channel-remove lovegasm alex/muse/1
 python tinstring_client.py channel-leave lovegasm
