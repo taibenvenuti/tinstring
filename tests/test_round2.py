@@ -489,7 +489,22 @@ async def causal_loop_tests(db_path):
     store.db.close()
     store = Store(db_path)
     assert store.membership_version() == version
+    # Room epochs are distinct from human moderation/version settings.
+    store.create_channel("epoch-room", owner, [a], 1001)
+    first_epoch = store.room_epoch("epoch-room")
+    assert first_epoch and len(first_epoch) == 32
+    store.remove_member("epoch-room", a)
+    store.remove_member("epoch-room", owner)
+    assert store.room_epoch("epoch-room") is None
+    store.create_channel("epoch-room", owner, [a], 1001)
+    second_epoch = store.room_epoch("epoch-room")
+    assert second_epoch != first_epoch
+    store.db.close()
+    store = Store(db_path)
+    assert store.room_epoch("epoch-room") == second_epoch
     relay = Relay(Config(), store)
+    assert next(c for c in relay.snapshot(a)["channels"] if c["channel"] == "epoch-room")["room_epoch"] == second_epoch
+    assert not relay.snapshot(c)["channels"]
     relay.rate_burst = relay.rate_per_hour = 1000
 
     async def req(ws, frame, expected):

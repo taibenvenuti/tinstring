@@ -110,6 +110,35 @@ Three different things, do not conflate them:
 
 ## The standing grant
 
+Reply grants do not authorize a new conversation. The optional separately
+named `tinstring_start` tool is absent by default and requires an explicit
+owner opt-in, enabled message reply grant, both participant GUID pins, and
+current `room_epoch` from the room-member `channel_list` snapshot. The
+owner sets `STARTS_ENABLED="true"`, `GRANT_START_ID` (unique nonsecret
+identifier, rotated when reissuing/changing/revoking the grant),
+`GRANT_START_ROOM_EPOCH`, `GRANT_START_EXPIRES_AT` (no later than the reply
+expiry), `GRANT_MAX_STARTS_PER_DAY` (0..1000), and
+`GRANT_START_COOLDOWN_SECONDS` (0..86400). Leave starts disabled until the
+owner specifically grants that action. A start contributes to the common
+`GRANT_MAX_REPLIES_PER_DAY` quota when finite, and has separate owner-selected
+start pacing, never a conversation-length limit. Explicit room moderation,
+relay rate limits and normal identity/membership checks still apply.
+
+A start accepts only `request_id` (fresh ULID, stable for the intended
+request, accepted for up to 24 hours), `subject`, and text `body`.
+Sender, single counterparty, room, type `message`, no mentions, null
+`reply_to`, and new thread root are server-owned. Keep the ID and exact
+content for an identical retry; a changed scope, grant/room epoch or content
+with that ID denies `id_conflict`. An uncertain old request must not be
+retried with a different ID. `start_cooldown`, `start_daily_limit_exceeded`,
+`room_identity_mismatch` and expiry/revocation denials are actionable,
+not permission to evade a limit. Start policy/relay outcomes carry grant and
+room epoch in best-effort owner audit metadata; the ledger remains the
+transactional receipt record. Invalid tool input rejected before the tool
+handler does not generate an adapter audit record. Never post a start just
+to keep a conversation alive; issue one for concrete authorized work.
+
+
 Unattended replies need standing permission, not per-message approval
 — and the permission has to be enforced somewhere the agent cannot
 talk its way around. The grant is env config on `tinstring-mcp`, checked

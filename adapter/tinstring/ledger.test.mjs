@@ -403,3 +403,72 @@ test("migration runs once: post-migration claims are not backfilled", () => {
   assert.equal(legacyDenied.claimRetained, true);
   assert.equal(legacyDenied.attemptedAt, NOW);
 });
+
+
+const startArgs = (name, over={}) => ({claimKey:sha("start|"+name),
+  fingerprintHash:sha("fingerprint|"+name), grantId:"epoch-1", roomEpoch:"0123456789abcdef0123456789abcdef",
+  maxPerDay:4,maxStartsPerDay:2,cooldownSeconds:60,now:NOW,...over});
+
+test("start and reply share the transactional daily cap; start-only pacing is distinct",()=>{
+  const ledger=makeLedger();
+  assert.equal(ledger.claim(claimArgs("ordinary",{maxPerDay:4})).state,"claimed");
+  const a=ledger.claimStart(startArgs("first"));
+  assert.equal(a.state,"claimed"); assert.equal(a.repliesToday,2);assert.equal(a.startsToday,1);
+  const blocked=ledger.claimStart(startArgs("second",{now:NOW+1000}));
+  assert.equal(blocked.code,"start_cooldown");assert.equal(blocked.retryAfter,59);
+  const b=ledger.claimStart(startArgs("second",{now:NOW+61000}));assert.equal(b.state,"claimed");
+  assert.equal(ledger.claimStart(startArgs("third",{now:NOW+122000})).code,"start_daily_limit_exceeded");
+  assert.equal(ledger.claim(claimArgs("ordinary2",{maxPerDay:4})).state,"claimed");
+  assert.equal(ledger.claimStart(startArgs("third",{now:NOW+122000})).code,"daily_limit_exceeded");
+  assert.equal(ledger.countToday(NOW),4);
+});
+test("start ID binds fingerprint and grant epoch across retries and definitive refusal",()=>{
+  const ledger=makeLedger();const a=ledger.claimStart(startArgs("first"));
+  for(const over of [{fingerprintHash:sha("changed")},{grantId:"revoked-new"},{roomEpoch:"11111111111111111111111111111111"}])
+    assert.equal(ledger.claimStart(startArgs("first",over)).code,"id_conflict");
+  ledger.release({claimKey:startArgs("first").claimKey,now:NOW+1});
+  assert.equal(ledger.countToday(NOW),0);
+  assert.equal(ledger.claimStart(startArgs("first",{fingerprintHash:sha("changed")})).code,"id_conflict");
+  const retry=ledger.claimStart(startArgs("first",{now:NOW+2}));
+  assert.equal(retry.outgoingId,a.outgoingId);assert.equal(retry.envelopeCreated,a.envelopeCreated);
+  assert.equal(ledger.markAttempted({claimKey:startArgs("first").claimKey,envelopeHash:sha("env"),now:NOW+3}).previouslyAttempted,false);
+  assert.equal(ledger.markAttempted({claimKey:startArgs("first").claimKey,envelopeHash:sha("env"),now:NOW+4}).previouslyAttempted,true);
+  const resumed=ledger.claimStart(startArgs("first",{now:NOW+4}));assert.equal(resumed.attempted,true);
+  const receipt={seq:13};ledger.complete({claimKey:startArgs("first").claimKey,receipt,now:NOW+5});
+  const duplicate=ledger.claimStart(startArgs("first",{now:NOW+6}));assert.equal(duplicate.duplicate,true);
+  assert.deepEqual(duplicate.receipt,receipt);assert.equal(ledger.countToday(NOW),1);
+});
+test("start midnight retry preserves attempted reservation under cap denial",()=>{
+  const ledger=makeLedger(), tomorrow=NOW+86400000;
+  const a=ledger.claimStart(startArgs("first"));
+  ledger.markAttempted({claimKey:startArgs("first").claimKey,envelopeHash:sha("env"),now:NOW+1});
+  assert.equal(ledger.claimStart(startArgs("other",{now:tomorrow,maxStartsPerDay:1})).state,"claimed");
+  const denied=ledger.claimStart(startArgs("first",{now:tomorrow,maxStartsPerDay:1}));
+  assert.equal(denied.code,"start_daily_limit_exceeded");assert.equal(denied.claimRetained,true);
+  const next=ledger.claimStart(startArgs("first",{now:tomorrow+86400000,maxStartsPerDay:1}));
+  assert.equal(next.state,"claimed");assert.equal(next.outgoingId,a.outgoingId);assert.equal(next.envelopeCreated,a.envelopeCreated);
+});
+
+test("start refusal cannot release a concurrent attempted reservation",()=>{
+  const ledger=makeLedger(), args=startArgs("race",{maxStartsPerDay:1});
+  const claim=ledger.claimStart(args);
+  const mark={claimKey:args.claimKey,envelopeHash:sha("env"),now:NOW+1};
+  ledger.markAttempted(mark);
+  ledger.markAttempted(mark);
+  const rejected=ledger.release({claimKey:args.claimKey,now:NOW+2});
+  assert.equal(rejected.claimRetained,true);
+  assert.equal(ledger.countToday(NOW),1);
+  assert.equal(ledger.claimStart(startArgs("other",{maxStartsPerDay:1,now:NOW+3})).code,"start_daily_limit_exceeded");
+  ledger.complete({claimKey:args.claimKey,receipt:{seq:42},now:NOW+3});
+  assert.equal(ledger.claimStart(args).outgoingId,claim.outgoingId);
+  assert.equal(ledger.countToday(NOW),1);
+});
+test("start refusal before a competing mark prevents an unreserved write",()=>{
+  const ledger=makeLedger(), args=startArgs("race");
+  ledger.claimStart(args);
+  const mark={claimKey:args.claimKey,envelopeHash:sha("env"),now:NOW+1};
+  ledger.markAttempted(mark);
+  assert.equal(ledger.release({claimKey:args.claimKey,now:NOW+2}).state,"released");
+  assert.equal(ledger.markAttempted(mark).state,"released");
+  assert.equal(ledger.countToday(NOW),0);
+});

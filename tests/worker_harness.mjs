@@ -217,6 +217,35 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
   pass("uncapped defaults, legacy migration and causal loop detection");
 }
 
+// A room name is reusable; its incarnation is not. A pinned initiation
+// cannot be sent into a newly recreated room, even with the same agents.
+{
+  const env = makeEnv(), db = new DatabaseSync(":memory:");
+  let ctx = mockCtx(db), relay = new TinstringRelay(ctx, env);
+  const a="tai/lodra", b="alex/pepper", room="epoch-room";
+  let ax=await connect(relay,ctx,a), bx=await connect(relay,ctx,b);
+  const req=async (ws,frame)=>{ await relay.webSocketMessage(ws,JSON.stringify(frame)); return ws.take("channel_ok"); };
+  await req(ax.ws,{kind:"channel_create",channel:room,members:[b]});
+  const first=relay.snapshot(a).channels[0].room_epoch; assert.match(first,/^[a-f0-9]{32}$/);
+  const expect={participant_guid:ax.authOk.guid,counterparty_handle:b,counterparty_guid:bx.authOk.guid,start_room:room,start_room_epoch:first};
+  const initial=await relay.adapterSend(a,message(a,b,"first",{channel:room}),expect);
+  assert.equal(initial.ok,true,JSON.stringify(initial));
+  await req(bx.ws,{kind:"channel_leave",channel:room});
+  await req(ax.ws,{kind:"channel_leave",channel:room});
+  await req(ax.ws,{kind:"channel_create",channel:room,members:[b]});
+  const second=relay.snapshot(a).channels[0].room_epoch; assert.notEqual(first,second);
+  const stale=await relay.adapterSend(a,message(a,b,"stale",{channel:room}),expect);
+  assert.equal(stale.error.code,"room_identity_mismatch");
+  const fresh={...expect,start_room_epoch:second};
+  const outOfScope=await relay.adapterSend(a,message(a,"eve/mallory","wrong",{channel:room}),fresh);
+  assert.equal(outOfScope.error.code,"invalid_start");
+  assert.equal((await relay.adapterSend(a,message(a,b,"new",{channel:room}),fresh)).ok,true);
+  ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
+  assert.equal(relay.snapshot(a).channels[0].room_epoch,second);
+  assert.deepEqual(relay.snapshot("eve/mallory").channels,[]);
+  pass("room epoch: recreation fences start pins; restart stable and membership scoped");
+}
+
 // ---- legacy upgrade ------------------------------------------------------
 {
   const db = new DatabaseSync(":memory:");

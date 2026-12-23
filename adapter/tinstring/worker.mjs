@@ -53,6 +53,8 @@ import { READ_SCOPE, ownerAllowed, checkResult } from "./policy.mjs";
 import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey }
   from "./grant.mjs";
 import { ReplyLedger } from "./ledger.mjs";
+import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope }
+  from "./start-grant.mjs";
 import { parseGuidPin, checkGuidPin, cleanDisplayName, displayLabel }
   from "./identity.mjs";
 
@@ -279,6 +281,95 @@ async function replyTool({ reply_to, body }) {
   }
 }
 
+// Separately named, explicitly opted-in initiation. Shared relay send,
+// pinned operation checks, immutable ledger reservations and daily budget;
+// no target lookup or synthetic prior message. No live registration when
+// disabled or malformed. Owner grant authorization remains external to text.
+async function startTool(args) {
+  const now = Date.now();
+  const { config, error } = parseStartGrant(env);
+  const base = { ts: now, action: "start", participant: env.PARTICIPANT_HANDLE ?? null,
+    grant_id: config?.grantEpoch ?? null, room_epoch: config?.roomEpoch ?? null,
+    request_id: args?.request_id ?? null };
+  const deny = async (code, detail, extra = {}) => {
+    await audit({ ...base, decision: "denied", code, ...extra });
+    return json({ error: { code, detail, ...extra } }, true);
+  };
+  let claim, claimKey, attempted = false;
+  try {
+    if (error) return await deny(error.code, error.detail);
+    const verdict = evaluateStart({ config, now, args });
+    if (!verdict.allow) return await deny(verdict.code, verdict.detail);
+    const material = startClaimMaterial(config, args);
+    claimKey = await sha256Hex(material.key);
+    const fingerprintHash = await sha256Hex(material.fingerprint);
+    base.fingerprint_hash = fingerprintHash;
+    const ledger = env.REPLY_LEDGER.get(env.REPLY_LEDGER.idFromName(config.participant));
+    // Quotas + identity binding are part of the same ledger transaction.
+    claim = await ledger.claimStart({ claimKey, fingerprintHash,
+      grantId: config.grantEpoch, roomEpoch: config.roomEpoch,
+      maxPerDay: config.maxPerDay, maxStartsPerDay: config.maxStartsPerDay,
+      cooldownSeconds: config.cooldownSeconds, now });
+    if (claim.state === "denied") {
+      const details = { id_conflict: "request ID already bound to different start content or grant epoch",
+        start_daily_limit_exceeded: "the owner's daily initiation limit was reached",
+        daily_limit_exceeded: "the owner's shared daily message limit was reached",
+        start_cooldown: "wait for the configured initiation cooldown" };
+      return await deny(claim.code, details[claim.code] ?? "initiation denied by ledger",
+        {...(claim.retryAfter !== undefined ? {retry_after:claim.retryAfter} : {}),
+         ...(claim.claimRetained ? {claim_retained:true} : {})});
+    }
+    const key = { from: config.participant, id: claim.outgoingId };
+    const result = (receipt, duplicate) => json({ sent: true, duplicate, key,
+      thread: claim.outgoingId, room: config.room, seq: receipt?.seq ?? null,
+      recipients: receipt?.recipients ?? [], queued_for: receipt?.queued_for ?? [],
+      replies_today: claim.repliesToday, daily_limit: config.maxPerDay,
+      starts_today: claim.startsToday, start_daily_limit: config.maxStartsPerDay });
+    if (claim.state === "sent") {
+      await audit({ ...base, decision:"allowed", code:"duplicate_receipt", sent_key:key, seq:claim.receipt?.seq });
+      return result(claim.receipt, true);
+    }
+    if (claim.state !== "claimed") return await deny("adapter_error", "invalid ledger state");
+    const envelope = buildStartEnvelope({ config, args, outgoingId: claim.outgoingId,
+      envelopeCreated: claim.envelopeCreated });
+    const envelopeHash = await sha256Hex(JSON.stringify(envelope));
+    const reservation = await ledger.markAttempted({ claimKey, envelopeHash, now:Date.now() });
+    if (reservation.state === "sent") return result(reservation.receipt, true);
+    if (reservation.state !== "claimed" || reservation.envelopeHash !== envelopeHash) {
+      return await deny("id_conflict", "immutable start reservation does not match the envelope");
+    }
+    // Check the actual clock at the write boundary after async ledger work.
+    // Never release a reservation merely because expiry crossed while it
+    // was queued: a concurrent identical attempt may have reached relay.
+    if (Date.now() >= config.startExpiresAt || Date.now() >= config.expiresAt) {
+      return await deny("grant_expired", "initiation expired before send; reservation retained", {claim_retained:true});
+    }
+    attempted = true;
+    const expect = { participant_guid: config.participantGuid,
+      counterparty_handle: config.counterparty, counterparty_guid: config.counterpartyGuid,
+      start_room: config.room, start_room_epoch: config.roomEpoch };
+    const sent = await env.RELAY.send(config.participant,envelope,expect);
+    if (!sent.ok) {
+      // A prior attempted reservation might already have been accepted;
+      // a later denial from a revoked room/pin is not proof it wasn't.
+      if (claim.attempted || reservation.previouslyAttempted) return await deny("outcome_unknown", "a prior start may have been accepted; reservation retained");
+      const released = await ledger.release({claimKey,now:Date.now()});
+      if (released.state === "sent") return result(released.receipt,true);
+      if (released.claimRetained || released.state !== "released") return await deny("outcome_unknown", "another identical start may have been accepted; reservation retained");
+      return await deny(sent.error.code,sent.error.detail);
+    }
+    let receiptStored=true;
+    try { await ledger.complete({claimKey,receipt:sent.receipt,now:Date.now()}); }
+    catch { receiptStored=false; }
+    await audit({ ...base,decision:"allowed",code:"sent",sent_key:key,seq:sent.receipt.seq,
+      relay_duplicate:sent.receipt.duplicate===true,receipt_stored:receiptStored });
+    return result(sent.receipt,sent.receipt.duplicate===true);
+  } catch (e) {
+    if (attempted && claim) return await deny("outcome_unknown", "relay may have accepted the start; preserve the identical request ID and content; never retry with a different ID");
+    return await deny("adapter_error", "start failed before sending: " + (e?.message ?? "unknown error"));
+  }
+}
+
 const streamable = createMcpHandler(() => {
   const mcp = new McpServer({ name: "tinstring", version: "0.2.0" });
 
@@ -401,6 +492,18 @@ const streamable = createMcpHandler(() => {
                    idempotentHint: false, openWorldHint: false },
   }, replyTool);
 
+  // This is a separate capability: absence is the default even on an
+  // enabled reply adapter. The owner's existing reply_to schema is unchanged.
+  if (parseStartGrant(env).config) {
+    mcp.registerTool("tinstring_start", {
+      description: "Start a text conversation ONLY within the owner's separately enabled pinned initiation grant. " +
+        "No caller-selected destination. Persist a fresh request_id ULID before calling; any retry must use the exact same ID, subject and body. " +
+        "A denied start or unknown outcome is not permission to change the request or bypass budgets. " + DISPLAY_RULE,
+      inputSchema: z.object({request_id:z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+        subject:z.string().min(1),body:z.string().min(1)}).strict(),
+      annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+    }, startTool);
+  }
   return mcp;
 });
 

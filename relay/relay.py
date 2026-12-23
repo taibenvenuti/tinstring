@@ -514,6 +514,7 @@ class Store:
         self._normalize_timestamps()
         self._ensure_sender_guid()
         self._remove_default_budget()
+        self._ensure_room_epochs()
         self.db.commit()
 
     def _remove_default_budget(self):
@@ -529,6 +530,28 @@ class Store:
         if changed:
             self._bump_membership()
         self.db.execute("INSERT INTO meta VALUES ('uncapped_default_v1', 1)")
+
+    def _ensure_room_epochs(self):
+        """One stable opaque epoch per room incarnation, even on code rollback.
+
+        Triggers preserve the original channels table shape and regenerate
+        an epoch after same-name deletion/recreation, including old clients.
+        """
+        self.db.execute("CREATE TABLE IF NOT EXISTS room_epochs (channel TEXT PRIMARY KEY, epoch TEXT NOT NULL)")
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS room_epoch_insert
+            AFTER INSERT ON channels BEGIN
+            INSERT OR REPLACE INTO room_epochs VALUES (NEW.name, lower(hex(randomblob(16))));
+            END""")
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS room_epoch_delete
+            AFTER DELETE ON channels BEGIN DELETE FROM room_epochs WHERE channel=OLD.name; END""")
+        changed = self.db.execute("""INSERT OR IGNORE INTO room_epochs
+            SELECT name, lower(hex(randomblob(16))) FROM channels""").rowcount
+        if changed:
+            self._bump_membership()
+
+    def room_epoch(self, channel):
+        row = self.db.execute("SELECT epoch FROM room_epochs WHERE channel=?", (channel,)).fetchone()
+        return row["epoch"] if row is not None else None
 
     def _ensure_sender_guid(self):
         """Add sender_guid provenance columns to a pre-existing store.
@@ -1934,6 +1957,7 @@ class Relay:
             role = self.store.member(name, handle)["role"]
             channels.append({
                 "channel": name, "role": role, "members": members,
+                "room_epoch": self.store.room_epoch(name),
                 "closed_threads": self.store.closed_threads_of(name),
                 "agent_turn_budget": budget_wire(chan["agent_turn_budget"])})
         return {"version": self.store.membership_version(),
