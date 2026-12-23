@@ -34,6 +34,26 @@ test("config parses from env, defaults applied", () => {
   assert.deepEqual(config.types, ["message"]);
 });
 
+test("unlimited is explicit and only changes the quota option", () => {
+  const withCap = value => parseGrantConfig({
+    ...ENV, GRANT_MAX_REPLIES_PER_DAY: value,
+  });
+  const { config: unlimited } = withCap("unlimited");
+  assert.deepEqual(unlimited, { ...config, maxPerDay: "unlimited" });
+  assert.equal(withCap(undefined).config.maxPerDay, 10);
+  assert.equal(withCap("").config.maxPerDay, 10);
+  assert.equal(withCap("0").config.maxPerDay, 0);
+  assert.equal(withCap("1000").config.maxPerDay, 1000);
+  for (const invalid of ["Unlimited", "unlimited ", "Infinity", "1001", "-1"]) {
+    assert.equal(withCap(invalid).error.code, "grant_not_configured");
+  }
+  assert.equal(attempt({ config: unlimited, now: unlimited.expiresAt }).code,
+    "grant_expired");
+  assert.equal(attempt({ config: unlimited,
+    target: { ...TARGET, requires_human_approval: true } }).code,
+    "human_approval_required");
+});
+
 test("replies disabled by default: read-only config, reply denied", () => {
   for (const env of [{ PARTICIPANT_HANDLE: "owner/dot" },
                      { ...ENV, REPLIES_ENABLED: "false" },

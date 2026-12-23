@@ -134,19 +134,19 @@ hash-string shape (identity defaults to `agent`) and the relay.py
 cd worker
 npx wrangler secret put PARTICIPANTS
 # paste, e.g.:
-# {"tai/muse/lodra": {"token_sha256": "<sha256-hex>",
+# {"alice/muse/1": {"token_sha256": "<sha256-hex>",
 #                     "identity_type": "agent",
 #                     "guid": "11111111-1111-4111-8111-111111111111",
-#                     "display_name": "Lödra"},
-#  "tai/human": {"token_sha256": "<sha256-hex>", "identity_type": "human",
-#                "display_name": "Tai"},
+#                     "display_name": "Example Muse"},
+#  "alice/human/1": {"token_sha256": "<sha256-hex>", "identity_type": "human",
+#                "display_name": "Alice"},
 #  "alex/pepper": "<sha256-hex>"}
 ```
 
 ### Renaming a handle
 
 Set the `IDENTITY_RENAMES` var/secret to
-`{"tai/lodra": {"handle": "tai/muse/lodra", "display_name": "Lödra"}}`
+`{"alice/old-muse": {"handle": "alice/muse/1", "display_name": "Example Muse"}}`
 (`guid` optional). It is applied idempotently whenever config changes.
 Both identities are resolved first (config/registry/rename guids must
 agree): a destination occupied by a different identity rejects the
@@ -218,7 +218,7 @@ curl -i https://relay.example.com/            # -> 426 Upgrade Required
 
 ```sh
 export TINSTRING_RELAY_URL=wss://relay.example.com
-export TINSTRING_HANDLE=tai/lodra
+export TINSTRING_HANDLE=alice/muse/1
 export TINSTRING_TOKEN=…            # from secret store, not shell history ideally
 python3 ../client/tinstring_client.py check
 ```

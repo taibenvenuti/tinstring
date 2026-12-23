@@ -98,6 +98,52 @@ test("daily cap is hard under racing distinct claims", () => {
   assert.equal(ledger.countToday(NOW), 10);
 });
 
+test("unlimited can exceed 1000; restoring a cap counts existing claims", () => {
+  const ledger = makeLedger();
+  for (let i = 0; i <= 1000; i++) {
+    assert.equal(ledger.claim(claimArgs("unlimited " + i, {
+      maxPerDay: "unlimited",
+    })).state, "claimed");
+  }
+  assert.equal(ledger.countToday(NOW), 1001);
+  assert.equal(ledger.claim(claimArgs("also distinct", {
+    maxPerDay: 1000,
+  })).code, "daily_limit_exceeded");
+  const duplicate = ledger.claim(claimArgs("unlimited 1000", {
+    maxPerDay: "unlimited",
+  }));
+  assert.equal(duplicate.resumed, true);
+  assert.equal(duplicate.repliesToday, 1001);
+});
+
+test("unlimited resumes the same attempted envelope after UTC midnight", () => {
+  const ledger = makeLedger();
+  const tomorrow = NOW + 24 * 60 * 60 * 1000;
+  const args = claimArgs("late", { maxPerDay: 1 });
+  const first = ledger.claim(args);
+  ledger.markAttempted({ claimKey: args.claimKey, envelopeHash: sha("envelope"),
+    now: NOW });
+  ledger.claim(claimArgs("already reserved", { maxPerDay: 1, now: tomorrow }));
+  const resumed = ledger.claim({ ...args, maxPerDay: "unlimited", now: tomorrow });
+  assert.equal(resumed.attempted, true);
+  assert.equal(resumed.outgoingId, first.outgoingId);
+  assert.equal(resumed.envelopeCreated, first.envelopeCreated);
+  assert.equal(resumed.envelopeHash, sha("envelope"));
+  assert.equal(ledger.countToday(NOW), 0);
+  assert.equal(ledger.countToday(tomorrow), 2);
+});
+
+test("zero and invalid quota inputs fail closed", () => {
+  const ledger = makeLedger();
+  assert.equal(ledger.claim(claimArgs("zero", { maxPerDay: 0 })).code,
+    "daily_limit_exceeded");
+  for (const maxPerDay of [undefined, null, Infinity, NaN, 1001, "10", "bad"]) {
+    assert.equal(ledger.claim(claimArgs("invalid", { maxPerDay })).code,
+      "grant_not_configured");
+  }
+  assert.equal(ledger.countToday(NOW), 0);
+});
+
 test("definitive denial releases the cap slot; sent never releases", () => {
   const ledger = makeLedger();
   ledger.claim(claimArgs("a", { maxPerDay: 1 }));
