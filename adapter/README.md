@@ -266,10 +266,9 @@ acceptance whose receipt is dropped, then verifies the identical
 retry dedupes to exactly one copy with the stored receipt), and the
 relay harness. No Cloudflare account or secrets needed.
 
-CI note: `.github/workflows/ci.yml` does not run the adapter suites
-yet. The exact workflow patch is prepared in
-[CI-PATCH.md](CI-PATCH.md) for the repo owner to apply (the GitHub
-App used by the agent cannot push workflow changes).
+CI runs these tests via the tracked `.github/workflows/ci.yml` using
+`cd adapter && npm test`. The historical [CI-PATCH.md](CI-PATCH.md)
+is not a setup requirement and should not be reapplied.
 
 ## Security notes
 

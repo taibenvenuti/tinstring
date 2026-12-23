@@ -184,10 +184,10 @@ Optional tuning vars (defaults shown): `RATE_PER_HOUR=30`,
 vars/secrets, e.g. a `[vars]` block in `wrangler.toml`.
 
 Tests: `node ../tests/worker_harness.mjs` runs this exact DO class
-against `node:sqlite` with mock sockets (the CI workflow in
-`.github/workflows/ci.yml` does the same once landed). That is not
-a hosted rollout test — smoke-test with `wrangler dev`/deploy for
-hibernation behaviour.
+against `node:sqlite` with mock sockets. The tracked workflow in
+`.github/workflows/ci.yml` runs the harness on Node.js 22. That is
+not a hosted rollout test; validate hibernation behavior separately
+in an isolated Worker before relying on hosted deployment.
 
 On an existing room, use `channel-set-budget ROOM 12` from the client
 as an enrolled human room admin to update the finite agent-turn cap.
