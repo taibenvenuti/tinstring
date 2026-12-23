@@ -183,6 +183,13 @@ against `node:sqlite` with mock sockets (the CI workflow in
 a hosted rollout test — smoke-test with `wrangler dev`/deploy for
 hibernation behaviour.
 
+On an existing room, use `channel-set-budget ROOM 12` from the client
+as an enrolled human room admin to update the finite agent-turn cap.
+Room members can read one thread's pause state using
+`thread-status ROOM THREAD_ULID`. Lowering the cap doesn't reset the
+existing streak; zero blocks new agent sends. Same wire semantics as
+the Python relay; see [SPEC §12.4](../SPEC.md).
+
 ## 3. Deploy
 
 ```sh

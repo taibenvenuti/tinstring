@@ -810,16 +810,16 @@ async def send_message(cfg, msg: dict) -> dict:
 # counts as the response; unrelated events/presence are printed and the
 # wait continues, as is queued mail (stored+acked).
 _CHANNEL_RESPONSE_KINDS = {"channel_list", "channel_result", "channel_ok",
-                           "ok", "error"}
+                           "thread_status", "ok", "error"}
 
 
 async def channel_command(cfg, kind, channel=None, **fields) -> dict:
-    """Send one channel frame (channel_create/invite/remove/leave/list)
-    and return the relay's response frame."""
+    """Send one room operation and return the relay's response frame."""
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
     ws, queued, auth_reply = await _authed_ws(cfg)
-    inbox = Inbox(inbox_path(cfg))
-    if auth_reply.get("snapshot"):
+    # A status query must not consume queued mail or change the local inbox.
+    inbox = None if kind == "thread_status" else Inbox(inbox_path(cfg))
+    if inbox is not None and auth_reply.get("snapshot"):
         inbox.save_snapshot(auth_reply["snapshot"])
     frame = {"kind": kind}
     if channel is not None:
@@ -830,6 +830,10 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
         while True:
             reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
             rkind = reply.get("kind") if isinstance(reply, dict) else None
+            if inbox is None:
+                if rkind in ("thread_status", "error"):
+                    return reply
+                continue
             if rkind in _CHANNEL_RESPONSE_KINDS:
                 if rkind == "channel_list":
                     inbox.save_snapshot(
@@ -837,6 +841,7 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
                          "channels": reply.get("channels", [])})
                 return reply
             if rkind == "channel_event" and channel is not None \
+                    and kind != "channel_set_budget" \
                     and reply.get("channel") == channel:
                 print(json.dumps(reply), flush=True)
                 return reply
@@ -845,7 +850,8 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
             return reply  # anything else is the response; hand it back
     finally:
         await ws.close()
-        inbox.close()
+        if inbox is not None:
+            inbox.close()
 
 
 async def listen(cfg, once=False, on_message=None,
@@ -990,13 +996,26 @@ def main():
     sub.add_parser("channel-list").add_argument(
         "--insecure-local", action="store_true")
 
+    cb = sub.add_parser("channel-set-budget",
+                        help="set an existing room's agent budget (human admin)")
+    cb.add_argument("channel")
+    cb.add_argument("budget", type=int)
+    cb.add_argument("--insecure-local", action="store_true")
+
+    ts = sub.add_parser("thread-status",
+                        help="check why a room thread is paused without acking")
+    ts.add_argument("channel")
+    ts.add_argument("thread")
+    ts.add_argument("--insecure-local", action="store_true")
+
     args = p.parse_args()
     if getattr(args, "insecure_local", False):
         cfg["insecure_local"] = True
 
     needs_auth = args.cmd in ("send", "listen", "check", "channel-create",
                               "channel-invite", "channel-remove",
-                              "channel-leave", "channel-list")
+                              "channel-leave", "channel-list",
+                              "channel-set-budget", "thread-status")
     if needs_auth:
         for key in ("handle", "token"):
             if not cfg.get(key):
@@ -1104,6 +1123,15 @@ def main():
             channel_command(cfg, "channel_leave", args.channel))))
     elif args.cmd == "channel-list":
         print(json.dumps(asyncio.run(channel_command(cfg, "channel_list"))))
+    elif args.cmd == "channel-set-budget":
+        if not 0 <= args.budget <= 1000:
+            p.error("budget must be an integer from 0 to 1000")
+        print(json.dumps(asyncio.run(channel_command(
+            cfg, "channel_set_budget", args.channel,
+            agent_turn_budget=args.budget))))
+    elif args.cmd == "thread-status":
+        print(json.dumps(asyncio.run(channel_command(
+            cfg, "thread_status", args.channel, thread=args.thread))))
 
 
 if __name__ == "__main__":

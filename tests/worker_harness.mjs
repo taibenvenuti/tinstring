@@ -567,6 +567,119 @@ pass("identical retry after restart");
   pass("adapter revocation on deprovision");
 }
 
+// ---- human-admin budget and targeted thread status ------------------------
+{
+  const owner = "alice/human/1", human = "bob/human/1";
+  const agent = "cy/muse/1", outsider = "dee/muse/1";
+  const entries = Object.fromEntries([
+    [owner, "human"], [human, "human"], [agent, "agent"], [outsider, "agent"],
+  ].map(([h, identity_type]) => [
+    h, { token_sha256: sha256(h), identity_type },
+  ]));
+  const env = { ...makeEnv(), PARTICIPANTS: JSON.stringify(entries) };
+  const db = new DatabaseSync(":memory:");
+  let ctx = mockCtx(db);
+  let relay = new TinstringRelay(ctx, env);
+  const channel = "budget-room", thread = ulid();
+  const login = async (handle) => {
+    const ws = new Sock();
+    ctx.acceptWebSocket(ws);
+    await relay.webSocketMessage(ws, JSON.stringify({
+      kind: "auth", handle, token: handle, identity_type: "human",
+    }));
+    const auth = ws.take("auth_ok");
+    assert.equal(auth.identity_type, entries[handle].identity_type);
+    return { ws, auth };
+  };
+  const req = async (ws, payload, expected) => {
+    await relay.webSocketMessage(ws, JSON.stringify(payload));
+    return ws.take(ws.has("error") ? "error" : expected);
+  };
+  const budget = (ws, value) => req(ws, {
+    kind: "channel_set_budget", channel, agent_turn_budget: value,
+  }, "channel_ok");
+  const status = (ws, name = channel, key = thread) => req(ws, {
+    kind: "thread_status", channel: name, thread: key,
+  }, "thread_status");
+  const turn = (ws, handle) => send(relay, ws,
+    message(handle, ["all"], "synthetic turn", { channel, thread }));
+
+  const { ws: a } = await login(owner), { ws: b } = await login(human);
+  const { ws: c } = await login(agent), { ws: d } = await login(outsider);
+  assert.equal((await req(a, { kind: "channel_create", channel,
+    members: [human, agent], agent_turn_budget: 2 }, "channel_ok")).kind, "channel_ok");
+  assert.equal((await req(a, { kind: "channel_admin", channel,
+    handle: agent, admin: true }, "channel_ok")).kind, "channel_ok");
+
+  const initial = await status(c);
+  assert.equal(initial.streak, 0);
+  assert(!initial.paused);
+  assert.equal((await budget(b, 5)).code, "not_admin");
+  assert.equal((await budget(c, 5)).code, "human_required");
+  assert.equal((await budget(d, 5)).code, "not_member");
+  assert.deepEqual(await status(d), await status(d, "nonexistent"));
+  assert.equal((await status(d)).code, "not_member");
+  assert.equal((await status(a, channel, thread + "\n")).code, "bad_message");
+  for (const value of [undefined, null, true, "2", 1.5, -1, 1001]) {
+    assert.equal((await budget(a, value)).code, "bad_message");
+  }
+  assert.equal((await status(c)).version, initial.version);
+
+  assert.equal((await turn(c, agent)).kind, "sent");
+  assert.equal((await turn(c, agent)).kind, "sent");
+  const denied = await turn(c, agent);
+  assert.equal(denied.code, "turn_budget_exhausted");
+  assert.equal(denied.paused_reason, denied.code);
+  const lowered = await budget(a, 1);
+  assert.equal(lowered.changed, true);
+  assert.equal(lowered.version, initial.version + 1);
+  const same = await budget(a, 1);
+  assert.equal(same.changed, false);
+  assert.equal(same.version, lowered.version);
+  const paused = await status(c);
+  assert.equal(paused.streak, 2);
+  assert(paused.exhausted && paused.paused);
+  assert.equal((await budget(a, 3)).changed, true);
+  assert.equal((await status(c)).streak, 2);
+  assert.equal((await status(c)).paused, false);
+  assert.equal((await turn(c, agent)).kind, "sent");
+  assert.equal((await turn(c, agent)).code, "turn_budget_exhausted");
+
+  assert.equal((await req(a, { kind: "thread_close", channel, thread },
+    "channel_ok")).kind, "channel_ok");
+  assert.equal((await budget(a, 4)).changed, true);
+  const closed = await status(c);
+  assert(closed.closed && closed.paused);
+  assert.equal(closed.paused_reason, "thread_closed");
+  assert.equal((await turn(a, owner)).code, "thread_closed");
+  await req(a, { kind: "thread_reopen", channel, thread }, "channel_ok");
+  assert.equal((await budget(a, 0)).changed, true);
+  assert.equal((await turn(a, owner)).kind, "sent");
+  assert.equal((await turn(c, agent)).code, "turn_budget_exhausted");
+  const zero = await status(c);
+  assert.equal(zero.streak, 0);
+  assert(zero.exhausted && zero.agent_turn_budget === 0);
+  const persisted = await budget(a, 2);
+  assert.equal((await turn(c, agent)).kind, "sent");
+
+  ctx = mockCtx(db);
+  relay = new TinstringRelay(ctx, env);
+  const { ws: resumed, auth } = await login(agent);
+  assert.equal(auth.snapshot.version, persisted.version);
+  const after = await status(resumed);
+  assert.equal(after.agent_turn_budget, 2);
+  assert.equal(after.streak, 1);
+  db.prepare("UPDATE messages SET received_at=? WHERE seq=(SELECT MAX(seq) FROM messages)")
+    .run(Date.now() - 100 * 86400000);
+  await relay.prune();
+  assert.equal((await status(resumed)).streak, 0);
+  const { ws: ownerAgain } = await login(owner);
+  assert.equal((await req(ownerAgain, { kind: "channel_remove", channel,
+    handle: agent }, "channel_ok")).kind, "channel_ok");
+  assert.equal((await status(resumed)).code, "not_member");
+  pass("human-admin cap changes, targeted status, scope, zero, restart and retention");
+}
+
 // ---- identity model -------------------------------------------------------
 // Handle/GUID/display-name layers, tombstones, rename migration, and the
 // adapter-facing identity fields (see SPEC identity section).

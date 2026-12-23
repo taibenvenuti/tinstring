@@ -1459,6 +1459,10 @@ export class TinstringRelay extends DurableObjectBase {
         return this.channelOp(handle, ws, kind, frame);
       case "channel_list":
         return this.channelList(handle, ws);
+      case "channel_set_budget":
+        return this.channelSetBudget(handle, ws, frame);
+      case "thread_status":
+        return this.threadStatus(handle, ws, frame);
       default:
         return this.error(ws, "unknown_kind",
           `unknown frame kind: ${JSON.stringify(kind)}`);
@@ -1637,7 +1641,9 @@ export class TinstringRelay extends DurableObjectBase {
         "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
         channel, envelope.thread).toArray().length > 0;
       if (closed) {
-        return { error: { code: "thread_closed", detail: "thread is closed by a channel admin" } };
+        return { error: { code: "thread_closed",
+          detail: "thread is closed by a channel admin",
+          extra: { paused_reason: "thread_closed" } } };
       }
       const members = new Set(this.channelMembers(channel).map((m) => m.handle));
       if (broadcast) {
@@ -1652,12 +1658,7 @@ export class TinstringRelay extends DurableObjectBase {
         }
       }
       if (identity === "agent") {
-        const row = this.sql.exec(
-          "SELECT agent_turn_budget FROM channels WHERE channel=?",
-          channel).toArray()[0];
-        const budget = row?.agent_turn_budget ??
-          envNumber(this.env, "AGENT_TURN_BUDGET", 6,
-            { min: 0, integer: true });
+        const budget = this.channelTurnBudget(channel);
         const recent = this.sql.exec(
           `SELECT sender_identity FROM messages
            WHERE channel=? AND thread=? ORDER BY seq DESC LIMIT ?`,
@@ -1669,8 +1670,10 @@ export class TinstringRelay extends DurableObjectBase {
         }
         if (consecutive >= budget) {
           return { error: { code: "turn_budget_exhausted",
-            detail: `${budget} consecutive agent messages in this thread; ` +
-            "a human message resets the budget" } };
+            detail: `agent turn budget (${budget}) exhausted for ` +
+              "this thread; a human message resets it",
+            extra: { paused_reason: "turn_budget_exhausted",
+              agent_turn_budget: budget } } };
         }
       }
     }
@@ -2282,6 +2285,87 @@ export class TinstringRelay extends DurableObjectBase {
       return null;
     }
     return { channel, role };
+  }
+
+  channelTurnBudget(channel) {
+    return this.sql.exec(
+      "SELECT agent_turn_budget FROM channels WHERE channel=?",
+      channel).toArray()[0]?.agent_turn_budget ??
+      envNumber(this.env, "AGENT_TURN_BUDGET", 6, { min: 0, integer: true });
+  }
+
+  requireBudgetRoom(handle, ws, channel) {
+    if (!this.socketCredentialOk(ws.deserializeAttachment() ?? {})) {
+      this.closeStale(ws);
+      return null;
+    }
+    if (typeof channel !== "string" || !CHANNEL_RE.test(channel)) {
+      this.error(ws, "bad_message", "channel name is invalid");
+      return null;
+    }
+    const role = this.memberRole(channel, handle);
+    if (!role) {
+      this.error(ws, "not_member", "room membership is required");
+      return null;
+    }
+    return role;
+  }
+
+  channelSetBudget(handle, ws, frame) {
+    const { channel, agent_turn_budget: budget } = frame;
+    const role = this.requireBudgetRoom(handle, ws, channel);
+    if (!role) return;
+    if (role !== "admin") {
+      return this.error(ws, "not_admin", "only a channel admin may do that");
+    }
+    if (this.identityOf(handle) !== "human") {
+      return this.error(ws, "human_required",
+        "only an enrolled human admin may change the budget");
+    }
+    if (!Number.isInteger(budget) || budget < 0 || budget > 1000) {
+      return this.error(ws, "bad_message",
+        "agent_turn_budget must be an int 0..1000");
+    }
+    const changed = this.inTransaction(() => {
+      const row = this.sql.exec(
+        "SELECT agent_turn_budget FROM channels WHERE channel=?",
+        channel).toArray()[0];
+      if (row?.agent_turn_budget === budget) return false;
+      this.sql.exec("UPDATE channels SET agent_turn_budget=? WHERE channel=?",
+        budget, channel);
+      this.bumpMembership();
+      return true;
+    });
+    this.channelOk(ws, "channel_set_budget", channel, {
+      agent_turn_budget: budget, changed, version: this.membershipVersion(),
+    });
+  }
+
+  threadStatus(handle, ws, frame) {
+    const { channel, thread } = frame;
+    if (typeof thread !== "string" || thread.length !== 26 ||
+        !ULID_RE.test(thread)) {
+      return this.error(ws, "bad_message", "thread must be a ULID");
+    }
+    if (!this.requireBudgetRoom(handle, ws, channel)) return;
+    const budget = this.channelTurnBudget(channel);
+    // Exact streak over retained rows; unlike the send path this count
+    // remains useful when the budget is reduced below the current streak.
+    const streak = this.sql.exec(
+      `SELECT COUNT(*) AS n FROM messages WHERE channel=? AND thread=?
+       AND seq > COALESCE((SELECT MAX(seq) FROM messages
+        WHERE channel=? AND thread=? AND sender_identity='human'), 0)`,
+      channel, thread, channel, thread).toArray()[0].n;
+    const closed = this.sql.exec(
+      "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
+      channel, thread).toArray().length > 0;
+    const exhausted = streak >= budget;
+    const reason = closed ? "thread_closed" :
+      exhausted ? "turn_budget_exhausted" : null;
+    this.send(ws, { kind: "thread_status", channel, thread,
+      streak, agent_turn_budget: budget, closed, exhausted,
+      paused: reason !== null, paused_reason: reason,
+      version: this.membershipVersion() });
   }
 
   channelEvent(recipients, event, channel, handle, by, extra = {}) {

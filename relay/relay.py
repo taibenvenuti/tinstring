@@ -432,6 +432,8 @@ CREATE TABLE IF NOT EXISTS identity_registry (
 );
 CREATE INDEX IF NOT EXISTS idx_identity_guid
     ON identity_registry (guid);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_thread
+    ON messages (channel, thread, seq);
 """
 
 
@@ -1063,6 +1065,16 @@ class Store:
         self._bump_membership()
         self.db.commit()
 
+    def set_channel_budget(self, name, budget):
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE channels SET agent_turn_budget=? WHERE name=? "
+                "AND agent_turn_budget IS NOT ?",
+                (budget, name, budget)).rowcount == 1
+            if changed:
+                self._bump_membership()
+        return changed
+
     def add_member(self, name, handle):
         self.db.execute(
             "INSERT OR IGNORE INTO channel_members VALUES (?,?,?,?)",
@@ -1678,12 +1690,14 @@ class Relay:
         per-socket send lock is acquired, immediately before the write —
         the final revocation/membership check at the write boundary. A
         frame queued behind the lock while its recipient is revoked or
-        removed is withheld (returns False), never written."""
+        removed is withheld (returns False), never written. Pass a factory
+        when the payload must reflect the current roster/config."""
         lock = self.send_locks.setdefault(id(ws), asyncio.Lock())
         async with lock:
             if guard is not None and not guard():
                 return False
-            await asyncio.wait_for(ws.send(json.dumps(obj)), timeout=10)
+            frame = obj() if callable(obj) else obj
+            await asyncio.wait_for(ws.send(json.dumps(frame)), timeout=10)
             return True
 
     def _send_guard(self, handle, ws, channel=None):
@@ -2098,6 +2112,10 @@ class Relay:
                           "channel_remove", "channel_admin", "channel_leave",
                           "channel_list", "thread_close", "thread_reopen"):
                 await self.channel_op(handle, ws, kind, frame)
+            elif kind == "channel_set_budget":
+                await self.channel_set_budget(handle, ws, frame)
+            elif kind == "thread_status":
+                await self.thread_status(handle, ws, frame)
             else:
                 await self.error(ws, "unknown_kind",
                                  f"unknown frame kind: {kind!r}",
@@ -2156,7 +2174,8 @@ class Relay:
                 if self.store.thread_closed(envelope["channel"],
                                             envelope["thread"]):
                     raise Reject("thread_closed",
-                                 "thread is closed in this channel")
+                                 "thread is closed in this channel",
+                                 paused_reason="thread_closed")
                 sender_type = self.identity_type(handle)
                 if sender_type == "agent":
                     budget = self.store.channel(
@@ -2166,7 +2185,9 @@ class Relay:
                         raise Reject(
                             "turn_budget_exhausted",
                             f"agent turn budget ({budget}) exhausted for "
-                            "this thread; a human message resets it")
+                            "this thread; a human message resets it",
+                            paused_reason="turn_budget_exhausted",
+                            agent_turn_budget=budget)
             retry_after = self.rate_check(handle)
             if retry_after is not None:
                 raise Reject("rate_limited", "send rate limit exceeded",
@@ -2230,7 +2251,7 @@ class Relay:
     # -- channels -----------------------------------------------------------
     def _channel_name(self, frame):
         name = frame.get("channel")
-        if not isinstance(name, str) or not CHANNEL_RE.match(name):
+        if not isinstance(name, str) or not CHANNEL_RE.fullmatch(name):
             raise Reject("bad_message", "channel name is invalid")
         return name
 
@@ -2241,6 +2262,58 @@ class Relay:
         if member is None or member["role"] != "admin":
             raise Reject("not_admin",
                          f"{handle} is not an admin of {channel}")
+
+    async def channel_set_budget(self, handle, ws, frame):
+        name = self._channel_name(frame)
+        async with self.lock:
+            if not self._send_guard(handle, ws)():
+                return
+            member = self.store.member(name, handle)
+            if member is None:
+                raise Reject("not_member", "room membership is required")
+            if member["role"] != "admin":
+                raise Reject("not_admin", "only a channel admin may do that")
+            if self.identity_type(handle) != "human":
+                raise Reject("human_required",
+                             "only an enrolled human admin may change the budget")
+            budget = frame.get("agent_turn_budget")
+            if type(budget) not in (int, float) or not 0 <= budget <= 1000 \
+                    or int(budget) != budget:
+                raise Reject("bad_message",
+                             "agent_turn_budget must be an int 0..1000")
+            budget = int(budget)
+            changed = self.store.set_channel_budget(name, budget)
+            reply = {"kind": "channel_ok", "action": "channel_set_budget",
+                     "channel": name, "agent_turn_budget": budget,
+                     "changed": changed,
+                     "version": self.store.membership_version()}
+        await self.send_json(ws, reply, guard=self._send_guard(handle, ws, name))
+
+    async def thread_status(self, handle, ws, frame):
+        name = self._channel_name(frame)
+        thread = frame.get("thread")
+        if not isinstance(thread, str) or not ULID_RE.fullmatch(thread):
+            raise Reject("bad_message", "thread must be a ULID")
+
+        def response():
+            # Compute only at release, with current enrolment and membership.
+            member = self.store.member(name, handle)
+            chan = self.store.channel(name) if member is not None else None
+            if chan is None:
+                raise Reject("not_member", "room membership is required")
+            streak = self.store.agent_streak(name, thread)
+            budget = chan["agent_turn_budget"]
+            closed = self.store.thread_closed(name, thread)
+            exhausted = streak >= budget
+            reason = "thread_closed" if closed else (
+                "turn_budget_exhausted" if exhausted else None)
+            return {"kind": "thread_status", "channel": name, "thread": thread,
+                    "streak": streak, "agent_turn_budget": budget,
+                    "paused": reason is not None, "paused_reason": reason,
+                    "exhausted": exhausted, "closed": closed,
+                    "version": self.store.membership_version()}
+
+        await self.send_json(ws, response, guard=self._send_guard(handle, ws))
 
     async def channel_op(self, handle, ws, kind, frame):
         async with self.lock:
