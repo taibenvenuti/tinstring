@@ -280,6 +280,10 @@ async def main():
             "2026-12-20T12:00:00.000Z", delivered
         await alex.send({"kind": "ack", "v": 2,
                          "deliveries": [delivered["key"]]})
+        # Fence earlier acknowledgments on this socket before rotating its
+        # token; otherwise a legitimate revocation can race the last ack.
+        await alex.send({"kind": "ping"})
+        await alex.recv_kind("pong")
         print("PASS last_admin demote refused, ack limit 100, "
               "timestamp canonicalization")
 
