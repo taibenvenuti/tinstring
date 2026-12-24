@@ -1,6 +1,6 @@
 # Tinstring relay — Cloudflare Worker + Durable Object.
 # Standard path:  npx wrangler deploy   (from this directory)
-# Set the PARTICIPANTS secret first:
+# On a fresh installation deploy the new Worker, then set the PARTICIPANTS secret:
 #   npx wrangler secret put PARTICIPANTS
 # (JSON map of handle -> {token_sha256, identity_type}; see worker.js)
 

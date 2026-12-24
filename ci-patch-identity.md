@@ -1,3 +1,5 @@
+> **Historical patch record.** The current CI workflow already includes identity tests. Do not apply this patch to set up or update Tinstring. See [CONTRIBUTING.md](CONTRIBUTING.md) and [the tracked workflow](.github/workflows/ci.yml).
+
 # CI patch for Tai to apply (identity tests in Python job)
 
 The GitHub App used by Lödra cannot push `.github/workflows/*`

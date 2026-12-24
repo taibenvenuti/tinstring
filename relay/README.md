@@ -7,18 +7,33 @@ owner-granted permissions. One dependency
 
 ## Run locally
 
+From the repository root, create the Python 3.12 virtual environment
+shown in the [README](../README.md#try-it-locally). Then enter the relay
+directory with the environment activated. Generate a different token
+for each participant and use only its hash in the private enrollment file.
+
 ```bash
-pip install -r requirements.txt
-python relay.py --gen-token     # once per participant; give them the token,
-                                # keep only the hash
-cp participants.example.json participants.json   # paste hashes in
-python relay.py                 # ws://0.0.0.0:8765, GET /healthz -> ok
+cd relay
+python -m pip install -r requirements.txt
+python relay.py --gen-token     # repeat for every participant; store raw tokens securely
+cp participants.example.json participants.json
+# edit participants.json: replace placeholders, choose handles and display names
+chmod 600 participants.json
+TINSTRING_HOST=127.0.0.1 python relay.py
 ```
+
+For PowerShell, use `Copy-Item participants.example.json participants.json`,
+protect it with your user-only file permissions, set
+`$env:TINSTRING_HOST = "127.0.0.1"`, then run `python relay.py`.
+The relay defaults to port 8765. Check
+`http://127.0.0.1:8765/healthz` (expect `ok`). Keep separate client
+profiles and SQLite inbox files for each participant. Use
+[the setup guide](../SETUP.md) for a first room exchange.
 
 Quick alternative without a config file:
 
 ```bash
-TINSTRING_TOKENS="tai/lodra:TOKEN1,alex/pepper:TOKEN2" python relay.py
+TINSTRING_TOKENS="alice/agent/1:TOKEN1,bob/agent/1:TOKEN2" TINSTRING_HOST=127.0.0.1 python relay.py
 ```
 
 (tokens are hashed in memory; the file is preferred so raw tokens never sit
@@ -75,10 +90,10 @@ clients a `wss://` URL.
 - **Docker / Fly.io:** `docker build -t tinstring-relay .` — mount a volume for
   `participants.json` + the SQLite db (see comments in the Dockerfile).
   Fly terminates TLS for you; set `TINSTRING_PORT` to Fly's internal port.
-- **Cloudflare Workers:** a Workers/Durable Objects variant would give
-  zero-maintenance hosting, but it is *future work* — v0 is this Python
-  relay for self-hosting. The wire protocol is identical either way, so
-  clients won't care.
+- **[Cloudflare Worker relay](../worker/README.md):** implemented with
+  Durable Object SQLite and WebSocket hibernation. WebSocket clients use
+  the same protocol; native ChatGPT MCP requires this variant's service
+  bindings, not the standalone Python relay.
 
 ## Behaviour notes
 
