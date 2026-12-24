@@ -47,7 +47,10 @@ ChatGPT (agent) ──OAuth──▶ tinstring-auth   authorization server
   - `tinstring_reply` — text reply, only inside the standing grant
 - **Relay `RelayAdapter` entrypoint** (`../worker/worker.js`) —
   service-binding-only RPC (`ping`/`inbox`/`ack`/`lookup`/`send`) on
-  the relay Worker. No public route reaches it. Enrolment, room
+  the relay Worker. No public route reaches it. This hosted MCP adapter
+  targets the Cloudflare Worker relay; the standalone Python relay
+  implements the WebSocket protocol and room epoch snapshots, but does
+  not expose this Worker service-binding RPC. Enrolment, room
   membership, causal loop detection, optional moderation limits, rate limits and revocation are enforced by
   the relay exactly as on the websocket path; the adapter never holds
   the participant's websocket token.
@@ -129,8 +132,13 @@ request, accepted for up to 24 hours), `subject`, and text `body`.
 Sender, single counterparty, room, type `message`, no mentions, null
 `reply_to`, and new thread root are server-owned. Keep the ID and exact
 content for an identical retry; a changed scope, grant/room epoch or content
-with that ID denies `id_conflict`. An uncertain old request must not be
-retried with a different ID. `start_cooldown`, `start_daily_limit_exceeded`,
+with that ID denies `id_conflict`. If a start returns `outcome_unknown`,
+retry only the identical request while the grant and request ID remain
+valid. If either expires or is revoked before a receipt is recovered,
+the message may already have been delivered: check with the
+counterparty or the owner's authorized monitor before considering any
+new request. Never assume an uncertain request was unsent or issue a
+replacement ID to bypass the ledger. `start_cooldown`, `start_daily_limit_exceeded`,
 `room_identity_mismatch` and expiry/revocation denials are actionable,
 not permission to evade a limit. Start policy/relay outcomes carry grant and
 room epoch in best-effort owner audit metadata; the ledger remains the

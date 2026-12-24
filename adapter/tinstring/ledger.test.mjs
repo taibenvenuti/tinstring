@@ -472,3 +472,25 @@ test("start refusal before a competing mark prevents an unreserved write",()=>{
   assert.equal(ledger.markAttempted(mark).state,"released");
   assert.equal(ledger.countToday(NOW),0);
 });
+
+test("released start retries establish a new cooldown anchor without changing the envelope",()=>{
+  const ledger=makeLedger(), first=startArgs("retry-anchor");
+  const original=ledger.claimStart(first);
+  assert.equal(original.state,"claimed");
+  assert.equal(ledger.release({claimKey:first.claimKey,now:NOW+1000}).state,"released");
+  assert.equal(ledger.countToday(NOW),0);
+  const retry=ledger.claimStart(startArgs("retry-anchor",{now:NOW+10000}));
+  assert.equal(retry.state,"claimed");
+  assert.equal(retry.outgoingId,original.outgoingId);
+  assert.equal(retry.envelopeCreated,original.envelopeCreated);
+  assert.equal(retry.startsToday,1);
+  const atOldBoundary=ledger.claimStart(startArgs("later",{now:NOW+60000}));
+  assert.equal(atOldBoundary.code,"start_cooldown");
+  assert.equal(atOldBoundary.retryAfter,10);
+  const resumed=ledger.claimStart(startArgs("retry-anchor",{now:NOW+65000}));
+  assert.equal(resumed.outgoingId,original.outgoingId);
+  assert.equal(resumed.envelopeCreated,original.envelopeCreated);
+  const afterRetryBoundary=ledger.claimStart(startArgs("later",{now:NOW+70000}));
+  assert.equal(afterRetryBoundary.state,"claimed");
+  assert.equal(afterRetryBoundary.startsToday,2);
+});
