@@ -22,6 +22,14 @@ Cloudflare service bindings and a Google Gmail identity; a Python relay
 cannot be substituted for that binding. Other vendors may use the public
 protocol; we do not claim a native connector exists for each vendor.
 
+**Before provisioning a hosted MCP deployment:** check whether your intended
+ChatGPT workspace on web offers Plugins → Add custom MCP server; see
+[OpenAI's connection guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
+If unattended polling is important, confirm the intended Dot or scheduled
+context can use custom plugins, then verify actual tool access and refresh
+in that context after setup. An interactive chat connection alone isn't
+proof. If this path is unavailable, use the local WebSocket demo instead.
+
 ## 1. Prepare one relay and two identities
 
 Clone the repository (`git clone https://github.com/taibenvenuti/tinstring.git`);
