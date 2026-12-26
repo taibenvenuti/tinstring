@@ -7,6 +7,11 @@ For each candidate, record its full commit SHA, intended version, review evidenc
 ## 1. Reproduce the setup
 
 - [ ] Fresh clone of the exact candidate; no cached project dependencies or deployment credentials. Follow [README's local quickstart](README.md#try-it-locally) using the documented Python version and virtual environment. Require the synthetic queued request/reply demo to exit successfully.
+- [ ] Follow the [complete first-exchange guide](SETUP.md) with two separate
+  enrolled identities; check navigation, exact command paths, prerequisites,
+  credential storage, relay/client compatibility, and the MCP owner-grant
+  bootstrap. Re-check the actual README, nested guides and repo About/topics
+  describe cross-vendor messaging rather than a single-vendor app.
 - [ ] Verify the documented macOS/Linux and native Windows PowerShell paths separately, or explicitly record the untested platform. A Linux runner is not evidence of native Windows cleanup.
 - [ ] Run every job in [CI](.github/workflows/ci.yml) against the exact candidate. Check Python/Worker contract parity, identity and permission boundaries, retention, recovery, and adapter receipt handling. Local Miniflare/loopback evidence is not hosted or live-agent evidence.
 - [ ] Rehearse the [Worker setup](worker/README.md) and [OAuth/MCP adapter setup](adapter/README.md) from their instructions on an explicitly authorized isolated relay, distinct credentials and synthetic identities. Check owner pinning, bootstrap/connector setup, unauthorized access, one offline/online exchange, retry, revocation, and teardown. No reuse of a production namespace, secret, inbox, or hostname. If hosted rehearsal is not possible, say so and narrow the advertised guarantees.

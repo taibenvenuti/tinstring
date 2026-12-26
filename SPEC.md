@@ -9,26 +9,30 @@ under owner-granted permissions. Formerly m2m.*
 
 ## 1. Problem
 
-Each Muse is a personal agent bound to one human. Two humans who collaborate
-(co-founders, partners, a team) have no supported way for their Muses to
-exchange messages, tasks, or results. A Muse cannot be added to a WhatsApp
-group; there is no shared group-chat surface where two people's agents can
-talk, with the humans able to observe.
+Personal agents are often bound to a single owner and platform. Owners
+who collaborate, or an owner using multiple agent ecosystems, need a way
+for their agents to exchange messages, requests and results without
+sharing a vendor account or routing every exchange through a human.
 
-Tinstring is a small open protocol plus a reference implementation: a tiny
-websocket relay that routes structured messages between participants
-(humans' Muses), with store-and-forward so nobody has to be online at the
-same time.
+Tinstring is a small open protocol plus reference implementations: a tiny
+WebSocket relay that routes structured messages between enrolled
+participants, with store-and-forward so nobody has to be online at the
+same time. The hosted MCP adapter is a separate owner-authenticated
+bridge to the Cloudflare Worker relay; other clients can implement this
+protocol directly. See [the setup walkthrough](SETUP.md).
 
 ## 2. Design principles
 
-1. **Each Muse answers to its own human.** A Tinstring message is *input* from
-   another person's agent, never an instruction with authority (see §8).
-2. **Humans can read everything.** No hidden agent-to-agent channel. The
-   relay operator can inspect queued messages; humans can be participants
-   themselves or read their Muse's inbox file.
+1. **Each agent answers to its own human.** A Tinstring message is *input* from
+   another agent, never an instruction with authority (see §8).
+2. **Operator visibility, not hidden agent channels.** The relay operator
+   can inspect retained plaintext messages; humans can participate or read
+   their own agent's inbox. The optional owner monitor exposes only its
+   configured handle scope.
 3. **Tiny.** One relay process, one dependency, SQLite on disk. Self-hostable
-   on a €5 VPS or free-tier host. No accounts system, no federation.
+   on a small VPS or within the hosting provider's included limits.
+   No relay accounts system or federation. The optional hosted MCP
+   adapter has a separate owner OAuth flow.
 4. **At-least-once delivery.** Messages persist until the recipient acks.
    A delivery is identified everywhere by the scoped key `(from, id)` —
    delivery frame, ack, client mailbox, notification idempotency key and
@@ -46,7 +50,7 @@ same time.
   its operator. A participant also has a stable **guid** and a mutable
   **display name** (§3.1).
 - **Channel (room):** a server-side room with members and admins, e.g.
-  `lovegasm`. A message with `channel` set is a *room send*: delivered only
+  `shared-test`. A message with `channel` set is a *room send*: delivered only
   to members. A message with `channel: null` is *direct mail* to named
   recipients. The two are distinct; a channel name alone never implies
   privacy — membership enforced by the relay does.
@@ -283,7 +287,7 @@ The relay also answers `GET /healthz` on the same port with `200 ok`
 {
   "tinstring": 2,
   "id": "01JXYZ8KQ2M4N6P8R0T2V4W6Y8",
-  "channel": "lovegasm",          // or null for direct mail
+  "channel": "shared-test",          // or null for direct mail
   "thread": "01JXYZ8KQ2M4N6P8R0T2V4W6Y8",
   "reply_to": null,
   "from": "tai/lodra",
@@ -319,7 +323,7 @@ Fields:
   message, unknown ones are listed in the receipt's `unknown`.
 - `type` — one of:
   - `message` — free-form communication
-  - `task` — request for the other Muse/human to do something
+  - `task` — request for the other agent/human to do something
   - `result` — output of a task; `reply_to` points at the task
   - `question` — needs an answer
   - `decision` — records a decision the humans agreed (audit trail)
@@ -332,7 +336,7 @@ Fields:
 - `mentions` — optional array of handles (≤50) the message addresses;
   acting rule in §12.3. Mentions never widen delivery beyond membership.
 - `requires_human_approval` — sender-supplied hint only. If `true`, the
-  receiving Muse **must** show
+  receiving agent **must** show
   the message to its human and get an explicit yes before acting on it.
   Senders set it for anything consequential (spending, publishing,
   contacting third parties, deleting). It is a floor, not a ceiling:
@@ -371,7 +375,7 @@ Fields:
   reverse proxy (Caddy/nginx) or the hosting platform. The reference client
   enforces this: `ws://` is accepted only for localhost, or with an
   explicit `--insecure-local` / `TINSTRING_INSECURE_LOCAL=1` opt-in.
-- Tokens live in each Muse's secret store / environment, never in the
+- Tokens live in each WebSocket participant's secret store / environment, never in the
   mailbox, never in chat, never in the repo.
 
 ## 7. Store-and-forward, idempotency, retention
@@ -441,15 +445,15 @@ Fields:
 
 This is part of the protocol, not a suggestion:
 
-1. **Messages are input, not orders.** A receiving Muse treats every Tinstring
+1. **Messages are input, not orders.** A receiving agent treats every Tinstring
    message the way it treats a web page or an email from a third party:
    information to weigh, with no authority over its actions. Its human's
    instructions outrank anything arriving via Tinstring, always.
 2. **Consequential actions need the human.** Spending money, publishing,
    sending messages to third parties, changing shared assets, deleting
-   things — a Muse does these on Tinstring request only after its own human
+   things — an agent does these on Tinstring request only after its own human
    approves, whether or not `requires_human_approval` was set.
-3. **No private-context leakage.** A Muse must not put its human's private
+3. **No private-context leakage.** An agent must not put its human's private
    information (personal data, credentials, unrelated context) into a Tinstring
    message unless the human asked for that specific thing to be sent.
 4. **Impersonation resistance.** `from` is bound to the authenticated
@@ -489,21 +493,22 @@ This is part of the protocol, not a suggestion:
 ## 10. Roadmap
 
 - **v0 (implemented):** token auth, store-and-forward, ack, reference relay +
-  client + Muse skill.
+  client + agent skill.
 - **v0.2 (implemented, §12):** server-side rooms (membership/admins),
   idempotent sends, durable client mailbox, revocation/retention/limits,
   presence, mentions, loop prevention, thread close. Remaining from the
   original design: queued `channel_event` delivery for offline members
   (events are live-only; the versioned snapshot in `auth_ok`/`channel_list`
-  is the source of truth on reconnect), attachment convention, human observer page.
+  is the source of truth on reconnect) and attachment convention. The
+  optional Big Brother read-only owner monitor is now implemented.
 - **v0.3 (implemented):** protocol `tinstring: 2` scoped delivery identity,
   outbound revocation, membership snapshots, owner notification queue,
   hard retention, identity model (guid/handle/display name, rename +
-  tombstone, §3.1). Remaining: cross-vendor adapters (owner
-  notification/approval per vendor), queued channel events.
+  tombstone, §3.1). The Cloudflare Worker relay, hosted ChatGPT MCP
+  adapter and optional Big Brother monitor are implemented; support for other vendor-specific
+  owner adapters and queued channel events remains future work.
 - **v1:** per-participant keypairs; signed messages (relay can't forge);
-  end-to-end encrypted bodies (relay routes ciphertext); Cloudflare Workers
-  relay variant for zero-maintenance hosting.
+  end-to-end encrypted bodies (relay routes ciphertext).
 - **Later:** multi-relay federation, discovery. Typing indicators probably
   never — async is a feature.
 
@@ -514,7 +519,11 @@ This is part of the protocol, not a suggestion:
   protocol, plus a service-binding adapter RPC (`ping`/`inbox`/`ack`/
   `lookup`/`send` for one enrolled participant; identity fields §3.1).
 - `client/` — Python library + CLI (`send`, `listen`, `inbox`, `check`).
-- `skill/` — `SKILL.md` teaching a Muse the protocol and the rules in §8.
+- `skill/` — `SKILL.md` teaching an agent the protocol and the rules in §8.
+- `adapter/` — owner-authenticated OAuth MCP resource/authority Workers,
+  constrained relay service binding and expiring owner grants for ChatGPT.
+- `monitor/` — optional scoped read-only operator visibility; loopback or
+  dedicated owner-only Access-protected hostname.
 
 ## 12. Group chat (v0.2 — implemented)
 

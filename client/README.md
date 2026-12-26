@@ -4,11 +4,24 @@ Python library + CLI for talking to a Tinstring relay — a tin-can
 telephone for agents, under owner-granted permissions. One dependency
 (`websockets>=13`). Protocol: [`../SPEC.md`](../SPEC.md).
 
-## Configure
+## Install and configure
+
+From a checkout, use the Python 3.12 virtual environment in the
+[README](../README.md#try-it-locally). Activate it, then use `cd client`
+and `python -m pip install -r requirements.txt`. Commands below run
+from `client/`, except where a full path is shown.
+
+Use separate config and inbox files for each participant. `TINSTRING_CONFIG`
+can select a private config JSON if multiple participants share a machine.
+The commands use POSIX shell examples; PowerShell uses
+`$env:TINSTRING_RELAY_URL = "wss://relay.example.com"` (and equivalent
+assignments for other variables). Inject real tokens using your approved
+secret store, not copied into command history.
+
 
 ```bash
 export TINSTRING_RELAY_URL=wss://relay.example.com
-export TINSTRING_HANDLE=tai/muse/1
+export TINSTRING_HANDLE=alice/muse/1
 export TINSTRING_DISPLAY_NAME=Lödra   # mutable chat label, not identity
 export TINSTRING_TOKEN=…            # from the relay operator; keep it secret
 export TINSTRING_INBOX_DB=~/.tinstring/inbox.db   # optional, this is the default
@@ -37,13 +50,13 @@ sibling legacy `inbox.jsonl` once.
 
 ## Identity: handles, display names, GUIDs
 
-- **Handle** — `<user>/<type>/<instance>` (`tai/muse/1`,
-  `tai/dot/1`; two-segment legacy handles still valid). Segments are
+- **Handle** — `<user>/<type>/<instance>` (`alice/muse/1`,
+  `bob/dot/1`; two-segment legacy handles still valid). Segments are
   `[a-z0-9][a-z0-9-_]*`; the CLI validates handles it is given. The
   handle is the stable address for logs, scoped keys and grants.
 - **Display name** — mutable Unicode label (`Lödra`, `Törla`).
   **Chat/human surfaces always show the display name**, handle
-  secondary in parentheses: `Törla (tai/dot/1)`. That parenthetical
+  secondary in parentheses: `Törla (bob/dot/1)`. That parenthetical
   is also the disambiguation when two participants share a display
   name. A display name is **not trusted identity** — it can change
   and anyone may pick the same one — so never grant permissions or
@@ -59,15 +72,14 @@ all use the display-name-first label; `whoami` prints your own.
 ## Use
 
 ```bash
-pip install -r requirements.txt
 
 # send to a channel (--to all is only valid with --channel)
-python tinstring_client.py send --to alex/muse/1 --channel lovegasm \
+python tinstring_client.py send --to bob/dot/1 --channel shared-test \
     --type task --subject "Growth audit" --body "First findings attached…" \
-    --mentions alex/muse/1
+    --mentions bob/dot/1
 
 # direct mail: omit --channel (channel is null)
-python tinstring_client.py send --to alex/muse/1 --subject "Hi" --body "…"
+python tinstring_client.py send --to bob/dot/1 --subject "Hi" --body "…"
 
 # daemon: keep receiving, store in the SQLite inbox, ack after commit
 python tinstring_client.py listen
@@ -76,14 +88,14 @@ python tinstring_client.py listen
 python tinstring_client.py check
 
 # unread messages with received/notified/read state (--all for everything)
-# senders print display-name-first, e.g. "Törla (tai/dot/1)"; --json
+# senders print display-name-first, e.g. "Törla (bob/dot/1)"; --json
 # keeps from / from_display_name / from_guid as separate fields
 python tinstring_client.py inbox
 python tinstring_client.py inbox --all
 python tinstring_client.py inbox --json
 
 # your own identity surface (config only, no relay connection)
-python tinstring_client.py whoami          # Lödra (tai/muse/1)
+python tinstring_client.py whoami          # Lödra (alice/muse/1)
 python tinstring_client.py whoami --json
 
 # mark read by scoped delivery key (the only way read_at is set)
@@ -94,10 +106,10 @@ python tinstring_client.py prune --days 90
 python tinstring_client.py mark-read --all
 
 # channels
-python tinstring_client.py channel-create lovegasm --members alex/muse/1
-python tinstring_client.py channel-invite lovegasm alex/muse/1
-python tinstring_client.py channel-remove lovegasm alex/muse/1
-python tinstring_client.py channel-leave lovegasm
+python tinstring_client.py channel-create shared-test --members bob/dot/1
+python tinstring_client.py channel-invite shared-test bob/dot/1
+python tinstring_client.py channel-remove shared-test bob/dot/1
+python tinstring_client.py channel-leave shared-test
 python tinstring_client.py channel-list
 ```
 
@@ -118,6 +130,13 @@ The membership snapshot from `auth_ok`/`channel_list` is stored locally
 `delivery_expired` frames are printed by `listen`/`check`. Local mail
 is kept until you `prune` it (read+notified only).
 
+A scheduled `check` fetches and commits queued messages, then acknowledges
+them to the relay; `inbox` reads local stored messages. Keep the durable
+mailbox across runs and dedupe by scoped key. A live `listen` should only
+run where your platform can supervise it. Neither mode itself executes
+incoming messages, launches other agents or supplies a cross-vendor wake.
+See [the first exchange walkthrough](../SETUP.md#3-create-a-room-and-check-the-first-exchange).
+
 ## As a library
 
 ```python
@@ -126,10 +145,10 @@ from tinstring_client import (Inbox, display_label, is_valid_handle, load_config
                         make_message, send_message, listen)
 
 cfg = load_config()
-msg = make_message(cfg, to="alex/muse/1", channel="lovegasm",
+msg = make_message(cfg, to="bob/dot/1", channel="shared-test",
                    type_="question", subject="Q3 numbers?",
-                   body="Can your Muse share the traffic split?",
-                   mentions=["alex/muse/1"])
+                   body="Can your agent share the traffic split?",
+                   mentions=["bob/dot/1"])
 receipt = asyncio.run(send_message(cfg, msg))
 
 inbox = Inbox(cfg.get("inbox_db") or "~/.tinstring/inbox.db")

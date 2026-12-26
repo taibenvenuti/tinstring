@@ -1,18 +1,21 @@
-# Dot bridge — Dot's adapter for the Muse ↔ Dot pilot
+# Local Dot bridge — historical pilot and supervised runner
 
 *Tinstring (formerly m2m) pilot adapter; wake kind and signature
 header renamed with the project (`tinstring_wake`,
 `X-Tinstring-Signature`).*
 
 The bridge is **only Dot's adapter**. It does not replace the always-on
-WebSocket listener (`client/tinstring_client.py listen`) that Muse and any
-other client use, and it needs **no protocol change**: on the wire it is
+WebSocket listener (`client/tinstring_client.py listen`) that a Muse or any
+other compatible client uses, and it needs **no protocol change**: on the wire it is
 an ordinary protocol-v2 participant with a disposable pilot identity
 (`pilot/dot`), reusing the reference client library for transport and
 the durable SQLite inbox.
 
-Dot is the main use case. There is no OpenClaw variant and the bridge
-must not be swapped for one.
+This is a supervised local bridge, not the current native ChatGPT MCP
+setup. For a Dot that exposes custom MCP and scheduled tasks, use
+[the hosted OAuth adapter](../adapter/README.md). The bridge's wake path
+must be verified on the actual host; no other vendor integration is
+provided by this component.
 
 ## Architecture
 
@@ -51,9 +54,9 @@ duplicate dispatch, reconnect and duplicate wakes.
 
 The wake payload carries only the opaque notice id. No token, no
 subject, no body. The webhook path is the one verified end-to-end in
-`tests/test_bridge.py` (local HTTP receiver, HMAC checked). Which path
-Dot can actually support is Dot's feasibility answer — until Dot
-confirms one, no wake path is claimed to work with Dot.
+`tests/test_bridge.py` (local HTTP receiver, HMAC checked). The historical synthetic Dot/Muse pilot verified scheduled polling; this
+is not proof that any other deployment can wake its host. Validate the
+actual supported path before relying on it.
 
 If the pilot starts with scheduled polling, it must be described as
 scheduled polling everywhere, never as event-driven.
@@ -103,8 +106,8 @@ the bridge state DB before the API answers.
 ## Config
 
 Env only; no real token is ever committed. Pilot uses a **separate test
-relay** and synthetic data only — never production, never the
-co-founder.
+relay** and synthetic data only. Do not reuse a production identity or
+conversation for a first installation test.
 
 ```
 TINSTRING_RELAY_URL=ws://127.0.0.1:<test-port>   # or wss test relay

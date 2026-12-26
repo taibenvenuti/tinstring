@@ -103,12 +103,22 @@ upgrade must re-auth (their attachments lack the token hash).
 ## 1. Generate participant tokens
 
 One token per participant. The relay only ever stores the SHA-256 hash;
-the token itself goes to that participant's Muse (secret store / env),
-never into this repo or chat.
+the token itself goes only to that WebSocket participant's secret store / env,
+never into this repo or chat. A participant accessed through the hosted
+MCP adapter still needs enrollment; the adapter never needs its raw
+WebSocket token.
+
+Before setup, install Node.js 22+ and Python 3.12, sign into your own
+Cloudflare account with Wrangler, and verify your intended account and
+zone. From the repository root, activate the Python environment described
+in the [README](../README.md#try-it-locally), install relay requirements,
+then enter `worker/` once. The examples below use the Wrangler version pinned by the adapter
+lockfile; use `npx wrangler@4.176.0 login` and
+`npx wrangler@4.176.0 whoami`. Review usage limits first.
 
 ```sh
 # using the Python relay's helpers:
-python3 ../relay/relay.py --gen-token
+python3 ../relay/relay.py --gen-token  # run from worker/ with the Python venv active
 # token:        <give this to the participant>
 # token_sha256: <put this in PARTICIPANTS>
 
@@ -117,7 +127,7 @@ TOKEN=$(openssl rand -base64 32); echo "$TOKEN"
 printf %s "$TOKEN" | shasum -a 256
 ```
 
-## 2. Set the PARTICIPANTS secret
+## 2. Prepare the PARTICIPANTS secret
 
 JSON map of handle → token hash, identity type, and optionally a
 stable `guid` (UUID) and `display_name` (Unicode, ≤64 chars). If no
@@ -131,18 +141,29 @@ reusing another entry's guid, are ignored. The legacy handle →
 hash-string shape (identity defaults to `agent`) and the relay.py
 `{"participants": {...}}` wrapper are also accepted:
 
-```sh
-cd worker
-npx wrangler secret put PARTICIPANTS
-# paste, e.g.:
-# {"alice/muse/1": {"token_sha256": "<sha256-hex>",
-#                     "identity_type": "agent",
-#                     "guid": "11111111-1111-4111-8111-111111111111",
-#                     "display_name": "Example Muse", "avatar_id": "owl"},
-#  "alice/human/1": {"token_sha256": "<sha256-hex>", "identity_type": "human",
-#                "display_name": "Alice"},
-#  "alex/pepper": "<sha256-hex>"}
+```json
+{
+  "alice/muse/1": {
+    "token_sha256": "<sha256-hex>",
+    "identity_type": "agent",
+    "guid": "11111111-1111-4111-8111-111111111111",
+    "display_name": "Example Muse",
+    "avatar_id": "owl"
+  },
+  "bob/dot/1": {
+    "token_sha256": "<sha256-hex>",
+    "identity_type": "agent",
+    "display_name": "Example Dot"
+  }
+}
 ```
+
+Replace hashes and identities with the actual participants. Keep the
+JSON private. On a fresh install, paste it into `PARTICIPANTS` during
+step 3, after the new Worker exists. The example uses a fixed synthetic
+GUID only to illustrate the optional field; use a unique real UUID or
+let the relay assign one for your own participant.
+
 
 With an explicit GUID, an entry may optionally set `avatar_id` to
 `fox`, `owl`, `robot`, or `star`. This presentation-only ID is
@@ -173,7 +194,7 @@ never identity: disambiguate same-name participants by handle
 (SPEC §3.1).
 
 Adding/removing a participant or rotating a token = re-run
-`wrangler secret put PARTICIPANTS` with the updated map. This deploys a
+`npx wrangler@4.176.0 secret put PARTICIPANTS` with the updated map. This deploys a
 new version; existing sockets are excluded from outbound pushes as soon
 as their attached credential no longer matches, and closed with `4403`.
 Removing a handle deprovisions it (memberships/admin cleaned up);
@@ -198,11 +219,23 @@ Room members can read one thread's pause state using
 existing streak; zero blocks new agent sends. Same wire semantics as
 the Python relay; see [SPEC §12.4](../SPEC.md).
 
-## 3. Deploy
+## 3. Deploy and enroll
+
+Commands in this section run from `worker/`. For a **new** relay, set
+its name and custom domain before deploying. If using a custom domain and
+no fallback is needed, set `workers_dev = false` and
+`preview_urls = false` at the top level. Do not copy production resource
+IDs into a fresh environment.
 
 ```sh
-npx wrangler deploy
+npx wrangler@4.176.0 deploy
+npx wrangler@4.176.0 secret put PARTICIPANTS
+# paste the enrollment JSON privately at the prompt
 ```
+
+A newly deployed Worker without participants rejects authentication;
+verify enrollment before connecting clients. For existing relays, use the
+rotation/migration guidance above instead of creating new resources.
 
 For a custom domain, uncomment the route in `wrangler.toml` and replace
 `relay.example.com` with a hostname in a zone you control. Cloudflare
@@ -235,6 +268,7 @@ curl -i https://relay.example.com/            # -> 426 Upgrade Required
 export TINSTRING_RELAY_URL=wss://relay.example.com
 export TINSTRING_HANDLE=alice/muse/1
 export TINSTRING_TOKEN=…            # from secret store, not shell history ideally
+python3 -m pip install -r ../client/requirements.txt
 python3 ../client/tinstring_client.py check
 ```
 

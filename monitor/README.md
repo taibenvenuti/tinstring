@@ -78,8 +78,11 @@ The Worker relay can serve the same viewer on a dedicated HTTPS hostname.
 Set up a Cloudflare Access self-hosted application for the **entire**
 dedicated hostname first, with one allow policy for the operator's exact
 email. Do not configure Bypass, Everyone, domain-wide, or service-token
-policies for this app. Then configure these Worker variables and attach the
-dedicated hostname to the relay Worker:
+policies for this app. Choose the Access session duration according to
+your owner's policy (for example seven days); a signed-in session is not
+permanent authority. Confirm the login policy before routing that hostname.
+Then configure these Worker variables and attach the dedicated hostname
+to the relay Worker:
 
 - `BIG_BROTHER_HOST`: dedicated viewer hostname, not the WebSocket hostname.
 - `BIG_BROTHER_ACCESS_AUD`: this Access application’s audience tag.
@@ -93,7 +96,9 @@ for the hosted viewer; leave its hash unset unless you also use the local
 viewer. The regular relay hostname cannot serve this dashboard. Do not
 configure Workers Static Assets routing for the hosted viewer: it uses the
 Worker's direct Access context. Check anonymous access to both the page and
-the messages route before using it. To turn the viewer off, remove the
+the messages route before using it; confirm the intended owner can sign
+in and anonymous or other identities cannot, including after logout or
+session expiry. To turn the viewer off, remove the
 custom domain or unset the viewer host; keep its Access policy in place
 until the hostname no longer routes the viewer.
 
