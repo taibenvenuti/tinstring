@@ -148,30 +148,37 @@ async function interactive(request, env) {
   return new Response(null, { status: 404, headers: headersFor() });
 }
 
-const invalidGrant = () => Response.json({error:"invalid_grant"}, {status:400,headers:{"cache-control":"no-store","pragma":"no-cache"}});
+function tokenHeaders(source) {
+  const headers=new Headers(source);
+  headers.delete("content-length");
+  headers.set("cache-control","no-store");
+  headers.set("pragma","no-cache");
+  return headers;
+}
+const invalidGrant = source => Response.json({error:"invalid_grant"}, {status:400,headers:tokenHeaders(source)});
 const unavailable = () => Response.json({error:"temporarily_unavailable"}, {status:503,headers:{"cache-control":"no-store","retry-after":"1"}});
 const oauthSeconds = () => Math.floor(Date.now()/1000);
 const RETRY_WINDOW_SECONDS = 120;
 
 export class OAuthState extends DurableObject {
+  #tail=Promise.resolve();
   constructor(ctx, env) {
     super(ctx,env);
     initOAuthState(ctx.storage);
-    this.tail=Promise.resolve();
   }
-  serial(fn) {
+  #serial(fn) {
     // All operations for this single-owner issuer use the same object. No
     // external fetch occurs inside a SQLite transaction or blockConcurrencyWhile.
-    const result=this.tail.then(fn);
-    this.tail=result.catch(()=>{});
+    const result=this.#tail.then(fn);
+    this.#tail=result.catch(()=>{});
     return result;
   }
-  scoped(store) { return {...this.env,OAUTH_KV:store}; }
+  #scoped(store) { return {...this.env,OAUTH_KV:store}; }
 
   async fetch(request) {
-    return this.serial(async()=>{
+    return this.#serial(async()=>{
       const store=new OAuthKV(this.ctx.storage);
-      const env=this.scoped(store);
+      const env=this.#scoped(store);
       const url=new URL(request.url);
       if(url.origin!==env.OAUTH_ISSUER) return new Response(null,{status:404,headers:headersFor()});
       if(url.pathname==="/authorize"||url.pathname===GOOGLE_RETURN) {
@@ -188,7 +195,7 @@ export class OAuthState extends DurableObject {
           try { form=await request.clone().formData(); } catch {}
           if(form?.getAll("grant_type").length===1 && form.get("grant_type")==="refresh_token" &&
             form.getAll("refresh_token").length===1 && typeof form.get("refresh_token")==="string") {
-            return await this.refresh(request,form.get("refresh_token"),store,env);
+            return await this.#refresh(request,form.get("refresh_token"),store,env);
           }
         }
         const response=await authorization.fetch(request,env,this.ctx);
@@ -198,7 +205,7 @@ export class OAuthState extends DurableObject {
     });
   }
 
-  async refresh(request, token, store, env) {
+  async #refresh(request, token, store, env) {
     const parts=token.split(":");
     const grantKey=parts.length===3?"grant:"+parts[0]+":"+parts[1]:null;
     const input=await tokenHash(token);
@@ -210,33 +217,33 @@ export class OAuthState extends DurableObject {
     const actual=await authorization.fetch(request,env,this.ctx);
     if(!actual.ok) return actual;
     const proposed=await actual.clone().json();
-    if(!grant||typeof proposed.refresh_token!=="string"||typeof proposed.access_token!=="string") return invalidGrant();
+    if(!grant||typeof proposed.refresh_token!=="string"||typeof proposed.access_token!=="string") return invalidGrant(actual.headers);
     if(grant.previousRefreshTokenId===input) {
-      if(!receipt||receipt.grant_key!==grantKey||receipt.successor!==grant.refreshTokenId) return invalidGrant();
+      if(!receipt||receipt.grant_key!==grantKey||receipt.successor!==grant.refreshTokenId) return invalidGrant(actual.headers);
       const saved=await openReceipt(token,receipt);
-      if(saved.scope!==proposed.scope||saved.resource!==proposed.resource||await tokenHash(saved.refresh_token)!==receipt.successor) return invalidGrant();
-      const verifyEnv=this.scoped(new OAuthKV(this.ctx.storage));
+      if(saved.scope!==proposed.scope||saved.resource!==proposed.resource||await tokenHash(saved.refresh_token)!==receipt.successor) return invalidGrant(actual.headers);
+      const verifyEnv=this.#scoped(new OAuthKV(this.ctx.storage));
       const access=await authorization.validateToken(env.MCP_RESOURCE,saved.access_token,verifyEnv);
-      if(!access||!ownerAllowed(env.OWNER_SUBJECT,access.props)||access.userId!==env.OWNER_SUBJECT) return invalidGrant();
+      if(!access||!ownerAllowed(env.OWNER_SUBJECT,access.props)||access.userId!==env.OWNER_SUBJECT) return invalidGrant(actual.headers);
       const expiresIn=access.expiresAt-oauthSeconds();
-      if(expiresIn<=0||receipt.expires<=oauthSeconds()) return invalidGrant();
-      return Response.json({...saved,expires_in:expiresIn},{headers:{"cache-control":"no-store","pragma":"no-cache"}});
+      if(expiresIn<=0||receipt.expires<=oauthSeconds()) return invalidGrant(actual.headers);
+      return Response.json({...saved,expires_in:expiresIn},{headers:tokenHeaders(actual.headers)});
     }
-    if(grant.refreshTokenId!==input||receipt) return invalidGrant();
+    if(grant.refreshTokenId!==input||receipt) return invalidGrant(actual.headers);
     const successor=await tokenHash(proposed.refresh_token);
     const updated=await store.get(grantKey,"json");
-    if(updated?.refreshTokenId!==successor||updated.previousRefreshTokenId!==input) return invalidGrant();
+    if(updated?.refreshTokenId!==successor||updated.previousRefreshTokenId!==input) return invalidGrant(actual.headers);
     const expires=Math.min(oauthSeconds()+RETRY_WINDOW_SECONDS,oauthSeconds()+proposed.expires_in,updated.expiresAt??Infinity);
-    if(!Number.isSafeInteger(expires)||expires<=oauthSeconds()) return invalidGrant();
+    if(!Number.isSafeInteger(expires)||expires<=oauthSeconds()) return invalidGrant(actual.headers);
     const proof=await sealReceipt(token,{input,grant_key:grantKey,successor,expires},proposed);
     store.commit(proof);
     return actual;
   }
 
   async validateToken(resource, token) {
-    return this.serial(async()=>{
+    return this.#serial(async()=>{
       if (!this.env.OWNER_SUBJECT || resource !== this.env.MCP_RESOURCE) return null;
-      const value=await authorization.validateToken(resource, token, this.scoped(new OAuthKV(this.ctx.storage)));
+      const value=await authorization.validateToken(resource, token, this.#scoped(new OAuthKV(this.ctx.storage)));
       return value && ownerAllowed(this.env.OWNER_SUBJECT, value.props) && value.userId === this.env.OWNER_SUBJECT ? value : null;
     });
   }
@@ -247,9 +254,9 @@ export default class Authority extends WorkerEntrypoint {
     if(new URL(request.url).origin!==this.env.OAUTH_ISSUER) return new Response(null,{status:404,headers:headersFor()});
     // A configured issuer supports exactly one owner; its auth state is one
     // coordination atom. The OAuth authority is independent of the relay.
-    return this.env.AUTH_STATE.getByName("authority-v1").fetch(request);
+    return this.env.AUTH_STATE.getByName("authority-v1:"+this.env.OAUTH_ISSUER).fetch(request);
   }
   async validateToken(resource, token) {
-    return this.env.AUTH_STATE.getByName("authority-v1").validateToken(resource,token);
+    return this.env.AUTH_STATE.getByName("authority-v1:"+this.env.OAUTH_ISSUER).validateToken(resource,token);
   }
 }

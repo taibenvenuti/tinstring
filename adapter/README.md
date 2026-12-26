@@ -307,6 +307,8 @@ within a bounded 120-second window. A retry authenticates again; changes
 to effective scope or resource, wrong clients, expired/revoked grants, or consumed
 successors cannot recover a stale receipt. The response is encrypted to
 the presented refresh credential and committed atomically with token state.
+Stale credentials are rejected; as with the previous provider behavior,
+this does not automatically revoke an otherwise live successor family.
 No bearer tokens should appear in logs. The alternate deployment helper
 requires a separate temporary staging KV and an explicit auth migration
 tag for the first SQLite authority deployment.

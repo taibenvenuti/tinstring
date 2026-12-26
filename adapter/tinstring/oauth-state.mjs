@@ -5,7 +5,9 @@ const now = () => Math.floor(Date.now()/1000);
 const asJson = v => JSON.stringify(v ?? null);
 export function initOAuthState(storage) {
   storage.sql.exec("CREATE TABLE IF NOT EXISTS oauth_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, expires INTEGER, metadata TEXT)");
+  storage.sql.exec("CREATE INDEX IF NOT EXISTS oauth_kv_expiration ON oauth_kv(expires)");
   storage.sql.exec("CREATE TABLE IF NOT EXISTS oauth_receipts (input TEXT PRIMARY KEY, grant_key TEXT NOT NULL, successor TEXT NOT NULL, expires INTEGER NOT NULL, iv TEXT NOT NULL, sealed TEXT NOT NULL)");
+  storage.sql.exec("CREATE INDEX IF NOT EXISTS oauth_receipt_expiration ON oauth_receipts(expires)");
 }
 export class OAuthKV {
   constructor(storage) { this.storage=storage; this.changes=new Map(); }

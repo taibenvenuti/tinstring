@@ -143,13 +143,19 @@ try {
   const refresh = (refreshToken, extra = {}) => {
     const params={grant_type:"refresh_token",client_id:client.client_id,refresh_token:refreshToken,resource,...extra};
     for (const key of Object.keys(params)) if(params[key]==null) delete params[key];
-    return auth.fetch(discovered.token_endpoint,post(params));
+    return auth.fetch(discovered.token_endpoint,post(params,{origin:issuer}));
   };
+  const crossOrigin=await auth.fetch(discovered.token_endpoint,post({
+    grant_type:"refresh_token",client_id:client.client_id,refresh_token:renewed.refresh_token,resource,
+  },{origin:"https://unrelated.example"}));
+  assert.equal(crossOrigin.status,403,"provider cross-origin rejection must remain intact");
   const [first, second] = await Promise.all([
     refresh(renewed.refresh_token), refresh(renewed.refresh_token,{resource:null}),
   ]);
   assert.equal(first.status, 200, "first concurrent refresh must succeed");
   assert.equal(second.status, 200, "duplicate concurrent refresh must recover the first result");
+  assert.equal(first.headers.get("access-control-allow-origin"),second.headers.get("access-control-allow-origin"),"retry must preserve endpoint CORS behavior");
+  assert.match(second.headers.get("cache-control")??"",/no-store/);
   const [a,b] = await Promise.all([first.json(),second.json()]);
   assert.ok(a.refresh_token && b.refresh_token, "both responses contain a successor");
   assert.ok(a.refresh_token === b.refresh_token, "concurrent refreshes returned different successors");
