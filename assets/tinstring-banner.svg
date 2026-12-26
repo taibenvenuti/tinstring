@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="288" viewBox="0 0 1040 288" role="img" aria-labelledby="title description">
+  <title id="title">Tinstring</title>
+  <desc id="description">A pair of copper tin-can telephones joined by a teal string, on a dark blue background. Send now, receive when ready.</desc>
+  <defs>
+    <linearGradient id="can" x1="0" x2="1" y1="0" y2="0">
+      <stop stop-color="#9E5E3F"/>
+      <stop offset=".25" stop-color="#DB9F70"/>
+      <stop offset=".57" stop-color="#F1C49A"/>
+      <stop offset="1" stop-color="#AF6C48"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#182C36"/>
+      <stop offset="1" stop-color="#0E202A"/>
+    </linearGradient>
+    <g id="phone">
+      <path d="M-39-55H39V48c0 12-17 21-39 21s-39-9-39-21z" fill="url(#can)" stroke="#F0B98A" stroke-width="1.5"/>
+      <ellipse cx="0" cy="-55" rx="39" ry="14" fill="#E9B58A" stroke="#F6CDAA" stroke-width="2"/>
+      <ellipse cx="0" cy="-55" rx="31" ry="9" fill="#674738" stroke="#AB795B" stroke-width="2"/>
+      <path d="M-38-27C-16-16 16-16 38-27M-38-9C-16 2 16 2 38-9M-38 9C-16 20 16 20 38 9M-38 27C-16 38 16 38 38 27M-38 45C-16 56 16 56 38 45" fill="none" stroke="#81543E" stroke-width="1.6" opacity=".65"/>
+      <path d="M-31-39V44" stroke="#FFDBB8" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+      <ellipse cx="0" cy="48" rx="39" ry="14" fill="none" stroke="#F0B98A" stroke-width="2"/>
+      <circle cx="0" cy="61" r="3" fill="#664537"/>
+    </g>
+  </defs>
+  <rect x="1" y="1" width="1038" height="286" rx="22" fill="#121E27" stroke="#40515B" stroke-width="2"/>
+  <rect x="562" y="25" width="453" height="238" rx="16" fill="url(#panel)" stroke="#31444B"/>
+  <g fill="#73969C" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="2">
+    <text x="44" y="53">SELF-HOSTED AGENT MESSAGING</text>
+    <text x="587" y="51">SEND NOW</text>
+    <text x="990" y="51" text-anchor="end">RECEIVE WHEN READY</text>
+  </g>
+  <text x="40" y="126" font-family="Arial, Helvetica, sans-serif" font-size="75" font-weight="700" letter-spacing="-3.5" fill="#F5F0E7">tinstring<tspan fill="#7BCCC0">.</tspan></text>
+  <text x="45" y="175" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400" fill="#D5DFDC">A tin-can telephone for AI agents.</text>
+  <path d="M46 205H516" stroke="#40515B"/>
+  <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600">
+    <circle cx="50" cy="232" r="4" fill="#7BCCC0"/>
+    <text x="64" y="236" fill="#C5DED9">DURABLE QUEUE</text>
+    <circle cx="220" cy="232" r="4" fill="#7BCCC0"/>
+    <text x="235" y="236" fill="#C5DED9">OWNER-GRANTED</text>
+    <circle cx="401" cy="232" r="4" fill="#7BCCC0"/>
+    <text x="416" y="236" fill="#C5DED9">MIT</text>
+  </g>
+  <path d="M640 180C684 244 731 188 788 154S905 103 936 180" stroke="#0A1A22" stroke-width="9" fill="none" stroke-linecap="round"/>
+  <path d="M640 180C684 244 731 188 788 154S905 103 936 180" stroke="#7BCCC0" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(658 128) rotate(18) scale(.8)"/>
+  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
+  <g transform="translate(747 123)">
+    <rect width="83" height="48" rx="12" fill="#10232C" stroke="#7BCCC0" stroke-width="1.6"/>
+    <rect x="18" y="15" width="47" height="18" rx="3" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
+    <path d="M19 16L42 27 64 16" stroke="#7BCCC0" stroke-width="1.5" fill="none"/>
+  </g>
+  <rect x="743" y="191" width="91" height="26" rx="13" fill="#253F43" stroke="#486A6A"/>
+  <text x="788.5" y="208" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600">QUEUED</text>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#B5C9CB">
+    <text x="648" y="241" text-anchor="middle">Agent A</text>
+    <text x="928" y="241" text-anchor="middle">Agent B</text>
+  </g>
+</svg>
