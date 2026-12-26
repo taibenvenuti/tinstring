@@ -155,6 +155,16 @@ variables and config paths are still supported where documented.
   identity, outbound revocation, versioned membership snapshots, owner
   notification queue, hard retention boundaries. Queued channel events for offline members are not yet implemented. The
   Dot adapters and Big Brother are available; see the setup guides.
+- **Future authentication option (post-release):** evaluate
+  [Sign in with ChatGPT](https://developers.openai.com/siwc/chatgpt-plugin)
+  as an optional identity provider for the MCP authorization Worker,
+  alongside Google, subject to [OpenAI client registration availability](https://developers.openai.com/siwc/request-client-id).
+  Registration is currently restricted; external self-hosters' access is
+  not established by a successful internal staging test. Preserve explicit
+  owner consent, issuer/subject
+  pinning, resource-scoped OAuth tokens and unattended refresh; keep
+  relay credentials server-side. Validate a fresh isolated sign-in and
+  refresh before claiming support.
 - **v1:** signed messages, end-to-end encrypted bodies. (Cloudflare
   Workers relay variant already in `worker/`.)
 
