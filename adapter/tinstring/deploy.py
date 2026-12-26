@@ -42,6 +42,8 @@ adds the ReplyLedger Durable Object class; omit afterwards),
 AUTH_MIGRATION_TAG (set to auth-state-v1 only when adding OAuthState).
 DEPLOY_STAGING_KV_ID is an isolated deployment scratch namespace, never
 the authorization state or the live audit namespace.
+For upgrading existing authority only: IMPORT_LEGACY_CLIENTS=true with
+LEGACY_OAUTH_KV_ID set to the existing authorization KV namespace.
 """
 import base64, gzip, json, os, subprocess, sys
 
@@ -70,6 +72,11 @@ def workers():
             bindings=[
                 {"type": "durable_object_namespace", "name": "AUTH_STATE",
                  "class_name": "OAuthState"},
+                *([
+                    {"type": "kv_namespace", "name": "OAUTH_KV",
+                     "namespace_id": need("LEGACY_OAUTH_KV_ID")},
+                    {"type": "plain_text", "name": "IMPORT_LEGACY_CLIENTS", "text": "true"},
+                ] if opt("IMPORT_LEGACY_CLIENTS", "false") == "true" else []),
                 {"type": "plain_text", "name": "OAUTH_ISSUER", "text": ISSUER},
                 {"type": "plain_text", "name": "MCP_RESOURCE", "text": RESOURCE},
                 {"type": "plain_text", "name": "GOOGLE_CLIENT_ID",

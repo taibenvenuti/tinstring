@@ -1,7 +1,7 @@
 import { env as configs, WorkerEntrypoint, DurableObject } from "cloudflare:workers";
 import { OAuthAuthorizationServer, OAuthError, authorizationErrorRedirect } from "@cloudflare/workers-oauth-provider";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { OAuthKV, initOAuthState, tokenHash, sealReceipt, openReceipt } from "./oauth-state.mjs";
+import { OAuthKV, initOAuthState, tokenHash, sealReceipt, openReceipt, importLegacyClients } from "./oauth-state.mjs";
 import { READ_SCOPE, ownerAllowed } from "./policy.mjs";
 import { OFFLINE_SCOPE, GOOGLE_RETURN, GOOGLE_ISSUERS, acceptsRegistration, acceptsRequest, allowedScopes, classifyOwner } from "./issuer-policy.mjs";
 
@@ -162,6 +162,8 @@ const RETRY_WINDOW_SECONDS = 120;
 
 export class OAuthState extends DurableObject {
   #tail=Promise.resolve();
+  #pending=0;
+  #initialized=false;
   constructor(ctx, env) {
     super(ctx,env);
     initOAuthState(ctx.storage);
@@ -169,7 +171,15 @@ export class OAuthState extends DurableObject {
   #serial(fn) {
     // All operations for this single-owner issuer use the same object. No
     // external fetch occurs inside a SQLite transaction or blockConcurrencyWhile.
-    const result=this.#tail.then(fn);
+    if(this.#pending>=64) return Promise.reject(new Error("OAuth authority busy"));
+    this.#pending++;
+    const result=this.#tail.then(async()=>{
+      if(!this.#initialized) {
+        await importLegacyClients(this.ctx.storage,this.env.OAUTH_KV,this.env.IMPORT_LEGACY_CLIENTS==="true",acceptsRegistration);
+        this.#initialized=true;
+      }
+      return fn();
+    }).finally(()=>{this.#pending--;});
     this.#tail=result.catch(()=>{});
     return result;
   }
@@ -202,7 +212,7 @@ export class OAuthState extends DurableObject {
         if(response.status<500) store.commit();
         return response;
       } catch { return unavailable(); }
-    });
+    }).catch(()=>unavailable());
   }
 
   async #refresh(request, token, store, env) {

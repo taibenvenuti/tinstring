@@ -13,6 +13,7 @@ const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
 const googleCallback = issuer + "/oauth/google/callback";
 const user = "101010101010101";
 const bootstrap = process.argv.includes("--bootstrap") || process.env.BOOTSTRAP === "1";
+const legacyClient = process.argv.includes("--legacy-client");
 const email = "owner-fixture@gmail.com";
 const googleClient = "fake-validation.apps.googleusercontent.com";
 const {privateKey, publicKey} = await generateKeyPair("RS256", {extractable:true});
@@ -50,10 +51,12 @@ const options = convertV4MiniflareOptions({
     relayWorker(),
     { name:"authority", modules:true, scriptPath:".wrangler-auth-bundle/authority.js",
       compatibilityDate:"2026-12-20", compatibilityFlags:flags,
-      durableObjects:{ AUTH_STATE:{ className:"OAuthState", useSQLite:true } }, outboundService:fakeGoogle,
+      durableObjects:{ AUTH_STATE:{ className:"OAuthState", useSQLite:true } },
+      ...(legacyClient?{kvNamespaces:["OAUTH_KV"]}:{}),outboundService:fakeGoogle,
       bindings:{
         OAUTH_ISSUER:issuer, MCP_RESOURCE:resource, GOOGLE_CLIENT_ID:googleClient,
         GOOGLE_CLIENT_SECRET:"synthetic-test-secret", GOOGLE_OWNER_EMAIL:email, OWNER_SUBJECT:bootstrap ? "" : user,
+        IMPORT_LEGACY_CLIENTS:legacyClient?"true":"false",
       },
     },
     { name:"resource", modules:true, scriptPath:".wrangler-bundle/worker.js",
@@ -75,18 +78,40 @@ const json = (body, extra={}) => ({method:"POST", redirect:"manual", headers:{"c
 const post = (body, extra={}) => ({method:"POST", redirect:"manual", headers:extra, body:new URLSearchParams(body)});
 try {
   let auth = await mf.getWorker("authority"), mcp = await mf.getWorker("resource");
+  const previouslyRegistered={client_id:"fixture_client_01",client_secret:"synthetic-client-secret-not-real"};
+  if(legacyClient) {
+    // Test-only source KV; the new authority must import only the validated
+    // client descriptor, not any grant or token record.
+    const kv=await mf.getKVNamespace("OAUTH_KV","authority");
+    const now=Math.floor(Date.now()/1000);
+    await kv.put("client:"+previouslyRegistered.client_id,JSON.stringify({
+      clientId:previouslyRegistered.client_id,redirectUris:[callback],clientName:"Existing synthetic client",
+      grantTypes:["authorization_code","refresh_token"],responseTypes:["code"],registrationDate:now-100,
+      registrationExpiresAt:now+3600,tokenEndpointAuthMethod:"client_secret_post",authMethodExplicit:true,
+      clientSecret:createHash("sha256").update(previouslyRegistered.client_secret).digest("hex"),
+    }),{expirationTtl:3600});
+    await kv.put("grant:"+user+":legacy","synthetic not a real grant");
+  }
   const metadata = await auth.fetch(issuer + "/.well-known/oauth-authorization-server");
   assert.equal(metadata.status,200);
   const discovered = await metadata.json();
   assert.equal(discovered.issuer,issuer);
   assert.equal(discovered.authorization_response_iss_parameter_supported,true);
   assert.ok(discovered.scopes_supported.includes("offline_access"));
-  const registration = await auth.fetch(discovered.registration_endpoint,json({
+  const registration = legacyClient?null:await auth.fetch(discovered.registration_endpoint,json({
     client_name:"Synthetic ChatGPT test", redirect_uris:[callback],
     grant_types:["authorization_code","refresh_token"], response_types:["code"], token_endpoint_auth_method:"none",
   }));
-  assert.equal(registration.status,201,await registration.clone().text());
-  const client = await registration.json();
+  if(!legacyClient) assert.equal(registration.status,201,await registration.clone().text());
+  const client = legacyClient?previouslyRegistered:await registration.json();
+  const clientAuth = client.client_secret?{client_id:client.client_id,client_secret:client.client_secret}:{client_id:client.client_id};
+  if(legacyClient) {
+    const old=await auth.fetch(discovered.token_endpoint,post({
+      grant_type:"refresh_token",...clientAuth,refresh_token:user+":legacy:"+"X".repeat(43),resource,
+    }));
+    assert.equal(old.status,400,"legacy grant must not survive registration import");
+    assert.equal((await old.json()).error,"invalid_grant");
+  }
   const pkce = "X".repeat(43);
   const start = new URL(discovered.authorization_endpoint);
   start.search = new URLSearchParams({
@@ -126,13 +151,13 @@ try {
   assert.equal(googleTokenRequests,1);
   const tokens = await auth.fetch(discovered.token_endpoint,post({
     grant_type:"authorization_code",code:answer.searchParams.get("code"),
-    client_id:client.client_id,redirect_uri:callback,code_verifier:pkce,resource,
+    ...clientAuth,redirect_uri:callback,code_verifier:pkce,resource,
   }));
   assert.equal(tokens.status,200,await tokens.clone().text());
   const issued = await tokens.json();
   assert.ok(issued.access_token && issued.refresh_token);
   const refreshed = await auth.fetch(discovered.token_endpoint,post({
-    grant_type:"refresh_token",client_id:client.client_id,refresh_token:issued.refresh_token,resource,
+    grant_type:"refresh_token",...clientAuth,refresh_token:issued.refresh_token,resource,
   }));
   assert.equal(refreshed.status,200,await refreshed.clone().text());
   const renewed = await refreshed.json();
@@ -141,12 +166,12 @@ try {
   // Deterministic contract: duplicate requests consuming the same current
   // refresh token must never return different successor tokens.
   const refresh = (refreshToken, extra = {}) => {
-    const params={grant_type:"refresh_token",client_id:client.client_id,refresh_token:refreshToken,resource,...extra};
+    const params={grant_type:"refresh_token",...clientAuth,refresh_token:refreshToken,resource,...extra};
     for (const key of Object.keys(params)) if(params[key]==null) delete params[key];
     return auth.fetch(discovered.token_endpoint,post(params,{origin:issuer}));
   };
   const crossOrigin=await auth.fetch(discovered.token_endpoint,post({
-    grant_type:"refresh_token",client_id:client.client_id,refresh_token:renewed.refresh_token,resource,
+    grant_type:"refresh_token",...clientAuth,refresh_token:renewed.refresh_token,resource,
   },{origin:"https://unrelated.example"}));
   assert.equal(crossOrigin.status,403,"provider cross-origin rejection must remain intact");
   const [first, second] = await Promise.all([
@@ -173,8 +198,12 @@ try {
   }));
   assert.equal(wrongClient.status,201);
   const other = await wrongClient.json();
-  const wrongClientReplay = await refresh(renewed.refresh_token, {client_id:other.client_id});
+  const wrongClientReplay = await refresh(renewed.refresh_token, {client_id:other.client_id,client_secret:null});
   assert.ok(wrongClientReplay.status>=400 && wrongClientReplay.status<500,"wrong client must not recover a receipt");
+  if(legacyClient) {
+    const badSecret=await refresh(renewed.refresh_token,{client_secret:"wrong-secret"});
+    assert.ok(badSecret.status>=400&&badSecret.status<500,"wrong client secret must not recover a receipt");
+  }
   const rejected = await refresh(renewed.refresh_token, {resource:"https://wrong.localhost/mcp"});
   assert.ok(rejected.status >= 400 && rejected.status < 500,
     "a mismatched-resource replay must not disclose a cached token response");
@@ -240,7 +269,7 @@ try {
   assert.equal(finalRefresh.status,200,"unknown token must not revoke the valid family");
   const finalTokens=await finalRefresh.json();
   const revoke=await auth.fetch(discovered.revocation_endpoint,post({
-    token:finalTokens.refresh_token, token_type_hint:"refresh_token",client_id:client.client_id,
+    token:finalTokens.refresh_token, token_type_hint:"refresh_token",...clientAuth,
   }));
   assert.equal(revoke.status,200,"revocation must succeed");
   const postRevoke=await refresh(advancedTokens.refresh_token);

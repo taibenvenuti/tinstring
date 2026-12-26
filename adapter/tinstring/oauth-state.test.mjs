@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { OAuthKV, initOAuthState, tokenHash, sealReceipt, openReceipt } from "./oauth-state.mjs";
+import { OAuthKV, initOAuthState, tokenHash, sealReceipt, openReceipt, importLegacyClients } from "./oauth-state.mjs";
 
 function harness(t) {
   const db=new DatabaseSync(":memory:");
@@ -103,4 +103,38 @@ test("TTL expires data and receipts; pagination tolerates deletions",async t=>{
   assert.equal(expired.receipt(input),null);
   expired.commit();
   assert.deepEqual((await expired.list({prefix:"token:"})).keys,[]);
+});
+
+test("legacy import copies only validated client registrations once without extending TTL",async t=>{
+  const {storage}=harness(t);
+  const ts=Math.floor(Date.now()/1000);
+  const record={clientId:"synthetic1234567",redirectUris:["https://chatgpt.com/connector_platform_oauth_redirect"],
+    grantTypes:["authorization_code","refresh_token"],responseTypes:["code"],registrationDate:ts-100,
+    registrationExpiresAt:ts+1000,tokenEndpointAuthMethod:"client_secret_basic",clientSecret:"a".repeat(64),clientName:"Synthetic"};
+  let calls=0;
+  const legacy={async list({prefix}){assert.equal(prefix,"client:");return {list_complete:true,keys:[{name:"client:"+record.clientId,expiration:ts+900}]}},
+    async get(k){calls++;assert.equal(k,"client:"+record.clientId);return JSON.stringify(record);}};
+  const permits=m=>m.redirect_uris.every(x=>x.startsWith("https://chatgpt.com/"));
+  await importLegacyClients(storage,legacy,true,permits);
+  const result=await new OAuthKV(storage).get("client:"+record.clientId,"json");
+  assert.ok(result.clientSecret===record.clientSecret);
+  assert.equal(result.registrationExpiresAt,ts+900);
+  assert.equal(await new OAuthKV(storage).get("grant:old:example"),null);
+  const clear=new OAuthKV(storage);
+  await clear.delete("client:"+record.clientId);clear.commit();
+  await importLegacyClients(storage,legacy,true,permits);
+  assert.equal(calls,1,"legacy source must never be reused after marker");
+  assert.equal(await new OAuthKV(storage).get("client:"+record.clientId),null,"deleted client cannot resurrect");
+});
+
+test("legacy import fails atomically on invalid client record",async t=>{
+  const {storage}=harness(t);
+  const ts=Math.floor(Date.now()/1000);
+  const good={clientId:"valid",redirectUris:["https://chatgpt.com/connector_platform_oauth_redirect"],
+    grantTypes:["authorization_code"],registrationDate:ts,tokenEndpointAuthMethod:"none"};
+  const legacy={async list(){return {list_complete:true,keys:[{name:"client:valid"},{name:"client:invalid"}]}},
+    async get(k){return JSON.stringify(k==="client:valid"?good:{...good,clientId:"unrelated"});}};
+  await assert.rejects(importLegacyClients(storage,legacy,true,()=>true),/Unsupported legacy client registration/);
+  assert.equal(await new OAuthKV(storage).get("client:valid"),null);
+  assert.equal(await new OAuthKV(storage).get("migration:legacy-clients-v1"),null);
 });

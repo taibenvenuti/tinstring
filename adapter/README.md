@@ -297,6 +297,16 @@ whether stale credentials could become active. Plan a maintenance window,
 record the existing deployment and bindings, preserve the old namespace
 privately until an explicit retirement decision, and verify an isolated
 fresh sign-in, read-only MCP calls, refresh and revocation before cutover.
+For existing ChatGPT connections, DCR client registrations must survive the
+cutover even though their old grants do not. For a reviewed one-time upgrade,
+retain the old OAuth KV binding and set `IMPORT_LEGACY_CLIENTS = "true"`
+before starting the new authority. It imports only validated, unexpired
+`client:` records, keeping their registration expiry and stored credential
+hash; never grant, token, or consent records. The SQLite import marker
+prevents re-reading the old namespace after the first successful commit.
+Fresh installs omit both the legacy binding and the flag. Keep the old
+namespace private and do not manually copy credentials.
+
 After an authorized deployment to the existing auth hostname, reconnect
 the ChatGPT integration once with the pinned owner; previous sessions will
 not authenticate against the fresh authority state. The relay inbox, grants

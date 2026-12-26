@@ -83,3 +83,47 @@ export async function openReceipt(token, record) {
   return JSON.parse(decoder.decode(await crypto.subtle.decrypt(
     {name:"AES-GCM",iv:b64ToBytes(record.iv),additionalData:aad(record)},key,b64ToBytes(record.sealed))));
 }
+
+// One-time import of registrations, never authorizations. ChatGPT reuses its
+// registered client across reconnects; dropping it yields invalid_client.
+// No legacy KV reads after the marker is committed. A fresh install records
+// the same marker without importing anything.
+const IMPORT_MARKER="migration:legacy-clients-v1";
+const CLIENT_TTL=90*24*60*60;
+export async function importLegacyClients(storage, legacy, enabled, acceptsRegistration) {
+  const store=new OAuthKV(storage);
+  if(await store.get(IMPORT_MARKER)) return;
+  if(enabled) {
+    if(!legacy) throw new Error("Missing legacy registration source");
+    const page=await legacy.list({prefix:"client:",limit:257});
+    if(!page.list_complete||page.keys.length>256) throw new Error("Legacy registration limit exceeded");
+    const seen=new Set();
+    let total=0;
+    for(const entry of page.keys) {
+      if(!/^client:[A-Za-z0-9_-]{1,160}$/.test(entry.name)||seen.has(entry.name)) throw new Error("Invalid legacy client key");
+      seen.add(entry.name);
+      const raw=await legacy.get(entry.name);
+      if(raw===null) continue; // expired since the list operation
+      if(typeof raw!=="string"||raw.length>16384||(total+=raw.length)>1024*1024) throw new Error("Legacy client record size exceeded");
+      const c=JSON.parse(raw);
+      if(!c||"client:"+c.clientId!==entry.name||!Number.isSafeInteger(c.registrationDate)||
+        !acceptsRegistration({redirect_uris:c.redirectUris,grant_types:c.grantTypes,response_types:c.responseTypes})||
+        !["none","client_secret_basic","client_secret_post"].includes(c.tokenEndpointAuthMethod))
+        throw new Error("Unsupported legacy client registration");
+      if(c.tokenEndpointAuthMethod!=="none"&&!/^[a-f0-9]{64}$/.test(c.clientSecret??""))
+        throw new Error("Unsupported legacy client credential");
+      const expires=entry.expiration!=null||c.registrationExpiresAt!=null
+        ? Math.min(entry.expiration??Infinity,c.registrationExpiresAt??Infinity)
+        : c.registrationDate+CLIENT_TTL;
+      if(!Number.isSafeInteger(expires)) throw new Error("Invalid legacy client expiry");
+      if(expires<=now()) continue;
+      const migrated={clientId:c.clientId,redirectUris:c.redirectUris,clientName:typeof c.clientName==="string"?c.clientName.slice(0,256):undefined,
+        grantTypes:c.grantTypes,responseTypes:c.responseTypes,registrationDate:c.registrationDate,registrationExpiresAt:expires,
+        tokenEndpointAuthMethod:c.tokenEndpointAuthMethod,authMethodExplicit:c.authMethodExplicit===true,
+        ...(c.tokenEndpointAuthMethod==="none"?{}:{clientSecret:c.clientSecret})};
+      await store.put(entry.name,JSON.stringify(migrated),{expiration:expires});
+    }
+  }
+  await store.put(IMPORT_MARKER,"complete");
+  store.commit();
+}
