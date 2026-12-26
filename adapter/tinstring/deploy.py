@@ -15,10 +15,11 @@ Usage:
       --outdir .wrangler-auth-bundle
   # then:
   AUTH_HOST=auth.example.com MCP_HOST=mcp.example.com CF_ZONE_ID=... \
-  OAUTH_KV_ID=... GOOGLE_CLIENT_ID=... GOOGLE_OWNER_EMAIL=you@gmail.com \
+  DEPLOY_STAGING_KV_ID=... AUTH_MIGRATION_TAG=auth-state-v1 \
+  GOOGLE_CLIENT_ID=... GOOGLE_OWNER_EMAIL=you@gmail.com \
   OWNER_SUBJECT=1234567890 PARTICIPANT_HANDLE=tai/dot/1 \
       python3 deploy.py auth
-  AUTH_HOST=... MCP_HOST=... CF_ZONE_ID=... OAUTH_KV_ID=... \
+  AUTH_HOST=... MCP_HOST=... CF_ZONE_ID=... DEPLOY_STAGING_KV_ID=... \
   AUDIT_KV_ID=... OWNER_SUBJECT=... PARTICIPANT_HANDLE=tai/dot/1 \
   GRANT_ROOM=your-room GRANT_COUNTERPARTY=tai/muse/1 \
   GRANT_EXPIRES_AT=2027-01-01T00:00:00Z \
@@ -37,7 +38,10 @@ GRANT_TYPES (message), REPLIES_ENABLED (false — set "true" only
 after bootstrap + reconnect), FIXTURE_REVISION (synthetic-v1),
 OWNER_SUBJECT (blank for the first, read-only bootstrap deploy),
 LEDGER_MIGRATION_TAG (set, e.g. "v1", only on the deploy that first
-adds the ReplyLedger Durable Object class; omit afterwards).
+adds the ReplyLedger Durable Object class; omit afterwards),
+AUTH_MIGRATION_TAG (set to auth-state-v1 only when adding OAuthState).
+DEPLOY_STAGING_KV_ID is an isolated deployment scratch namespace, never
+the authorization state or the live audit namespace.
 """
 import base64, gzip, json, os, subprocess, sys
 
@@ -64,8 +68,8 @@ def workers():
             module="authority.js",
             hostname=AUTH_HOST,
             bindings=[
-                {"type": "kv_namespace", "name": "OAUTH_KV",
-                 "namespace_id": need("OAUTH_KV_ID")},
+                {"type": "durable_object_namespace", "name": "AUTH_STATE",
+                 "class_name": "OAuthState"},
                 {"type": "plain_text", "name": "OAUTH_ISSUER", "text": ISSUER},
                 {"type": "plain_text", "name": "MCP_RESOURCE", "text": RESOURCE},
                 {"type": "plain_text", "name": "GOOGLE_CLIENT_ID",
@@ -144,16 +148,18 @@ metadata = {
     "keep_bindings": ["secret_text"],
     "observability": {"enabled": False},
 }
-migration_tag = os.environ.get("LEDGER_MIGRATION_TAG", "").strip()
+migration_tag = os.environ.get(
+    "AUTH_MIGRATION_TAG" if sys.argv[1] == "auth" else "LEDGER_MIGRATION_TAG", ""
+).strip()
 if migration_tag:
     metadata["migrations"] = {
         "new_tag": migration_tag,
-        "new_sqlite_classes": ["ReplyLedger"],
+        "new_sqlite_classes": ["OAuthState" if sys.argv[1] == "auth" else "ReplyLedger"],
     }
 print(f"{w['name']}: {len(raw)} bytes -> {len(b64)} b64 chars")
 
 # Small bundles upload in one call. Large ones stage through temporary
-# chunk keys in the OAuth KV (deleted in the final call), because one
+# chunk keys in an isolated deployment staging KV (deleted in the final call), because one
 # execute call cannot carry the whole bundle.
 CHUNK = 80000
 if len(b64) <= CHUNK:
@@ -161,7 +167,7 @@ if len(b64) <= CHUNK:
     unpack = f'const b64 = "{b64}";'
 else:
     chunks = [b64[i:i + CHUNK] for i in range(0, len(b64), CHUNK)]
-    kv = need("OAUTH_KV_ID")
+    kv = need("DEPLOY_STAGING_KV_ID")
     for i, c in enumerate(chunks):
         execute(f"""
 async () => {{

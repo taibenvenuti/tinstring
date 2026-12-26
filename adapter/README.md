@@ -242,12 +242,13 @@ and a Google account.
    client (Web application). Add the redirect URI
    `https://<auth-host>/oauth/google/callback`. Note the client ID;
    keep the client secret for step 4 — it never goes in this repo.
-2. **KV namespaces.** Create two: one for OAuth state, one for audit
-   (e.g. `npx wrangler kv namespace create tinstring-oauth-kv` and
-   `... tinstring-audit-kv`).
+2. **Audit KV namespace.** Create one audit namespace (e.g.
+   `npx wrangler kv namespace create tinstring-audit-kv`). OAuth authority
+   state resides in its own SQLite Durable Object; Wrangler creates it
+   from the migration in `wrangler.auth.toml`.
 3. **Configure both Workers, read-only.** In `tinstring/wrangler.toml`
    and `tinstring/wrangler.auth.toml` set your hostnames (uncomment the
-   `routes` lines), KV IDs, Google client ID, owner email,
+   `routes` lines), audit KV ID, Google client ID, owner email,
    participant handle and grant. Leave `OWNER_SUBJECT = ""` on
    **both** and `REPLIES_ENABLED = "false"`.
 4. **Deploy both Workers, then enter the secret.**
@@ -285,6 +286,30 @@ and a Google account.
    redeploy the MCP Worker only (`npm run deploy:mcp`), refresh the
    plugin's tool list in ChatGPT if needed, and let the agent ack +
    reply to the step-7 message inside the grant.
+
+### Upgrading an existing KV-backed authorization Worker
+
+The authority now stores state in its own SQLite Durable Object instead of
+the old OAuth KV. This is a deliberate authentication-boundary change; do
+not copy old grants or tokens into the new object, reuse the old namespace
+as deployment scratch, or roll back to the old issuer without reviewing
+whether stale credentials could become active. Plan a maintenance window,
+record the existing deployment and bindings, preserve the old namespace
+privately until an explicit retirement decision, and verify an isolated
+fresh sign-in, read-only MCP calls, refresh and revocation before cutover.
+After an authorized deployment to the existing auth hostname, reconnect
+the ChatGPT integration once with the pinned owner; previous sessions will
+not authenticate against the fresh authority state. The relay inbox, grants
+and audit namespace are separate and must remain unchanged.
+
+Concurrent refreshes of one credential recover the same live successor
+within a bounded 120-second window. A retry authenticates again; changes
+to effective scope or resource, wrong clients, expired/revoked grants, or consumed
+successors cannot recover a stale receipt. The response is encrypted to
+the presented refresh credential and committed atomically with token state.
+No bearer tokens should appear in logs. The alternate deployment helper
+requires a separate temporary staging KV and an explicit auth migration
+tag for the first SQLite authority deployment.
 
 ## Tests
 

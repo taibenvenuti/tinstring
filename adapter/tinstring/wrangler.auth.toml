@@ -29,6 +29,12 @@ OWNER_SUBJECT = ""
 # Handle <user>/<type>/<instance>; must match wrangler.toml.
 PARTICIPANT_HANDLE = "tai/dot/1"
 
-[[kv_namespaces]]
-binding = "OAUTH_KV"
-id = "REPLACE_WITH_OAUTH_KV_NAMESPACE_ID"
+# Fresh strongly consistent authorization state. Existing KV grants are
+# not silently migrated: reconnect once after a reviewed cutover.
+[[durable_objects.bindings]]
+name = "AUTH_STATE"
+class_name = "OAuthState"
+
+[[migrations]]
+tag = "auth-state-v1"
+new_sqlite_classes = ["OAuthState"]

@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { relayWorker } from "./relay-fixture.mjs";
 
 const issuer = "https://auth.localhost";
@@ -40,12 +43,14 @@ async function fakeGoogle(outbound) {
 }
 
 const flags=["nodejs_compat"];
-const mf = new Miniflare(convertV4MiniflareOptions({
+const persistence = mkdtempSync(join(tmpdir(),"tinstring-issuer-"));
+const options = convertV4MiniflareOptions({
+  isolatedResourcePersistencePath:persistence, resourcePersistencePath:persistence,
   workers:[
     relayWorker(),
     { name:"authority", modules:true, scriptPath:".wrangler-auth-bundle/authority.js",
       compatibilityDate:"2026-12-20", compatibilityFlags:flags,
-      kvNamespaces:["OAUTH_KV"], outboundService:fakeGoogle,
+      durableObjects:{ AUTH_STATE:{ className:"OAuthState", useSQLite:true } }, outboundService:fakeGoogle,
       bindings:{
         OAUTH_ISSUER:issuer, MCP_RESOURCE:resource, GOOGLE_CLIENT_ID:googleClient,
         GOOGLE_CLIENT_SECRET:"synthetic-test-secret", GOOGLE_OWNER_EMAIL:email, OWNER_SUBJECT:bootstrap ? "" : user,
@@ -63,12 +68,13 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         GRANT_TYPES:"message", REPLIES_ENABLED:"false" },
     },
   ],
-}));
+});
+let mf = new Miniflare(options);
 const cookie = response => response.headers.getSetCookie().map(s=>s.split(";",1)[0]).join("; ");
 const json = (body, extra={}) => ({method:"POST", redirect:"manual", headers:{"content-type":"application/json",...extra},body:JSON.stringify(body)});
 const post = (body, extra={}) => ({method:"POST", redirect:"manual", headers:extra, body:new URLSearchParams(body)});
 try {
-  const auth = await mf.getWorker("authority"), mcp = await mf.getWorker("resource");
+  let auth = await mf.getWorker("authority"), mcp = await mf.getWorker("resource");
   const metadata = await auth.fetch(issuer + "/.well-known/oauth-authorization-server");
   assert.equal(metadata.status,200);
   const discovered = await metadata.json();
@@ -131,16 +137,73 @@ try {
   assert.equal(refreshed.status,200,await refreshed.clone().text());
   const renewed = await refreshed.json();
   assert.ok(renewed.access_token);
+
+  // Deterministic contract: duplicate requests consuming the same current
+  // refresh token must never return different successor tokens.
+  const refresh = (refreshToken, extra = {}) => {
+    const params={grant_type:"refresh_token",client_id:client.client_id,refresh_token:refreshToken,resource,...extra};
+    for (const key of Object.keys(params)) if(params[key]==null) delete params[key];
+    return auth.fetch(discovered.token_endpoint,post(params));
+  };
+  const [first, second] = await Promise.all([
+    refresh(renewed.refresh_token), refresh(renewed.refresh_token,{resource:null}),
+  ]);
+  assert.equal(first.status, 200, "first concurrent refresh must succeed");
+  assert.equal(second.status, 200, "duplicate concurrent refresh must recover the first result");
+  const [a,b] = await Promise.all([first.json(),second.json()]);
+  assert.ok(a.refresh_token && b.refresh_token, "both responses contain a successor");
+  assert.ok(a.refresh_token === b.refresh_token, "concurrent refreshes returned different successors");
+  assert.ok(a.access_token && b.access_token, "both responses contain access tokens");
+  for (const [id, token] of [[101,a.access_token],[102,b.access_token]]) {
+    const checked = await mcp.fetch(resource,json({
+      jsonrpc:"2.0",id,method:"tools/call",params:{name:"tinstring_oauth_check",arguments:{}},
+    },{authorization:"Bearer "+token,accept:"application/json, text/event-stream"}));
+    assert.equal(checked.status,200,"a concurrent response contained an unusable access token");
+    assert.match(await checked.text(),/issuer-verified/);
+  }
+  const wrongClient = await auth.fetch(discovered.registration_endpoint,json({
+    client_name:"Other synthetic client", redirect_uris:[callback],
+    grant_types:["authorization_code","refresh_token"], response_types:["code"], token_endpoint_auth_method:"none",
+  }));
+  assert.equal(wrongClient.status,201);
+  const other = await wrongClient.json();
+  const wrongClientReplay = await refresh(renewed.refresh_token, {client_id:other.client_id});
+  assert.ok(wrongClientReplay.status>=400 && wrongClientReplay.status<500,"wrong client must not recover a receipt");
+  const rejected = await refresh(renewed.refresh_token, {resource:"https://wrong.localhost/mcp"});
+  assert.ok(rejected.status >= 400 && rejected.status < 500,
+    "a mismatched-resource replay must not disclose a cached token response");
+  const changedScope=await refresh(renewed.refresh_token,{scope:"tinstring:read"});
+  assert.ok(changedScope.status>=400&&changedScope.status<500,"changed effective scope must not disclose a broad receipt");
+  const equivalent=await refresh(renewed.refresh_token,{resource:null,scope:"tinstring:read offline_access"});
+  assert.equal(equivalent.status,200,"equivalent optional parameters should recover");
+  assert.ok((await equivalent.json()).refresh_token===a.refresh_token);
+  // Dispose and restart workerd without replacing the persisted authority.
+  // Recovery must not depend on process memory or a second sign-in.
+  await mf.dispose();
+  mf = new Miniflare(options);
+  auth = await mf.getWorker("authority"); mcp = await mf.getWorker("resource");
+  // A retry after lost delivery recovers the same live successor.
+  const recovered = await refresh(renewed.refresh_token);
+  assert.equal(recovered.status, 200, "lost-response retry should recover");
+  const replay = await recovered.json();
+  assert.ok(replay.refresh_token === a.refresh_token, "lost-response retry changed the successor");
+  assert.equal(googleTokenRequests,1,"refresh and restart must not prompt Google again");
+  // The actual successor must itself be usable and rotate exactly once.
+  const advanced = await refresh(a.refresh_token);
+  assert.equal(advanced.status, 200, "returned successor cannot be refreshed");
+  const advancedTokens = await advanced.json();
+  assert.ok(advancedTokens.refresh_token && advancedTokens.refresh_token !== a.refresh_token,
+    "successor consumption did not rotate");
   const result = await mcp.fetch(resource,json({
     jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"tinstring_oauth_check",arguments:{}},
-  },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
+  },{authorization:"Bearer "+advancedTokens.access_token,accept:"application/json, text/event-stream"}));
   assert.equal(result.status,200,await result.clone().text());
   const checkText = await result.text();
   assert.match(checkText,/issuer-verified/);
   assert.match(checkText,/relay_connected\\":true/);
   const listed = await mcp.fetch(resource,json({
     jsonrpc:"2.0",id:3,method:"tools/list",params:{},
-  },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
+  },{authorization:"Bearer "+advancedTokens.access_token,accept:"application/json, text/event-stream"}));
   assert.equal(listed.status,200,await listed.clone().text());
   const listedText = await listed.text();
   for (const tool of ["tinstring_oauth_check","tinstring_inbox","tinstring_ack","tinstring_reply"]) {
@@ -148,7 +211,7 @@ try {
   }
   const inbox = await mcp.fetch(resource,json({
     jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"tinstring_inbox",arguments:{}},
-  },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
+  },{authorization:"Bearer "+advancedTokens.access_token,accept:"application/json, text/event-stream"}));
   assert.equal(inbox.status,200,await inbox.clone().text());
   assert.match(await inbox.text(),/owner\/dot/);
   // Read-only deployment: inbox/check work, reply denies replies_disabled.
@@ -156,11 +219,32 @@ try {
     jsonrpc:"2.0",id:5,method:"tools/call",params:{name:"tinstring_reply",
       arguments:{reply_to:{from:"owner/lodra",
         id:"01ARZ3NDEKTSV4RRFFQ69G5FAV"},body:"hi"}},
-  },{authorization:"Bearer "+renewed.access_token,accept:"application/json, text/event-stream"}));
+  },{authorization:"Bearer "+advancedTokens.access_token,accept:"application/json, text/event-stream"}));
   assert.equal(reply.status,200,await reply.clone().text());
   assert.match(await reply.text(),/replies_disabled/);
+  // The old retry credential must no longer recover the superseded receipt.
+  const stale = await refresh(renewed.refresh_token);
+  assert.equal(stale.status,400,"consuming the successor must close the old retry window");
+  assert.equal((await stale.json()).error,"invalid_grant");
+  // Unknown token must not revoke a legitimate family.
+  const madeUp=advancedTokens.refresh_token.split(":").slice(0,2).join(":")+":"+"Z".repeat(43);
+  const unknown=await refresh(madeUp);
+  assert.equal(unknown.status,400);
+  const finalRefresh=await refresh(advancedTokens.refresh_token);
+  assert.equal(finalRefresh.status,200,"unknown token must not revoke the valid family");
+  const finalTokens=await finalRefresh.json();
+  const revoke=await auth.fetch(discovered.revocation_endpoint,post({
+    token:finalTokens.refresh_token, token_type_hint:"refresh_token",client_id:client.client_id,
+  }));
+  assert.equal(revoke.status,200,"revocation must succeed");
+  const postRevoke=await refresh(advancedTokens.refresh_token);
+  assert.equal(postRevoke.status,400,"revocation must invalidate cached retry results");
+  const revokedAccess=await mcp.fetch(resource,json({jsonrpc:"2.0",id:9,method:"tools/list",params:{}},
+    {authorization:"Bearer "+finalTokens.access_token,accept:"application/json, text/event-stream"}));
+  assert.equal(revokedAccess.status,401,"revoked access must no longer work");
   console.log("Both Workers passed a simulated Google sign-in, ChatGPT OAuth code exchange, refresh, tool listing and inbox/check MCP tool calls.");
   }
 } finally {
   await mf.dispose();
+  rmSync(persistence,{recursive:true,force:true});
 }
