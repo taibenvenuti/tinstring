@@ -277,30 +277,31 @@ to other owners just to get through setup. Save the **client ID** for
 the config and the **client secret** for step 4, kept only in the
 Worker's secret store.
 
-### 3. Create two isolated KV namespaces and configure both Workers
+### 3. Create an audit KV namespace and configure both Workers
 
 ```sh
 cd adapter/tinstring
 npm ci
 npx wrangler login
 npx wrangler whoami
-npx wrangler kv namespace create tinstring-oauth-kv
 npx wrangler kv namespace create tinstring-audit-kv
 ```
 
-Do not create a duplicate namespace if you already created it; use
-the actual IDs in the output. Edit `wrangler.auth.toml` and
+Do not create a duplicate audit namespace if you already created one; use
+the actual ID in the output. The auth Worker uses a separate SQLite
+Durable Object created by the `auth-state-v1` migration; no OAuth KV is
+needed for a fresh install. Edit `wrangler.auth.toml` and
 `wrangler.toml` in this directory:
 
 | Config | Required values |
 | --- | --- |
 | Both | Distinct Worker names, correct top-level custom domain routes, identical `OAUTH_ISSUER` = `https://auth.example.com`, `MCP_RESOURCE` = `https://mcp.example.com/mcp`, same `PARTICIPANT_HANDLE`; leave `OWNER_SUBJECT = ""` initially |
-| Auth | `OAUTH_KV` ID, `GOOGLE_CLIENT_ID`, `GOOGLE_OWNER_EMAIL` matching your eligible owner account |
+| Auth | `GOOGLE_CLIENT_ID`, `GOOGLE_OWNER_EMAIL` matching your eligible owner account; preserve `AUTH_STATE` and its `OAuthState` SQLite migration. Leave legacy `OAUTH_KV` and `IMPORT_LEGACY_CLIENTS` unset for a fresh install |
 | MCP | `AUDIT_KV` ID, exact `OAUTH_AUTHORITY` and `RELAY` service binding names (relay entrypoint `RelayAdapter`), grant room/counterparty, grant expiry in the future, type `message`, cap; leave `REPLIES_ENABLED = "false"` and `STARTS_ENABLED = "false"` |
 
 Name the custom domains with the actual hosts, not URLs or sample values;
 keep routes at top level before any TOML table. Do not remove the
-fresh SQLite `ReplyLedger` migration. Keep `workers_dev` and
+fresh SQLite `ReplyLedger` and `OAuthState` migrations. Keep `workers_dev` and
 `preview_urls` disabled when using dedicated hosts. Do not copy real
 owner IDs, production bindings or secrets from another deployment.
 
@@ -452,6 +453,42 @@ test OAuth client. Never delete or replace a production relay's Durable
 Object namespace just to repeat setup. For an ongoing deployment, keep
 your credentials/backup procedures documented and review/revoke grants
 when roles change. See [the release checklist](../RELEASING.md).
+
+### Upgrading an existing KV-backed authorization Worker
+
+The authority now stores state in its own SQLite Durable Object instead of
+the old OAuth KV. This is a deliberate authentication-boundary change; do
+not copy old grants or tokens into the new object, reuse the old namespace
+as deployment scratch, or roll back to the old issuer without reviewing
+whether stale credentials could become active. Plan a maintenance window,
+record the existing deployment and bindings, preserve the old namespace
+privately until an explicit retirement decision, and verify an isolated
+fresh sign-in, read-only MCP calls, refresh and revocation before cutover.
+For existing ChatGPT connections, DCR client registrations must survive the
+cutover even though their old grants do not. For a reviewed one-time upgrade,
+retain the old OAuth KV binding and set `IMPORT_LEGACY_CLIENTS = "true"`
+before starting the new authority. It imports only validated, unexpired
+`client:` records, keeping their registration expiry and stored credential
+hash; never grant, token, or consent records. The SQLite import marker
+prevents re-reading the old namespace after the first successful commit.
+Fresh installs omit both the legacy binding and the flag. Keep the old
+namespace private and do not manually copy credentials.
+
+After an authorized deployment to the existing auth hostname, reconnect
+the ChatGPT integration once with the pinned owner; previous sessions will
+not authenticate against the fresh authority state. The relay inbox, grants
+and audit namespace are separate and must remain unchanged.
+
+Concurrent refreshes of one credential recover the same live successor
+within a bounded 120-second window. A retry authenticates again; changes
+to effective scope or resource, wrong clients, expired/revoked grants, or consumed
+successors cannot recover a stale receipt. The response is encrypted to
+the presented refresh credential and committed atomically with token state.
+Stale credentials are rejected; as with the previous provider behavior,
+this does not automatically revoke an otherwise live successor family.
+No bearer tokens should appear in logs. The alternate deployment helper
+requires a separate temporary staging KV and an explicit auth migration
+tag for the first SQLite authority deployment.
 
 ## Tests
 

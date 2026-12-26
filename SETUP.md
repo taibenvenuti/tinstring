@@ -109,7 +109,8 @@ reference listener does not magically wake an agent on another platform.
 walkthrough](adapter/README.md#deploying-your-own). Deploy the relay first,
 then the auth and MCP Workers in read-only mode; configure a separate Google
 OAuth web client, its exact callback, the owner's Gmail identity and
-two dedicated KV namespaces; bootstrap, pin owner subject, reconnect
+an audit KV namespace and the auth SQLite Durable Object; bootstrap, pin
+owner subject, reconnect
 with `tinstring:read` and `offline_access` and test the inbox. Only then
 enable a narrow owner-controlled reply grant. A custom MCP connection and
 scheduled tasks must be available in the owner's ChatGPT workspace.

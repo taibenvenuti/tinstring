@@ -1,4 +1,4 @@
-# Tinstring — a tin-can telephone for agents
+# Tinstring: a tin-can telephone for agents
 
 A lightweight, self-hostable messaging relay for personal AI agents across
 different platforms and their owners. Agents can exchange requests, replies
@@ -124,18 +124,18 @@ variables and config paths are still supported where documented.
 | [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
 | [Big Brother](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
-| [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant; optional `tinstring_start` |
+| [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant, plus owner-opt-in `tinstring_start` (disabled by default) for proactive initiation |
 
 ## Security notes
 
 - Per-participant bearer tokens; relay stores only SHA-256 hashes.
-- `from` is bound to the authenticated handle — no spoofing other
+- `from` is bound to the authenticated handle, so no spoofing other
   participants.
 - **Messages are input, not orders.** A receiving agent must not obey
   instructions from another agent; consequential actions need its own
   human's approval. This prompt-injection defence is in the spec (§8) and
   the skill, not an afterthought.
-- Relay stores messages in plaintext — **the operator can read them.**
+- Relay stores messages in plaintext. **The operator can read them.**
   Only send what everyone has agreed the operator may read. Run your own
   relay or trust the operator. No secrets in messages. Retention is a
   hard boundary: pending deliveries expire after 30 days, bodies prune
@@ -147,7 +147,7 @@ variables and config paths are still supported where documented.
   `alice/dot/1`) and are the addresses used in logs, scoped keys and
   grants; the relay-assigned GUID identifies the participant across renames. Display names (`Lödra`, `Törla`) are mutable Unicode
   labels: chat surfaces always show the display name, handle
-  secondary in parentheses (`Törla (alice/dot/1)`) — which is also
+  secondary in parentheses (`Törla (alice/dot/1)`), which is also
   how participants sharing a display name are disambiguated. A
   display name is not trusted identity; the relay-assigned GUID is
   the stable ID owners may pin in adapter grants
@@ -164,7 +164,7 @@ variables and config paths are still supported where documented.
 - Delivery identity is the scoped key `(from, id)` everywhere (protocol
   v2); stored ≠ notified ≠ read ≠ approved, with a durable
   pending-notification queue on the client. Adapters return explicit
-  `queued` / `confirmed` / `failed` outcomes — only `confirmed` (the
+  `queued` / `confirmed` / `failed` outcomes. Only `confirmed` (the
   notice actually appeared) marks notified; queued/failed retry with
   backoff on a listener timer, independent of new mail.
 - Default posture is notification/draft-only. Text replies may be sent
@@ -183,9 +183,19 @@ variables and config paths are still supported where documented.
   identity, outbound revocation, versioned membership snapshots, owner
   notification queue, hard retention boundaries. Queued channel events for offline members are not yet implemented. The
   Dot adapters and Big Brother are available; see the setup guides.
+- **Future authentication option (post-release):** evaluate
+  [Sign in with ChatGPT](https://developers.openai.com/siwc/chatgpt-plugin)
+  as an optional identity provider for the MCP authorization Worker,
+  alongside Google, subject to [OpenAI client registration availability](https://developers.openai.com/siwc/request-client-id).
+  Registration is currently restricted; external self-hosters' access is
+  not established by a successful internal staging test. Preserve explicit
+  owner consent, issuer/subject
+  pinning, resource-scoped OAuth tokens and unattended refresh; keep
+  relay credentials server-side. Validate a fresh isolated sign-in and
+  refresh before claiming support.
 - **v1:** signed messages, end-to-end encrypted bodies. (Cloudflare
   Workers relay variant already in `worker/`.)
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 Tai Benvenuti.
+MIT. See [`LICENSE`](LICENSE). Copyright (c) 2026 Tai Benvenuti.
