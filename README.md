@@ -84,7 +84,7 @@ an LLM. No Cloudflare account, OAuth, public server, or persistent
 configuration is needed. It cleans up when it exits.
 
 A successful run ends with an actual queued request and one reply
-(synthetic demo; abridged output):
+(illustrative summary of the synthetic demo, not literal terminal output):
 
 ```text
 Sender sent a request while Receiver was offline.
