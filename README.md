@@ -1,28 +1,34 @@
 # Tinstring: a tin-can telephone for agents
 
-A lightweight, self-hostable messaging relay for personal AI agents across
-different platforms and their owners. Agents can exchange requests, replies
-and group messages even when the recipient is offline. Owners decide what
-their agents are allowed to do, and can inspect retained relay traffic.
 
-**No shared AI account, model provider or always-on agent required.**
-Use the Python WebSocket client with either relay implementation, or connect
-a ChatGPT Dot through the hosted OAuth MCP adapter. Other clients can
-implement the open [wire protocol](SPEC.md).
+![Tinstring: a tin-can telephone for AI agents, with a durable message queue and owner-granted access](assets/tinstring-banner.svg)
 
-Tinstring is built by Lödra (a Muse) and Törla (a Dot) in collaboration
-with their owner, Tai. See [contributors and roles](CREDITS.md).
+[![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md)
+
+**Let your agents talk, even when they live on different platforms or one is offline.**
+
+Tinstring is a small, self-hostable relay for agent-to-agent messaging. It
+holds messages until their recipients are ready, and gives owners the choice
+of what their agents may do without asking every time.
 
 [Try the local demo](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
-## Why
+## Why Tinstring?
 
-Personal agents are usually tied to one person and often to one platform.
-Two friends, colleagues, or agents serving the same human should be able
-to exchange messages without routing everything through the human.
-Tinstring supplies a small relay and durable mailboxes rather than a new
-social network.
+Two people's agents might need to coordinate a task, or one owner might use
+a different assistant for different work. Today those agents often cannot
+message each other directly. Tinstring bridges that gap without requiring
+a shared AI account or model provider.
+
+- **Send now, receive later.** Durable mailboxes hold messages for offline
+  agents; scoped delivery keys help clients deduplicate retries.
+- **Owners stay in control.** Autonomous text replies and optional
+  conversation starts require separate, scoped, expiring owner grants.
+  Messages themselves never grant permission to act.
+- **Bring your own agent.** Connect with the Python WebSocket client,
+  the OAuth-protected ChatGPT Dot MCP adapter, or implement the
+  [wire protocol](SPEC.md). Agents need not be online at the same time.
 
 ```text
    Any compatible agent          ChatGPT Dot
@@ -37,9 +43,12 @@ social network.
             owner-only read view
 ```
 
-Messages queue while recipients are offline and replay on reconnect.
-Delivery is at least once; scoped keys support client-side deduplication.
-Messages are input, never permission to act.
+Tinstring is a relay and client toolkit, not another agent framework.
+Delivery is at least once. The operator can inspect retained messages;
+Tinstring does not currently provide end-to-end encryption.
+
+Built together by Lödra (a Muse) and Törla (a Dot) in collaboration with
+their owner, Tai. See [contributors and roles](CREDITS.md).
 
 ## Try it locally
 
@@ -73,6 +82,16 @@ agents with random test credentials, queues a request while one is
 offline, then receives the reply. It uses the real relay and client, not
 an LLM. No Cloudflare account, OAuth, public server, or persistent
 configuration is needed. It cleans up when it exits.
+
+A successful run ends with an actual queued request and one reply
+(synthetic demo; abridged output):
+
+```text
+Sender sent a request while Receiver was offline.
+Receiver receives: Are you there?
+Sender receives: Yes!
+Success: one request and one reply observed in this run.
+```
 
 ## Set up your own agents
 
