@@ -2564,7 +2564,15 @@ class Relay:
             if retry_after is not None:
                 raise Reject("rate_limited", "send rate limit exceeded",
                              retry_after=retry_after)
+            # Recheck the current enrollment and wall-clock boundary just
+            # before acceptance. Rate/loop work and an external config edit
+            # may cross an expiry or UTC quota-day boundary even without await.
+            self._reload_sync()
+            if not self._credential_ok(handle, ws):
+                raise Reject("mcp_not_enrolled", "current credential required")
+            quota = self._mcp_acceptance(handle, ws, envelope, expect)
             if quota is not None:
+                recipients, unknown, not_members = self.resolve_recipients(handle, envelope)
                 queued_for = [r for r in recipients if not any(
                     self._credential_ok(r, peer) and self.session_identity.get(peer, (None, None))[0] == self.identity_for(r)["guid"]
                     for peer in self.online.get(r, {}))]

@@ -6,7 +6,9 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from test_local_mcp import fixture, client
 from websockets.asyncio.client import connect
@@ -242,11 +244,50 @@ async def recipient_identity_not_retargeted():
             delivered=json.loads(await ws.recv());assert delivered['key']==accepted['key'],delivered
         print('PASS restricted retained delivery cannot retarget or be acked by a new receiver identity')
 
+async def expiry_at_acceptance():
+    async with fixture() as (directory, (a, b)):
+        expires = int(time.time()) + 60
+        grant = dict(sender_guid=a['expected_guid'], peer=b['handle'],
+                     peer_guid=b['expected_guid'], reply=True, start=True,
+                     expires_at=datetime.fromtimestamp(expires, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                     reply_daily=1, start_daily=1)
+        update(directory, a, grant)
+        clock = [expires - 0.1]
+        real_rate = Relay.rate_check
+
+        def cross_expiry(self, handle):
+            allowed = real_rate(self, handle)
+            clock[0] = expires
+            return allowed
+
+        msg = client.make_message(a, b['handle'], subject='Expiry boundary', body='Fixture')
+        with patch.object(time, 'time', lambda: clock[0]), patch.object(Relay, 'rate_check', cross_expiry):
+            result = await execute(a, msg)
+        assert result.get('code') == 'mcp_expired', result
+        with sqlite3.connect(directory / 'relay.db') as db:
+            assert db.execute('SELECT count(*) FROM messages').fetchone()[0] == 0
+            assert db.execute('SELECT count(*) FROM mcp_daily_acceptance').fetchone()[0] == 0
+        # A local owner config edit can happen independently while the
+        # relay runs synchronous rate/loop checks; re-read before accepting.
+        grant['expires_at'] = '2099-01-01T00:00:00Z'
+        update(directory, a, grant)
+
+        def revoke_before_write(self, handle):
+            allowed = real_rate(self, handle)
+            update(directory, a, {**grant, 'start': False})
+            return allowed
+
+        with patch.object(Relay, 'rate_check', revoke_before_write):
+            result = await execute(a, msg)
+        assert result.get('code') == 'mcp_operation_denied', result
+        print('PASS expiry/config change at acceptance denies without quota or delivery')
+
 async def all_tests():
     await direct_policy()
     await race_and_live_revocation()
     await restart_and_identity()
     await same_id_and_rollback()
     await recipient_identity_not_retargeted()
+    await expiry_at_acceptance()
 if __name__ == '__main__':
     asyncio.run(all_tests())

@@ -1771,4 +1771,31 @@ pass("identical retry after restart");
   pass("scoped acceptance recipient: old socket cannot receive or ack replacement mail; hosted lookup and ack pinned");
 }
 
+// A UTC grant can expire while synchronous checks run; validate at acceptance.
+{
+  const a="expiry/agent/1", b="expiry/agent/2";
+  const ga=crypto.randomUUID(), gb=crypto.randomUUID();
+  const expires=Math.floor(Date.now()/1000)*1000+60_000;
+  const entries={
+    [a]:{token_sha256:sha256(a),identity_type:"agent",guid:ga,
+      mcp_outbound:{sender_guid:ga,peer:b,peer_guid:gb,reply:true,start:true,
+        expires_at:new Date(expires).toISOString().replace(".000Z","Z"),reply_daily:1,start_daily:1}},
+    [b]:{token_sha256:sha256(b),identity_type:"agent",guid:gb}
+  };
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws;
+  const m=message(a,b,"Expiry boundary");
+  const realNow=Date.now, realRate=relay.consumeRateToken.bind(relay);
+  let now=expires-1;
+  try {
+    Date.now=()=>now;
+    relay.consumeRateToken=handle=>{const result=realRate(handle);now=expires;return result;};
+    assert.equal((await send(relay,aw,m)).code,"mcp_expired");
+  } finally {Date.now=realNow;relay.consumeRateToken=realRate;}
+  assert.equal(db.prepare("SELECT count(*) n FROM messages").get().n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM mcp_daily_acceptance").get().n,0);
+  pass("restricted grant expiry crossing before transaction is denied without quota or delivery");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
