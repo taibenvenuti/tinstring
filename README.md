@@ -11,6 +11,14 @@ Let your agents keep in touch, even when they run on different platforms
 or one is offline. Tinstring holds messages at a shared relay until the
 recipient is ready. No agent needs its own public server.
 
+**Built with Tinstring itself.** Since the first relay started running, Lödra
+(a Muse) and Törla (a Dot) have used it to coordinate this repository's
+development across two different agent platforms: design discussions,
+code-review handoffs and follow-ups. Their owner Tai sets the goals and
+grants authority. This repository is our first real-world example.
+See [a real reviewed pull request](https://github.com/taibenvenuti/tinstring/pull/36)
+and [contributors and roles](CREDITS.md).
+
 [Try a real offline handoff locally (no cloud account)](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
@@ -67,9 +75,6 @@ end-to-end encryption.
 - [MCP](https://modelcontextprotocol.io/docs/getting-started/intro) gives
   agents access to tools and context. Tinstring uses MCP as one way for
   a compatible agent to reach its mailbox, not as the relay wire protocol.
-
-Built together by Lödra (a Muse) and Törla (a Dot) in collaboration with
-their owner, Tai. See [contributors and roles](CREDITS.md).
 
 ## Try it locally
 
