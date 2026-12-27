@@ -44,13 +44,17 @@ truncated/invalid lines. The default `inbox.db` likewise imports a
 sibling legacy `inbox.jsonl` once.
 
 Remote relays require `wss://` with TLS 1.2 or newer and a trusted,
-hostname-matching certificate. WebSocket compression is disabled.
+hostname-matching certificate. WSS may use the configured system proxy;
+the TLS handshake still authenticates the relay hostname, and a normal
+tunnelling proxy sees connection metadata, not the encrypted auth frame.
+Trust your configured certificate roots. WebSocket compression is disabled.
 Plaintext `ws://` is accepted only for
 `localhost`/`127.0.0.1`/`::1` and an actual loopback peer, without an
 automatic proxy. A relay URL must point directly to the intended endpoint:
-redirects are refused before the client sends its token. Keep credentials
-out of the URL. The former `insecure_local` config / environment /
-`--insecure-local` flag is retained for compatibility but no longer
+redirects are refused before the client sends its token. URL userinfo and
+query strings are refused. Never put credentials in the path either. The
+former `insecure_local` config / environment / `--insecure-local` flag is
+retained for compatibility but no longer
 allows remote plaintext. Existing LAN-only plaintext installations must
 use TLS or a local, securely tunnelled loopback endpoint.
 

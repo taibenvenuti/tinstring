@@ -227,8 +227,8 @@ def _relay_uri(url):
     except (InvalidURI, ValueError, UnicodeError):
         # A malformed URL might itself contain credentials. Never echo it.
         raise ValueError("invalid relay_url: expected ws:// or wss:// URL") from None
-    if uri.user_info is not None:
-        raise ValueError("relay_url must not contain credentials")
+    if uri.user_info is not None or "?" in url:
+        raise ValueError("relay_url must not contain userinfo or a query string")
     if not uri.secure and uri.host not in _LOCAL_HOSTS:
         raise ValueError("refusing plaintext non-loopback relay: use wss://")
     return uri

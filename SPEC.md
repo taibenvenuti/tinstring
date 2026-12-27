@@ -380,9 +380,10 @@ Fields:
   Legacy insecure-local overrides no longer permit remote plaintext.
   The client requires TLS 1.2 or newer, validates TLS certificates, disables
   WebSocket compression, and rejects redirects before authentication.
-  A relay URL must not embed credentials. The standalone Python relay
-  binds loopback by default; an explicit
-  non-loopback backend listener must remain protected by the TLS edge.
+  Userinfo and query strings in relay URLs are refused; keep credentials
+  out of the path too. The standalone Python relay binds loopback by
+  default; an explicit non-loopback backend listener must remain protected
+  by the TLS edge.
 - Tokens live in each WebSocket participant's secret store / environment, never in the
   mailbox, never in chat, never in the repo.
 

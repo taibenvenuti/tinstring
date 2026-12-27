@@ -118,11 +118,13 @@ async def main():
     with patch.dict(os.environ, {"TINSTRING_INSECURE_LOCAL": "1"}):
         for endpoint in ("ws://192.0.2.1:8765", "ws://relay.example.com",
                          "wss://user:pass@relay.example.com", "wss://[invalid",
-                         "http://localhost", "wss://relay.example.com/#fragment"):
+                         "http://localhost", "wss://relay.example.com/#fragment",
+                         "wss://relay.example.com/?token=" + TOKEN,
+                         "wss://relay.example.com/?", "ws://localhost/?token=" + TOKEN):
             try:
                 validate_relay_url(endpoint, insecure_local=True)
             except ValueError as exc:
-                assert "user:pass" not in str(exc)
+                assert "user:pass" not in str(exc) and TOKEN not in str(exc)
             else:
                 raise AssertionError("insecure or malformed URL accepted")
     assert validate_relay_url("ws://127.0.0.1:8765")
