@@ -49,19 +49,22 @@
     <circle cx="401" cy="232" r="4" fill="#7BCCC0"/>
     <text x="416" y="236" fill="#C5DED9">MIT</text>
   </g>
-  <use href="#phone-inverted" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone-inverted" transform="translate(658 128) rotate(198) scale(.8)"/>
-  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
-  <!-- The two halves of the cord are point-symmetric about (773.9,128), the midpoint between the mouths. -->
-  <path d="M644.40 169.85C646 192 669 204 695 199C721 194 750 159 773.90 128C797.80 97 826.80 62 852.80 57C878.80 52 901.80 64 903.40 86.15"
-        stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
-  <path d="M644.40 169.85C646 192 669 204 695 199C721 194 750 159 773.90 128C797.80 97 826.80 62 852.80 57C878.80 52 901.80 64 903.40 86.15"
-        stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
-  <g transform="translate(737.9 95)">
-    <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
-    <rect x="17" y="12" width="38" height="24" rx="3.5" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
-    <path d="M18 14L36 26 54 14" stroke="#7BCCC0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M13 44H59" stroke="#31444B"/>
-    <text x="36" y="56" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600">QUEUED</text>
+  <!-- Center the connected geometry at y=144, the panel midpoint. -->
+  <g transform="translate(0 16)">
+    <use href="#phone-inverted" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone-inverted" transform="translate(658 128) rotate(198) scale(.8)"/>
+    <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
+    <!-- The two halves of the cord are point-symmetric about (773.9,128), the midpoint between the mouths. -->
+    <path d="M644.40 169.85C646 192 669 204 695 199C721 194 750 159 773.90 128C797.80 97 826.80 62 852.80 57C878.80 52 901.80 64 903.40 86.15"
+          stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <path d="M644.40 169.85C646 192 669 204 695 199C721 194 750 159 773.90 128C797.80 97 826.80 62 852.80 57C878.80 52 901.80 64 903.40 86.15"
+          stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
+    <g transform="translate(737.9 95)">
+      <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
+      <rect x="17" y="12" width="38" height="24" rx="3.5" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
+      <path d="M18 14L36 26 54 14" stroke="#7BCCC0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M13 44H59" stroke="#31444B"/>
+      <text x="36" y="56" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600">QUEUED</text>
+    </g>
   </g>
   <g font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#B5C9CB">
     <text x="648" y="241" text-anchor="middle">Agent A</text>
