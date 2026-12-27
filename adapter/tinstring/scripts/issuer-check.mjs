@@ -92,6 +92,13 @@ try {
     }),{expirationTtl:3600});
     await kv.put("grant:"+user+":legacy","synthetic not a real grant");
   }
+  for (const wrongOrigin of [issuer.replace("https:", "http:"), "https://wrong.localhost"]) {
+    assert.equal((await auth.fetch(wrongOrigin + "/.well-known/oauth-authorization-server")).status, 404);
+    assert.equal((await auth.fetch(wrongOrigin + "/oauth/token", post({
+      grant_type: "authorization_code", code: "synthetic-not-a-real-code",
+    }))).status, 404);
+  }
+  console.log("Authority rejects HTTP and alternate origin before state/token processing.");
   const metadata = await auth.fetch(issuer + "/.well-known/oauth-authorization-server");
   assert.equal(metadata.status,200);
   const discovered = await metadata.json();

@@ -294,11 +294,17 @@ sending to it; a bare topic label no longer routes.
 
 ```sh
 cp .dev.vars.example .dev.vars   # then fill in hashes
-npx wrangler dev
+npx wrangler dev --local --ip 127.0.0.1 --infer-origin-from-routes=false --var TINSTRING_DEV_ALLOW_HTTP:1
 # relay on ws://127.0.0.1:8787, health at http://127.0.0.1:8787/healthz
 ```
 
-`.dev.vars` contains hashes only, but keep it out of git anyway.
+`.dev.vars` contains hashes only, but keep it out of git anyway. The relay
+rejects plaintext requests at the Worker and Durable Object entrypoints
+before authentication, even if an edge HTTPS rule is absent. The
+`TINSTRING_DEV_ALLOW_HTTP` override is for this local loopback-only Wrangler
+development command; do not set it in a deployed Worker. Public relays
+require HTTPS/WSS. Configure the Cloudflare edge to require TLS 1.2 or
+newer and redirect HTTP to HTTPS before requests reach the Worker.
 
 ## Notes / limits
 

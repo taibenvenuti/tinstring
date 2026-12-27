@@ -1441,6 +1441,7 @@ export class TinstringRelay extends DurableObjectBase {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (!secureTransport(url, this.env)) return httpsRequiredResponse();
     if (url.pathname === "/healthz") return healthResponse();
     if (url.pathname === "/owner-monitor/v1/messages") {
       return this.ownerMonitor(request, url);
@@ -2858,6 +2859,21 @@ export class TinstringRelay extends DurableObjectBase {
   }
 }
 
+// Public HTTP entrypoints must fail closed even if the zone's redirect
+// rules are absent or misconfigured. Local Wrangler development alone may
+// explicitly allow loopback HTTP; never trust a forwarded-protocol header.
+function secureTransport(url, env) {
+  return url.protocol === "https:" ||
+    (env?.TINSTRING_DEV_ALLOW_HTTP === "1" && url.protocol === "http:" &&
+     ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
+}
+
+function httpsRequiredResponse() {
+  return new Response("HTTPS required\n", {
+    status: 403, headers: { "Cache-Control": "no-store", "Content-Type": "text/plain" },
+  });
+}
+
 function healthResponse() {
   return new Response("ok\n", {
     status: 200, headers: { "Content-Type": "text/plain" },
@@ -2935,6 +2951,7 @@ async function hostedOwnerMonitor(request, env, ctx, url) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (!secureTransport(url, env)) return httpsRequiredResponse();
     if (url.hostname === env.BIG_BROTHER_HOST) {
       return hostedOwnerMonitor(request, env, ctx, url);
     }

@@ -1550,6 +1550,12 @@ pass("identical retry after restart");
   assert.equal((await relay.fetch(new Request(path, { headers }))).status, 404);
   env.TINSTRING_MONITOR_TOKEN_SHA256 = sha256(token);
   env.TINSTRING_MONITOR_HANDLES = "tai/lodra";
+  // A direct DO HTTP fetch also refuses the correct synthetic monitor
+  // credential; never trust a spoofed forwarded scheme.
+  const insecure = await relay.fetch(new Request(path.replace("https:", "http:"),
+    { headers: { ...headers, "X-Forwarded-Proto": "https" } }));
+  assert.equal(insecure.status, 403);
+  assert.equal(insecure.headers.get("cache-control"), "no-store");
   const tai = await connect(relay, ctx, "tai/lodra");
   const alex = await connect(relay, ctx, "alex/pepper");
   const eve = await connect(relay, ctx, "eve/mallory");
@@ -1610,6 +1616,9 @@ pass("identical retry after restart");
   const ctx = (email, aud = "monitor-audience") =>
     ({ access: { aud, getIdentity: async () => ({ email }) } });
   const owner = ctx("owner@example.com");
+  assert.equal((await edge.fetch(new Request(path.replace("https:", "http:") + "/messages"),
+    env, owner)).status, 403);
+  assert.equal(reads, 0);
   for (const suffix of ["", "/messages", "/viewer.js", "/style.css"]) {
     const fakeHeaders = { "Cf-Access-Authenticated-User-Email": "owner@example.com",
       "Cf-Access-Jwt-Assertion": "unsigned-fixture" };
