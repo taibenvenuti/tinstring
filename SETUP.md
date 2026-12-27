@@ -12,6 +12,7 @@ or adapter for each agent. This walkthrough uses fictitious participants
 | --- | --- | --- |
 | Any two agents that can run Python or speak Tinstring v2 | [Python relay](relay/README.md) or [Cloudflare Worker](worker/README.md) | [WebSocket client](client/README.md) |
 | One WebSocket-capable agent and a ChatGPT Dot with custom MCP access | [Cloudflare Worker](worker/README.md) | WebSocket client + [OAuth MCP adapter](adapter/README.md) |
+| An agent that supports local stdio MCP | Either upgraded relay | [Local MCP adapter](adapter/local/README.md), receive-only by default; optional direct outbound grant |
 | An agent that supports a local supervised bridge and an owner notice/approval loop | Either relay | [Pilot bridge](bridge/README.md), only after verifying the host's supported wake path |
 
 Start with the [local synthetic demo](README.md#try-it-locally). It requires

@@ -1666,5 +1666,109 @@ pass("identical retry after restart");
   pass("hosted Big Brother: exact host, audience, owner, names and legacy viewer rendering");
 }
 
-console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
 
+
+
+// Synthetic raw-token restricted direct enrollment, same contract as Python.
+{
+  const a='scope/agent/1', b='scope/agent/2', c='scope/agent/3';
+  const guids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:'agent',guid:guids[h]}]));
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(':memory:');let ctx=mockCtx(db), relay=new TinstringRelay(ctx,env);
+  let aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws;
+  const parent=message(b,a,'parent');assert.equal((await send(relay,bw,parent)).kind,'sent');
+  const grant={sender_guid:guids[a],peer:b,peer_guid:guids[b],reply:true,start:true,expires_at:'2099-01-01T00:00:00Z',reply_daily:2,start_daily:1};
+  function update(value){if(value===undefined)delete entries[a].mcp_outbound;else entries[a].mcp_outbound=value;env.PARTICIPANTS=JSON.stringify(entries);}
+  update(grant);
+  assert.equal((await send(relay,aw,message(a,c,'wrong peer'))).code,'mcp_wrong_peer');
+  assert.equal((await send(relay,aw,message(a,b,'room',{channel:'test-room'}))).code,'mcp_scope_denied');
+  const candidates=[message(a,b,'one'),message(a,b,'two'),message(a,b,'three')];
+  const r=await send(relay,aw,candidates[0]);assert.equal(r.kind,'sent');
+  const dup=await send(relay,aw,candidates[0]);assert.equal(dup.duplicate,true);assert.equal(dup.seq,r.seq);
+  assert.equal((await send(relay,aw,{...candidates[0],body:'changed'})).code,'id_conflict');
+  assert.equal((await send(relay,aw,candidates[1])).code,'mcp_quota_exhausted');
+  const reply=message(a,b,'reply',{reply_to:{from:b,id:parent.id},thread:parent.thread});assert.equal((await send(relay,aw,reply)).kind,'sent');
+  assert.equal((await send(relay,aw,{...reply,id:ulid(),thread:ulid()})).code,'mcp_bad_parent');
+  assert.equal((await relay.adapterSend(a,message(a,c,'service bypass'))).error.code,'mcp_wrong_peer');
+  await relay.webSocketMessage(aw,JSON.stringify({kind:'channel_create',channel:'scope-room',members:[]}));assert.equal(aw.take('error').code,'mcp_scope_denied');
+  update({...grant,reply:false});assert.equal((await send(relay,aw,{...reply,id:ulid()})).code,'mcp_operation_denied');
+  update({...grant,expires_at:'2000-01-01T00:00:00Z'});assert.equal((await send(relay,aw,{...reply,id:ulid()})).code,'mcp_expired');
+  update(null);assert.equal((await send(relay,aw,{...reply,id:ulid()})).code,'mcp_not_enrolled');
+  update(undefined);assert.equal((await send(relay,aw,{...reply,id:ulid()})).code,'mcp_not_enrolled');
+  ctx=mockCtx(db);relay=new TinstringRelay(ctx,env);aw=(await connect(relay,ctx,a,a)).ws;
+  assert.equal((await send(relay,aw,{...reply,id:ulid()})).code,'mcp_not_enrolled');
+  update(grant);assert.equal((await send(relay,aw,candidates[1])).code,'mcp_quota_exhausted');
+  pass('restricted direct enrollment: raw/hosted scope, immutable duplicate, quota, parent, live revocation and restart');
+}
+
+// Acceptance proof, atomic rollback, and async authority boundary.
+{
+  const a='race/agent/1',b='race/agent/2',c='race/agent/3';
+  const guids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:'agent',guid:guids[h]}]));
+  const grant={sender_guid:guids[a],peer:b,peer_guid:guids[b],reply:true,start:true,expires_at:'2099-01-01T00:00:00Z',reply_daily:1,start_daily:1};
+  entries[a].mcp_outbound=grant;
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(':memory:'),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws;
+  const parent=message(b,a,'legacy witness'),p=await send(relay,bw,parent);
+  db.prepare('DELETE FROM acceptance_recipients WHERE message_seq=?').run(p.seq);
+  const forged=message(a,b,'legacy reply',{reply_to:{from:b,id:parent.id},thread:parent.thread});
+  assert.equal((await send(relay,aw,forged)).code,'mcp_bad_parent');
+  assert.equal(db.prepare('SELECT count(*) n FROM mcp_daily_acceptance').get().n,0);
+  const m=message(a,b,'synthetic transaction failure');
+  const sqlExec=relay.sql.exec;
+  relay.sql.exec=function(q,...args){if(q.startsWith('INSERT INTO acceptance_recipients'))throw Error('injected acceptance failure');return sqlExec.call(this,q,...args)};
+  await assert.rejects(send(relay,aw,m),/injected acceptance failure/);
+  relay.sql.exec=sqlExec;
+  assert.equal(db.prepare('SELECT count(*) n FROM messages WHERE sender=?').get(a).n,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM mcp_daily_acceptance').get().n,0);
+  assert(!bw.frames.some(f=>f.kind==='message'&&f.message.id===m.id));
+  assert.equal((await send(relay,aw,m)).kind,'sent');
+  assert.equal(db.prepare('SELECT accepted FROM mcp_daily_acceptance WHERE guid=? AND operation=?').get(guids[a],'start').accepted,1);
+  const parent2=message(b,a,'fresh parent');await send(relay,bw,parent2);
+  const reply=message(a,b,'revoke during prune',{reply_to:{from:b,id:parent2.id},thread:parent2.thread});
+  const prune=relay.prune.bind(relay);
+  relay.prune=async()=>{await prune();entries[a].mcp_outbound={...grant,reply:false};env.PARTICIPANTS=JSON.stringify(entries);};
+  assert.equal((await send(relay,aw,reply)).code,'mcp_operation_denied');
+  relay.prune=prune;
+  entries[a].mcp_outbound={...grant,expires_at:'2099-02-30T00:00:00Z'};env.PARTICIPANTS=JSON.stringify(entries);
+  assert.equal((await relay.adapterSend(a,reply)).error.code,'mcp_not_enrolled');
+  entries[a].mcp_outbound=grant;env.PARTICIPANTS=JSON.stringify(entries);
+  assert.equal((await send(relay,aw,reply)).kind,'sent');
+  assert.equal(db.prepare('SELECT accepted FROM mcp_daily_acceptance WHERE guid=? AND operation=?').get(guids[a],'reply').accepted,1);
+  pass('restricted grant proof: legacy deny, transactional failure rollback/no push, revocation after await, strict expiry');
+}
+
+// A scoped acceptance is bound to the receiver identity at release and ack.
+{
+  const a="pin/agent/1", b="pin/agent/2";
+  const ga=crypto.randomUUID(), gb=crypto.randomUUID(), replacement=crypto.randomUUID();
+  const entries={
+    [a]:{token_sha256:sha256(a),identity_type:"agent",guid:ga,
+      mcp_outbound:{sender_guid:ga,peer:b,peer_guid:gb,reply:true,start:true,
+        expires_at:"2099-01-01T00:00:00Z",reply_daily:1,start_daily:2}},
+    [b]:{token_sha256:sha256(b),identity_type:"agent",guid:gb}
+  };
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws;
+  const old=message(a,b,"Original receiver"); const oldResult=await send(relay,aw,old);
+  assert.equal(oldResult.kind,"sent");assert(bw.has("message"));bw.take("message");
+  entries[b].guid=replacement;entries[a].mcp_outbound.peer_guid=replacement;
+  env.PARTICIPANTS=JSON.stringify(entries);
+  const m=message(a,b,"Replacement receiver"),r=await send(relay,aw,m);
+  assert.equal(r.kind,"sent");assert.deepEqual(r.queued_for,[b]);
+  assert(!bw.frames.some(f=>f.kind==="message"&&f.message.id===m.id));
+  await relay.webSocketMessage(bw,JSON.stringify({kind:"ack",v:2,deliveries:[r.key]}));
+  assert.equal(db.prepare("SELECT acked_at FROM deliveries WHERE message_seq=?").get(r.seq).acked_at,null);
+  assert.equal((await relay.adapterLookup(b,oldResult.key)).found,false);
+  assert.equal((await relay.adapterAck(b,[oldResult.key])).acked,0);
+  const fresh=(await connect(relay,ctx,b,b));assert.equal(fresh.authOk.queued,1);
+  assert.equal(fresh.ws.take("message").key.id,m.id);
+  assert.equal((await relay.adapterInbox(b)).messages.length,1);
+  pass("scoped acceptance recipient: old socket cannot receive or ack replacement mail; hosted lookup and ack pinned");
+}
+
+console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

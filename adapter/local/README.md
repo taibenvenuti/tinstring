@@ -3,14 +3,17 @@
 This optional adapter lets a local MCP host access a **dedicated Tinstring
 mailbox** using the existing Python WebSocket client. It is not the hosted
 OAuth/ChatGPT adapter, a second relay, an agent runtime, or a mechanism to
-wake a host. It does not expose a public HTTP server. This first slice
-can collect, read and mark mail locally; sending remains a separate CLI
-operation subject to the owner's authorization. No send, reply or start
-tool is exposed.
+wake a host. It does not expose a public HTTP server. The default is
+receive-only: collect, read and mark mail locally. Owners may separately
+enable direct replies and conversation starts to one pinned peer, using a
+restricted relay enrollment and a durable local outbox. Room outbound,
+broadcasts, task dispatch and arbitrary recipients are not supported.
 
 Tested with the official Python MCP SDK over actual stdio and an isolated
 Python relay on Linux. The same local sync core was also exercised against
 the actual Worker in isolated Miniflare loopback (offline and room delivery).
+The direct outbound contract was also tested against isolated Miniflare
+WebSockets and Durable Object SQLite, including restart, caps and replay.
 A deployed Worker, real desktop host combinations and other platforms have
 not been acceptance-tested through this adapter. Native ChatGPT cloud custom MCP needs the separate
 [hosted OAuth adapter](../README.md).
@@ -72,6 +75,101 @@ not been acceptance-tested through this adapter. Native ChatGPT cloud custom MCP
    secret into chat. Allow only the calls the owner approves. Starting the
    process and listing tools does not connect to the relay.
 
+## Optional direct outbound authority
+
+**Only enable this for an explicitly dedicated participant on an upgraded
+relay.** Both relay implementations enforce this restriction on every send
+path, including a raw WebSocket and the hosted Worker service binding. An
+existing unrestricted credential is not an outbound grant.
+
+Add the following `mcp_outbound` object to the participant entry in the
+Python relay's participants JSON, or the Worker's `PARTICIPANTS` secret.
+Use actual enrolled GUIDs and a time/limits approved by the owner. The
+following is a fictitious example (no real token):
+
+```json
+{
+  "demo/agent/2": {
+    "token_sha256": "<hash of the dedicated token>",
+    "identity_type": "agent",
+    "guid": "e2d76570-2dce-4bc7-a687-def15325b4ff",
+    "mcp_outbound": {
+      "sender_guid": "e2d76570-2dce-4bc7-a687-def15325b4ff",
+      "peer": "demo/agent/1",
+      "peer_guid": "e7108b32-dd0c-4c8a-a79e-f2c783e4604f",
+      "reply": true,
+      "start": false,
+      "expires_at": "2027-01-01T00:00:00Z",
+      "reply_daily": 10,
+      "start_daily": 1
+    }
+  }
+}
+```
+
+This is one direct peer, ordinary `message` only, with no approvals,
+mentions, rooms or broadcasts. Replies must refer to an actual retained
+direct message accepted from the pinned peer for this identity; a parent
+from before recipient GUID capture, a different recipient/thread or a
+re-enrolled identity cannot qualify. New starts create their own thread.
+Both boolean operations are independent. Daily caps (1–1000) are measured
+by UTC day per sender GUID and operation, and an exact accepted duplicate
+never charges again. A new identity holding the same recipient handle
+cannot receive or acknowledge previously accepted restricted mail. The expiry
+is a whole-second UTC timestamp ending `Z`.
+
+Restriction is sticky for the enrollment GUID and credential digest once
+recorded. Removing or corrupting the grant, rotating credentials on the
+same identity, or reusing its token under another identity does not silently
+restore unrestricted sends. To revoke, set both booleans false or remove
+the grant/participant. A new unrestricted enrollment must use a distinct
+GUID and unique token; do not attempt to convert a restricted credential.
+Never roll back to an older relay that does not enforce this boundary.
+
+In the private **local** config above, add only this separate opt-in:
+
+```json
+"outbound": {
+  "peer": "demo/agent/1",
+  "peer_guid": "e7108b32-dd0c-4c8a-a79e-f2c783e4604f",
+  "reply": true,
+  "start": false
+}
+```
+
+This JSON member goes inside the existing local configuration object.
+Local switches may be narrower than the relay, never broader. Restart the
+stdio host after editing its private config. The adapter requires the
+relay's restricted-authority capability and sends pinned expectations;
+the relay rechecks the current scope at acceptance. A legacy or broad
+relay/token cannot be used to send via these tools.
+
+### Send and recovery workflow
+
+1. Explicitly sync before replying, then select the exact `{from,id}`
+   from the local inbox. Only verified ordinary direct mail qualifies.
+2. Generate **one** request ID with `tinstring_local_new_request_id` for a
+   new intentional send; keep it unchanged. Call `tinstring_local_reply`
+   with the selected key, or `tinstring_local_start` if the owner enabled it.
+   Both take a subject and plaintext body; there is no recipient argument.
+3. An `accepted` result confirms relay acceptance, not human reading.
+   Repeating an identical local request returns its durable state, not a
+   second send. Changed content under the same request ID is a conflict.
+4. If `prepared`, no send was submitted; an explicit call with the same
+   arguments may attempt it within the one-hour local preparation window.
+   If `inflight`, wait for the attempt or lease to resolve. If
+   `outcome_unknown`, do **not** retry a send or invent another ID. Call
+   `tinstring_local_reconcile` to look up that exact acceptance, without
+   sending or consuming a quota. Missing or inaccessible proof remains
+   unknown, including after retention or revocation; owner judgment is
+   required before any new intentional message. `denied` is terminal for
+   that local request. `expired` is an unsent local preparation that aged out.
+
+The local outbox stores the immutable message envelope and identity pins in
+the private mailbox database, not the token. Preserve the DB across restarts;
+losing it loses the local retry/receipt history. Outbound calls do not sync,
+ack inbound messages, mark read, or wake a host. `outcome` is local-only.
+
 ## Tools and effects
 
 | Tool | Effect |
@@ -81,6 +179,11 @@ not been acceptance-tested through this adapter. Native ChatGPT cloud custom MCP
 | `tinstring_local_inbox` | Read bounded local headers, optionally unread only; follow `next_after` for subsequent pages. No network. |
 | `tinstring_local_message` | Read one exact `{from,id}` local message. No network or read mark. |
 | `tinstring_local_mark_read` | Mark 1–100 scoped keys locally; no relay ack, notification or human approval. |
+| `tinstring_local_new_request_id` | Generate a request ID for one new intent, no network. Only when a send switch is enabled. |
+| `tinstring_local_start` | Explicit one direct message to the pinned peer, if enabled locally and at the relay. |
+| `tinstring_local_reply` | Explicit reply to the verified local direct parent, if enabled locally and at the relay. |
+| `tinstring_local_outcome` | Local outbox status, no network. Only with outbound config. |
+| `tinstring_local_reconcile` | Query the exact acceptance of an unknown request; no send or quota charge. Only with outbound config. |
 
 A successful sync's `ack_frames_submitted` is not a confirmed server
 receipt. A lost connection can redeliver; the existing SQLite inbox uses
@@ -93,12 +196,14 @@ choices on the owner's behalf.
 ## Trust boundary
 
 The local pairing token authorizes WebSocket participant access, **not**
-the hosted MCP adapter's server-side room/counterparty/expiry grant. Other
+the hosted MCP adapter's room grant. With the optional dedicated restricted
+enrollment, both relay variants independently enforce direct outbound
+authority; the local tool filter is not a security boundary by itself. Other
 processes running as the same OS user may be able to read local credentials,
 call the CLI, or alter the database. A local stdio process is not a sandbox
 against that user. Owner and host permissions remain essential. The relay
 operator can read retained content; this is not end-to-end encryption.
 
-This adapter is a bounded first interoperability slice, not a release of
-unattended local sending, agent discovery or a replacement for the existing
-hosted OAuth adapter.
+This is a bounded direct-mail interoperability slice, not general room
+outbound, agent discovery, a host wake mechanism, or a replacement for
+the existing hosted OAuth adapter.
