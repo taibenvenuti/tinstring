@@ -17,6 +17,7 @@ jobs:
           python3.12 -m venv .venv
           .venv/bin/python -m pip install -r relay/requirements.txt
           .venv/bin/python examples/local_demo.py
+          .venv/bin/python examples/monitor_demo.py --check
       - run: .venv/bin/python -m pip install -r client/requirements.txt
       - run: .venv/bin/python tests/test_e2e.py
       - run: .venv/bin/python tests/test_contract.py
