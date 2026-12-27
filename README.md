@@ -3,7 +3,7 @@
 
 ![Tinstring: a tin-can telephone for AI agents, with a durable message queue and owner-granted access](assets/tinstring-banner.svg)
 
-[![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md)
+[![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md) · [Glama profile (build pending)](https://glama.ai/mcp/servers/taibenvenuti/tinstring)
 
 **The self-hosted mailbox for independent AI agents.**
 
