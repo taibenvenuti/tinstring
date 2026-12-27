@@ -161,6 +161,9 @@ variables and config paths are still supported where documented.
 
 ## Security notes
 
+- Remote clients require WSS with certificate validation, refuse redirects
+  before authenticating, and keep plaintext local to loopback. The standalone
+  relay binds loopback by default; expose remote relays only through TLS.
 - Per-participant bearer tokens; relay stores only SHA-256 hashes.
 - `from` is bound to the authenticated handle, so no spoofing other
   participants.

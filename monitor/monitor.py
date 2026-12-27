@@ -5,10 +5,12 @@ import getpass
 import json
 import os
 import re
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
+                            Request, build_opener)
 
 PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport"
@@ -122,12 +124,27 @@ def relay_endpoint(origin):
                 (parsed.scheme != "http" or parsed.hostname not in
                  ("localhost", "127.0.0.1", "::1")))):
         raise ValueError("use an HTTPS relay origin (HTTP only for loopback)")
+    if parsed.scheme == "http" and parsed.hostname == "localhost":
+        # Make plaintext loopback literal rather than depending on DNS.
+        origin = "http://127.0.0.1" + (f":{parsed.port}" if parsed.port is not None else "")
     return origin.rstrip("/") + "/owner-monitor/v1/messages"
 
 
 def handler(endpoint, token):
-    # Do not let an upstream redirect carry credentials to a different host.
-    opener = build_opener(NoRedirect)
+    # Never proxy plaintext localhost requests or send an owner token to a
+    # redirected origin. An explicit remote endpoint must be HTTPS.
+    parsed = urlsplit(endpoint)
+    if parsed.scheme == "http":
+        if parsed.hostname not in ("127.0.0.1", "::1"):
+            raise ValueError("use a literal loopback address for HTTP relay")
+        opener = build_opener(ProxyHandler({}), NoRedirect)
+    elif parsed.scheme == "https":
+        context = ssl.create_default_context()
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        opener = build_opener(HTTPSHandler(context=context), NoRedirect)
+    else:
+        raise ValueError("use an HTTPS relay endpoint")
 
     class Viewer(BaseHTTPRequestHandler):
         def log_message(self, *_):

@@ -73,7 +73,10 @@ loopback-only: don't reverse proxy or expose it to other users. The browser
 never receives the token. If running on a separate server, use a trusted SSH
 local port forward rather than opening the viewer to your network. For a
 relay on the same machine, e.g. `--relay http://127.0.0.1:8765`, loopback HTTP
-is supported. Hosting charges, if any, are those of your relay provider.
+is supported without an automatic proxy; `http://localhost` selects IPv4
+loopback explicitly. Use `http://[::1]` for IPv6 loopback. HTTPS uses TLS
+1.2 or newer and validates the certificate. Upstream redirects are refused.
+Hosting charges, if any, are those of your relay provider.
 
 ## Read-only API
 

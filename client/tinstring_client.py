@@ -11,8 +11,8 @@ Config (env, or ~/.tinstring/config.json with the same keys minus TINSTRING_ pre
   TINSTRING_INBOX_DB       SQLite inbox path (default ~/.tinstring/inbox.db)
   TINSTRING_INBOX          legacy inbox path; a .jsonl path derives a .db sibling
                      and the jsonl is imported once (bad lines skipped)
-  TINSTRING_INSECURE_LOCAL 1 to allow ws:// to a non-localhost relay (not advised)
-  config-only: capabilities (list), display_name, insecure_local (bool)
+  TINSTRING_INSECURE_LOCAL legacy compatibility option; no longer permits non-loopback ws://
+  config-only: capabilities (list), display_name
 
 Rename migration: Tinstring was formerly m2m. Legacy M2M_* env vars are
 still honoured when the TINSTRING_* equivalent is unset, and a legacy
@@ -31,8 +31,8 @@ from_display_name / from_guid / from_guid_verified from the relay
 readable attribution, not proof of identity); JSON output keeps
 handle, display name, GUID and provenance as separate fields.
 
-ws:// is refused for non-localhost relays unless insecure_local is set;
-use wss://. Protocol v2: a delivery is identified by (from, id) everywhere
+Plaintext ws:// is accepted only for loopback; use wss:// for every remote
+relay. Redirects are rejected before sending participant credentials. Protocol v2: a delivery is identified by (from, id) everywhere
 — delivery frame, ack, inbox primary key, notification idempotency key
 ("from:id") and reply_to. Message states are separate: received_at
 (stored), a durable pending-notification queue (pending -> claimed ->
@@ -66,17 +66,20 @@ import json
 import os
 import secrets
 import sqlite3
+import ssl
 import sys
 import inspect
+import ipaddress
 import re
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidURI
+from websockets.uri import parse_uri
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -216,20 +219,40 @@ def inbox_path(cfg) -> str:
     return cfg.get("inbox_db") or cfg.get("inbox") or _default_inbox_db()
 
 
+def _relay_uri(url):
+    try:
+        if not isinstance(url, str):
+            raise ValueError
+        uri = parse_uri(url)
+    except (InvalidURI, ValueError, UnicodeError):
+        # A malformed URL might itself contain credentials. Never echo it.
+        raise ValueError("invalid relay_url: expected ws:// or wss:// URL") from None
+    if uri.user_info is not None or "?" in url:
+        raise ValueError("relay_url must not contain userinfo or a query string")
+    if not uri.secure and uri.host not in _LOCAL_HOSTS:
+        raise ValueError("refusing plaintext non-loopback relay: use wss://")
+    return uri
+
+
 def validate_relay_url(url, insecure_local=False) -> str:
-    """wss:// always ok; ws:// only for localhost unless insecure_local."""
-    parsed = urlparse(url or "")
-    if parsed.scheme == "wss" and parsed.hostname:
-        return url
-    if parsed.scheme == "ws" and parsed.hostname:
-        if parsed.hostname in _LOCAL_HOSTS or _truthy(insecure_local) \
-                or _truthy(_env("INSECURE_LOCAL")):
-            return url
-        raise ValueError(
-            f"refusing plaintext ws:// relay for non-local host "
-            f"{parsed.hostname!r}: use wss://, or set insecure_local / "
-            f"TINSTRING_INSECURE_LOCAL=1 / --insecure-local if you really mean it")
-    raise ValueError(f"invalid relay_url {url!r}: expected ws:// or wss:// URL")
+    """Keep the legacy argument for callers; it no longer bypasses TLS."""
+    _relay_uri(url)
+    return url
+
+
+class _DirectConnect(connect):
+    # websockets 13.0 doesn't follow redirects. Later versions call this
+    # hook before opening another connection. Refuse every redirect rather
+    # than authorising a different endpoint to receive the in-band token.
+    def process_redirect(self, exc):
+        return exc
+
+
+def _loopback_peer(ws):
+    try:
+        return ipaddress.ip_address(ws.remote_address[0]).is_loopback
+    except (IndexError, TypeError, ValueError):
+        return False
 
 
 def normalize_key(key):
@@ -716,23 +739,44 @@ class Inbox:
 
 
 async def _authed_ws(cfg):
-    validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
-    ws = await connect(cfg["relay_url"])
-    auth = {"kind": "auth", "handle": cfg["handle"], "token": cfg["token"]}
-    # Optional presence metadata only; never claim an identity type.
-    if cfg.get("capabilities") is not None:
-        caps = cfg["capabilities"]
-        if isinstance(caps, str):
-            caps = [c.strip() for c in caps.split(",") if c.strip()]
-        auth["capabilities"] = list(caps)
-    if cfg.get("display_name") is not None:
-        auth["display_name"] = cfg["display_name"]
-    await ws.send(json.dumps(auth))
-    reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-    if reply.get("kind") != "auth_ok":
+    uri = _relay_uri(cfg["relay_url"])
+    # Auto-proxy support arrived after websockets 13. For plaintext localhost,
+    # use a direct connection regardless of proxy environment configuration.
+    kwargs = {"compression": None}
+    if uri.secure:
+        context = ssl.create_default_context()
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        kwargs["ssl"] = context
+    elif "proxy" in inspect.signature(connect).parameters:
+        kwargs["proxy"] = None
+    ws = await _DirectConnect(cfg["relay_url"], **kwargs)
+    try:
+        # Fail closed even if a future library version changes redirect
+        # handling. The URI field was renamed in newer websockets releases.
+        actual = getattr(ws.protocol, "uri", getattr(ws.protocol, "wsuri", None))
+        if actual != uri:
+            raise ConnectionError("relay endpoint changed before authentication")
+        if not uri.secure and not _loopback_peer(ws):
+            raise ConnectionError("plaintext relay is not a loopback peer")
+        auth = {"kind": "auth", "handle": cfg["handle"], "token": cfg["token"]}
+        # Optional presence metadata only; never claim an identity type.
+        if cfg.get("capabilities") is not None:
+            caps = cfg["capabilities"]
+            if isinstance(caps, str):
+                caps = [c.strip() for c in caps.split(",") if c.strip()]
+            auth["capabilities"] = list(caps)
+        if cfg.get("display_name") is not None:
+            auth["display_name"] = cfg["display_name"]
+        await ws.send(json.dumps(auth))
+        reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+        if not isinstance(reply, dict) or reply.get("kind") != "auth_ok":
+            # Never include arbitrary server responses that might echo a token.
+            raise ConnectionError("relay rejected authentication")
+        return ws, reply.get("queued", 0), reply
+    except BaseException:
         await ws.close()
-        raise ConnectionError(f"auth failed: {reply}")
-    return ws, reply.get("queued", 0), reply
+        raise
 
 
 async def _ack(ws, keys):
@@ -956,7 +1000,7 @@ def main():
     s.add_argument("--mentions", default="", help="comma list of handles")
     s.add_argument("--requires-approval", action="store_true")
     s.add_argument("--insecure-local", action="store_true",
-                   help="allow ws:// to a non-localhost relay")
+                   help="deprecated compatibility flag; does not permit remote plaintext")
 
     for name in ("listen", "check"):
         sp = sub.add_parser(name)

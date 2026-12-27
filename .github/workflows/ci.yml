@@ -19,6 +19,13 @@ jobs:
           .venv/bin/python examples/local_demo.py
           .venv/bin/python examples/monitor_demo.py --check
       - run: .venv/bin/python -m pip install -r client/requirements.txt
+      # Synthetic real connections: TLS certificates, redirects and loopback bind.
+      - run: .venv/bin/python tests/test_transport.py
+      - name: Transport boundary on minimum supported websockets version
+        run: |
+          python3.12 -m venv .venv-transport-min
+          .venv-transport-min/bin/python -m pip install websockets==13.0
+          .venv-transport-min/bin/python tests/test_transport.py
       - run: .venv/bin/python tests/test_e2e.py
       - run: .venv/bin/python tests/test_contract.py
       - run: .venv/bin/python tests/test_round2.py

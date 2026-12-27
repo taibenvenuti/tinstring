@@ -6,7 +6,7 @@ One dependency: websockets. Storage: SQLite. See ../SPEC.md for the protocol.
 
 Config (env; legacy M2M_* names from before the rename — formerly
 m2m — are still honoured when the TINSTRING_* equivalent is unset):
-  TINSTRING_HOST         bind host            (default 0.0.0.0)
+  TINSTRING_HOST         bind host            (default 127.0.0.1)
   TINSTRING_PORT         bind port            (default 8765)
   TINSTRING_DB           sqlite path          (default ./tinstring-relay.db;
                          a lone legacy ./m2m-relay.db is still used)
@@ -2673,10 +2673,14 @@ async def main():
     relay = Relay(participants, store)
     store.prune(relay.retention_days, relay.pending_ttl_days,
                 relay.tombstone_days)
-    host = env_get("HOST", "0.0.0.0")
+    host = env_get("HOST", "127.0.0.1")
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        print("Warning: this is a plaintext relay listener; expose it only "
+              "behind a trusted TLS proxy or private transport boundary.",
+              file=sys.stderr, flush=True)
     port = int(env_get("PORT", "8765"))
     async with serve(relay.handle, host, port, max_size=1048576,
-                     process_request=relay.process_request):
+                     compression=None, process_request=relay.process_request):
         print(f"Tinstring relay listening on {host}:{port} "
               f"({len(participants.current)} participants)", flush=True)
         while True:
