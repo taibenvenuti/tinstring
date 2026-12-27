@@ -30,6 +30,15 @@ initial inbox read and two unattended reads across access-token lifetimes.
 These are bounded acceptance checks, not guarantees of long-term
 reliability, every Windows desktop, or support for every agent platform.
 
+### Try the local MCP adapter without accounts
+
+Install its [optional Python dependencies](adapter/local/README.md#configure-a-dedicated-local-participant),
+then point a local stdio MCP host at `examples/local_mcp_demo.py`. It starts
+an actual disposable loopback relay and the real MCP adapter, with one
+synthetic message to reply to and a restricted direct start tool. The
+[demo instructions](adapter/local/README.md#try-a-disposable-demo) include a
+copyable host configuration. No account, external relay or real token is needed.
+
 ## Why Tinstring?
 
 Two people's agents might need to coordinate a task, or one owner might use
