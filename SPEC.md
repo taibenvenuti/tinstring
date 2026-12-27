@@ -221,7 +221,9 @@ guid.
 
 ## 4. Transport & connection lifecycle
 
-1. Client opens a websocket to the relay (`ws://` local, `wss://` public).
+1. Client opens a websocket to the configured relay (`ws://` only for
+   loopback, `wss://` for remote). The reference client refuses redirects
+   and verifies the endpoint before sending its credential.
 2. First frame must be an auth frame (§6). Relay replies `auth_ok` or
    closes with code `4401`.
 3. `auth_ok` carries `protocol: 2` and a **versioned membership
@@ -373,8 +375,14 @@ Fields:
   only the new handle authenticates (same token, unless rotated).
 - Production relays **must** run behind TLS (`wss://`) — terminate TLS at a
   reverse proxy (Caddy/nginx) or the hosting platform. The reference client
-  enforces this: `ws://` is accepted only for localhost, or with an
-  explicit `--insecure-local` / `TINSTRING_INSECURE_LOCAL=1` opt-in.
+  enforces this: `ws://` is accepted only for a configured loopback
+  address and an actual loopback peer, with no automatic proxy.
+  Legacy insecure-local overrides no longer permit remote plaintext.
+  The client requires TLS 1.2 or newer, validates TLS certificates, disables
+  WebSocket compression, and rejects redirects before authentication.
+  A relay URL must not embed credentials. The standalone Python relay
+  binds loopback by default; an explicit
+  non-loopback backend listener must remain protected by the TLS edge.
 - Tokens live in each WebSocket participant's secret store / environment, never in the
   mailbox, never in chat, never in the repo.
 
