@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1040" height="288" viewBox="0 0 1040 288" role="img" aria-labelledby="title description">
   <title id="title">Tinstring</title>
-  <desc id="description">A teal string sweeps from the base of the left copper tin can up into the opening of the right one, beside a queued message. Send now, receive when ready.</desc>
+  <desc id="description">A teal string sweeps from the opening of the inverted left copper tin can up into the opening of the right one, beside a queued message. Send now, receive when ready.</desc>
   <defs>
     <linearGradient id="can" x1="0" x2="1" y1="0" y2="0">
       <stop stop-color="#9E5E3F"/>
@@ -21,6 +21,15 @@
       <ellipse cx="0" cy="48" rx="39" ry="14" fill="none" stroke="#F0B98A" stroke-width="2"/>
       <circle cx="0" cy="61" r="3" fill="#664537"/>
     </g>
+    <g id="phone-inverted">
+      <path d="M-39-55H39V48c0 12-17 21-39 21s-39-9-39-21z" fill="url(#can)" stroke="#F0B98A" stroke-width="1.5"/>
+      <ellipse cx="0" cy="-55" rx="39" ry="14" fill="#E9B58A" stroke="#F6CDAA" stroke-width="2"/>
+      <ellipse cx="0" cy="-55" rx="31" ry="9" fill="#674738" stroke="#AB795B" stroke-width="2"/>
+      <path d="M-38-27C-16-16 16-16 38-27M-38-9C-16 2 16 2 38-9M-38 9C-16 20 16 20 38 9M-38 27C-16 38 16 38 38 27M-38 45C-16 56 16 56 38 45" fill="none" stroke="#81543E" stroke-width="1.6" opacity=".65"/>
+      <path d="M-31-39V44" stroke="#FFDBB8" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+      <ellipse cx="0" cy="48" rx="39" ry="14" fill="#D9A47C" stroke="#F0B98A" stroke-width="2"/>
+      <ellipse cx="0" cy="48" rx="31" ry="9" fill="#C3906B" stroke="#DDB087" stroke-width="1.5"/>
+    </g>
   </defs>
   <rect x="1" y="1" width="1038" height="286" rx="22" fill="#121E27" stroke="#40515B" stroke-width="2"/>
   <rect x="562" y="25" width="453" height="238" rx="16" fill="url(#panel)" stroke="#31444B"/>
@@ -40,12 +49,12 @@
     <circle cx="401" cy="232" r="4" fill="#7BCCC0"/>
     <text x="416" y="236" fill="#C5DED9">MIT</text>
   </g>
-  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(658 128) rotate(18) scale(.8)"/>
+  <use href="#phone-inverted" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone-inverted" transform="translate(658 128) rotate(198) scale(.8)"/>
   <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
-  <!-- The cord follows the owner's sketch from the left base to the right mouth. -->
-  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+  <!-- The cord follows the owner's sketch from the inverted left mouth to the right mouth. -->
+  <path d="M644.40 169.85C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
         stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
-  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+  <path d="M644.40 169.85C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
         stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
   <g transform="translate(714 90)">
     <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
