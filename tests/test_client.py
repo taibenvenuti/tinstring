@@ -19,6 +19,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "client"))
@@ -93,23 +95,29 @@ def main():
         calls.append(key)
         return next(outcomes)
 
-    assert box.dispatch_notifications(adapter,
-                                      retry_base_seconds=0.05) == 0
-    st = box.state({"from": "tai/lodra", "id": mq["id"]})
-    assert st["notify_state"] == "pending" and st["notified_at"] is None
-    assert st["notify_last_outcome"] == "queued", st
-    # backoff: immediate redispatch does not call the adapter again
-    assert box.dispatch_notifications(adapter,
-                                      retry_base_seconds=0.05) == 0
-    assert len(calls) == 1
-    time.sleep(0.08)
-    assert box.dispatch_notifications(adapter,
-                                      retry_base_seconds=0.05) == 1
-    st = box.state({"from": "tai/lodra", "id": mq["id"]})
-    assert st["notify_state"] == "notified"
-    assert st["notify_last_outcome"] == "confirmed"
-    assert calls == [f"tai/lodra:{mq['id']}"] * 2  # same idempotency key
-    assert box.dispatch_notifications(adapter) == 0  # no second notice
+    # Drive the actual persisted retry deadline with a controlled wall clock.
+    # With a real 50 ms delay, scheduler/I/O latency between assertions can
+    # legitimately make the next dispatch due before the "immediate" check.
+    now = [1000.0]
+    clock = SimpleNamespace(time=lambda: now[0])
+    with patch.object(tinstring_client, "time", clock):
+        assert box.dispatch_notifications(adapter, retry_base_seconds=5) == 0
+        st = box.state({"from": "tai/lodra", "id": mq["id"]})
+        assert st["notify_state"] == "pending" and st["notified_at"] is None
+        assert st["notify_last_outcome"] == "queued", st
+        assert st["notify_next_at"] == 1005.0
+        # Redispatch just before the persisted deadline must not call again.
+        now[0] = 1004.999
+        assert box.dispatch_notifications(adapter, retry_base_seconds=5) == 0
+        assert len(calls) == 1
+        # The exact deadline is eligible, without sleeping or tolerance.
+        now[0] = 1005.0
+        assert box.dispatch_notifications(adapter, retry_base_seconds=5) == 1
+        st = box.state({"from": "tai/lodra", "id": mq["id"]})
+        assert st["notify_state"] == "notified"
+        assert st["notify_last_outcome"] == "confirmed"
+        assert calls == [f"tai/lodra:{mq['id']}"] * 2  # same idempotency key
+        assert box.dispatch_notifications(adapter) == 0  # no second notice
     print("PASS queued outcome not notified; backoff; confirmed once")
 
     # failed / unrecognised outcomes also stay pending
