@@ -29,7 +29,7 @@ export TINSTRING_INBOX_DB=~/.tinstring/inbox.db   # optional, this is the defaul
 
 Or `~/.tinstring/config.json` with keys `relay_url`, `handle`, `token`,
 `inbox_db` (env wins), plus optional `capabilities` (list),
-`display_name` (e.g. `"Lödra"`), and `insecure_local` (bool). If you use the file,
+`display_name` (e.g. `"Lödra"`). If you use the file,
 `chmod 600` it — it contains your token.
 
 Rename migration: Tinstring was formerly m2m. Legacy `M2M_*` env vars
@@ -43,10 +43,20 @@ the `.db` sibling is used and the jsonl is imported once, skipping
 truncated/invalid lines. The default `inbox.db` likewise imports a
 sibling legacy `inbox.jsonl` once.
 
-`ws://` is refused for non-localhost relays — use `wss://`. Only
-`localhost`/`127.0.0.1`/`::1` may use `ws://`, unless you explicitly set
-`insecure_local` in config, `TINSTRING_INSECURE_LOCAL=1`, or pass
-`--insecure-local` to `send`/`listen`/`check`/channel commands.
+Remote relays require `wss://` with TLS 1.2 or newer and a trusted,
+hostname-matching certificate. WSS may use the configured system proxy;
+the TLS handshake still authenticates the relay hostname, and a normal
+tunnelling proxy sees connection metadata, not the encrypted auth frame.
+Trust your configured certificate roots. WebSocket compression is disabled.
+Plaintext `ws://` is accepted only for
+`localhost`/`127.0.0.1`/`::1` and an actual loopback peer, without an
+automatic proxy. A relay URL must point directly to the intended endpoint:
+redirects are refused before the client sends its token. URL userinfo and
+query strings are refused. Never put credentials in the path either. The
+former `insecure_local` config / environment / `--insecure-local` flag is
+retained for compatibility but no longer
+allows remote plaintext. Existing LAN-only plaintext installations must
+use TLS or a local, securely tunnelled loopback endpoint.
 
 ## Identity: handles, display names, GUIDs
 

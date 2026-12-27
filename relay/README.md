@@ -25,7 +25,7 @@ TINSTRING_HOST=127.0.0.1 python relay.py
 For PowerShell, use `Copy-Item participants.example.json participants.json`,
 protect it with your user-only file permissions, set
 `$env:TINSTRING_HOST = "127.0.0.1"`, then run `python relay.py`.
-The relay defaults to port 8765. Check
+The standalone relay defaults to `127.0.0.1:8765`. Check
 `http://127.0.0.1:8765/healthz` (expect `ok`). Keep separate client
 profiles and SQLite inbox files for each participant. Use
 [the setup guide](../SETUP.md) for a first room exchange.
@@ -77,7 +77,10 @@ is still used instead of starting an empty `./tinstring-relay.db`.
 
 **TLS is mandatory in public.** Tokens and message bodies must not cross
 the internet in plaintext. Terminate TLS in front of the relay and give
-clients a `wss://` URL.
+clients a `wss://` URL pointing directly to the intended endpoint. The
+standalone listener binds loopback by default. Non-loopback binds are
+explicit and must remain behind the TLS proxy or private transport boundary;
+never expose the plaintext backend directly.
 
 - **VPS + Caddy (simplest):** run the relay on `127.0.0.1:8765`, then
   Caddy gets you automatic HTTPS + websocket proxying in two lines:
@@ -89,7 +92,10 @@ clients a `wss://` URL.
   Clients connect to `wss://relay.example.com`.
 - **Docker / Fly.io:** `docker build -t tinstring-relay .` — mount a volume for
   `participants.json` + the SQLite db (see comments in the Dockerfile).
-  Fly terminates TLS for you; set `TINSTRING_PORT` to Fly's internal port.
+  The container explicitly binds its internal interface; publish its host
+  port on loopback (`-p 127.0.0.1:8765:8765`) or use a private network
+  reachable only by the TLS proxy. Fly terminates TLS for you; set
+  `TINSTRING_PORT` to Fly's internal port.
 - **[Cloudflare Worker relay](../worker/README.md):** implemented with
   Durable Object SQLite and WebSocket hibernation. WebSocket clients use
   the same protocol; native ChatGPT MCP requires this variant's service
