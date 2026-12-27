@@ -48,6 +48,9 @@ jobs:
           python3.12 -m venv .venv-local-mcp
           .venv-local-mcp/bin/python -m pip install -r adapter/local/requirements.txt
           .venv-local-mcp/bin/python tests/test_local_mcp.py
+          .venv-local-mcp/bin/python tests/test_recipient_pin.py
+          .venv-local-mcp/bin/python tests/test_restricted_direct.py
+          .venv-local-mcp/bin/python tests/test_local_mcp_outbound.py
 
   worker:
     runs-on: ubuntu-latest
@@ -73,3 +76,4 @@ jobs:
       # stub, no secrets), and the relay harness. Dependencies are
       # installed with npm ci from the committed package-lock.json.
       - run: cd adapter && npm test
+      - run: node tests/worker_direct_runtime.mjs

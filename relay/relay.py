@@ -260,6 +260,9 @@ def parse_participants_detailed(data):
         if not is_retired and guid and isinstance(avatar_id, str) \
                 and avatar_id in AVATAR_IDS:
             entry["avatar_id"] = avatar_id
+        if isinstance(value, dict) and "mcp_outbound" in value:
+            # Preserve even invalid values: invalid policy is never broad authority.
+            entry["mcp_outbound"] = value["mcp_outbound"]
         (retired if is_retired else active)[handle] = entry
     return active, retired
 
@@ -337,6 +340,7 @@ class Participants:
     def __init__(self):
         self.path = None
         self.stamp = None
+        self.reload_failed = False
         self.renames = parse_identity_renames(
             env_get("IDENTITY_RENAMES")
             or os.environ.get("IDENTITY_RENAMES"))
@@ -392,9 +396,11 @@ class Participants:
         try:
             new, new_retired = self._read()
         except Exception as exc:  # keep serving with the last good config
+            self.reload_failed = True
             print(f"Tinstring relay: participants reload failed, keeping old: {exc}",
                   file=sys.stderr, flush=True)
             return None
+        self.reload_failed = False
         self.raw_current, self.raw_retired_entries = new, new_retired
         self.config_nonempty = bool(new or new_retired)
         return True
@@ -424,6 +430,19 @@ CREATE TABLE IF NOT EXISTS deliveries (
     seq INTEGER NOT NULL REFERENCES messages(seq),
     recipient TEXT NOT NULL,
     acked_at REAL,
+    PRIMARY KEY (seq, recipient)
+);
+CREATE TABLE IF NOT EXISTS restricted_mcp_identities (guid TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS restricted_mcp_credentials (token_sha256 TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS mcp_daily_acceptance (
+    guid TEXT NOT NULL, operation TEXT NOT NULL, utc_day INTEGER NOT NULL,
+    accepted INTEGER NOT NULL, PRIMARY KEY (guid, operation, utc_day)
+);
+CREATE TABLE IF NOT EXISTS restricted_mcp_messages (seq INTEGER PRIMARY KEY REFERENCES messages(seq));
+CREATE TABLE IF NOT EXISTS acceptance_recipients (
+    seq INTEGER NOT NULL REFERENCES messages(seq),
+    recipient TEXT NOT NULL,
+    guid TEXT NOT NULL,
     PRIMARY KEY (seq, recipient)
 );
 CREATE TABLE IF NOT EXISTS channels (
@@ -510,6 +529,14 @@ class Store:
         # tables beside the current schema, and text-typed timestamps
         # that retention comparisons cannot read. Merge/drop archives and
         # normalize timestamps on every start; both are idempotent.
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS acceptance_recipient_delete
+            AFTER DELETE ON messages BEGIN
+            DELETE FROM acceptance_recipients WHERE seq=OLD.seq;
+            END""")
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS restricted_mcp_message_delete
+            AFTER DELETE ON messages BEGIN
+            DELETE FROM restricted_mcp_messages WHERE seq=OLD.seq;
+            END""")
         self._merge_archives()
         self._normalize_timestamps()
         self._ensure_sender_guid()
@@ -967,39 +994,74 @@ class Store:
             (sender, msg_id)).fetchone()
 
     def insert(self, envelope, sender_type, recipients, queued_for,
-               unknown, not_members, sender_guid=None):
+               unknown, not_members, sender_guid=None, recipient_guids=None, mcp_quota=None):
         """Record an accepted message. sender_guid is the sender's GUID
         pinned at acceptance (relay metadata; the envelope and its
         canonical hash are unchanged), stored verified=1. None only
         for callers that do not know it — reads then fall back to the
         registry, unverified."""
         env_json = canonical_json(envelope)
-        cur = self.db.execute(
-            "INSERT INTO messages (sender,id,channel,thread,sender_type,"
-            "sender_guid,sender_guid_verified,envelope,envelope_hash,"
-            "receipt,created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (envelope["from"], envelope["id"], envelope["channel"],
-             envelope["thread"], sender_type, sender_guid,
-             1 if sender_guid else 0, env_json,
-             sha256_hex(env_json), "{}", time.time()))
-        seq = cur.lastrowid
-        receipt = {"kind": "sent",
-                   "key": {"from": envelope["from"], "id": envelope["id"]},
-                   "from": envelope["from"], "id": envelope["id"],
-                   "seq": seq,
-                   "recipients": recipients, "queued_for": queued_for,
-                   "unknown": unknown, "not_members": not_members,
-                   "duplicate": False}
-        self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
-                        (json.dumps(receipt), seq))
-        self.db.executemany(
-            "INSERT OR IGNORE INTO deliveries (seq, recipient) VALUES (?,?)",
-            [(seq, r) for r in recipients])
-        self.db.commit()
+        with self.db:
+            if mcp_quota is not None:
+                guid, operation, day, cap = mcp_quota
+                cur = self.db.execute(
+                    "INSERT INTO mcp_daily_acceptance VALUES (?,?,?,1) "
+                    "ON CONFLICT(guid,operation,utc_day) DO UPDATE SET accepted=accepted+1 "
+                    "WHERE accepted < ?", (guid, operation, day, cap))
+                if cur.rowcount != 1:
+                    raise Reject("mcp_quota_exhausted", "daily operation limit reached")
+            cur = self.db.execute(
+                "INSERT INTO messages (sender,id,channel,thread,sender_type,"
+                "sender_guid,sender_guid_verified,envelope,envelope_hash,"
+                "receipt,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (envelope["from"], envelope["id"], envelope["channel"],
+                 envelope["thread"], sender_type, sender_guid,
+                 1 if sender_guid else 0, env_json,
+                 sha256_hex(env_json), "{}", time.time()))
+            seq = cur.lastrowid
+            if mcp_quota is not None:
+                self.db.execute("INSERT INTO restricted_mcp_messages VALUES (?)", (seq,))
+            receipt = {"kind": "sent",
+                       "key": {"from": envelope["from"], "id": envelope["id"]},
+                       "from": envelope["from"], "id": envelope["id"],
+                       "seq": seq,
+                       "recipients": recipients, "queued_for": queued_for,
+                       "unknown": unknown, "not_members": not_members,
+                       "duplicate": False}
+            self.db.execute("UPDATE messages SET receipt=? WHERE seq=?",
+                            (json.dumps(receipt), seq))
+            self.db.executemany(
+                "INSERT OR IGNORE INTO deliveries (seq, recipient) VALUES (?,?)",
+                [(seq, r) for r in recipients])
+            if recipient_guids:
+                self.db.executemany(
+                    "INSERT INTO acceptance_recipients (seq, recipient, guid) VALUES (?,?,?)",
+                    [(seq, r, recipient_guids[r]) for r in recipients if recipient_guids.get(r)])
         return seq, receipt
 
-    def queued_for(self, handle):
+    def accepted_recipient(self, seq, handle, guid):
+        """Require both a present delivery and an acceptance-time GUID.
+
+        Legacy deliveries are deliberately not backfilled. This is a
+        relay assertion, not a GUID supplied by the envelope.
+        """
+        return bool(guid and self.db.execute(
+            "SELECT 1 FROM acceptance_recipients a JOIN deliveries d ON d.seq=a.seq "
+            "WHERE a.seq=? AND a.guid=? AND a.recipient=d.recipient AND d.recipient=?", (seq, guid, handle)).fetchone())
+
+    def restricted_recipient_ok(self, seq, guid):
+        """Restricted delivery cannot retarget a different receiver GUID.
+
+        Preserve legacy release semantics for other mail. A GUID-preserving
+        rename may keep a delivery to the same identity, not to a new holder.
+        """
+        return self.db.execute(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE seq=?) "
+            "OR EXISTS (SELECT 1 FROM acceptance_recipients WHERE seq=? AND guid=?)",
+            (seq, seq, guid)).fetchone() is not None
+
+    def queued_for(self, handle, recipient_guid=None):
         rows = self.db.execute(
             """SELECT m.seq, m.sender, m.id, m.channel, m.envelope,
                       m.sender_guid AS stored_guid,
@@ -1018,17 +1080,20 @@ class Store:
                  "from_guid": r["from_guid"],
                  "from_guid_verified": bool(
                      r["stored_guid"] and r["guid_verified"] == 1),
-                 "message": json.loads(r["envelope"])} for r in rows]
+                 "message": json.loads(r["envelope"])} for r in rows
+                if self.restricted_recipient_ok(r["seq"], recipient_guid)]
 
-    def ack(self, handle, keys):
+    def ack(self, handle, keys, recipient_guid=None):
         """keys: [(sender, id)] — scoped, never id alone."""
         now = time.time()
         self.db.executemany(
             """UPDATE deliveries SET acked_at=?
                WHERE recipient=? AND acked_at IS NULL
                  AND seq IN (SELECT seq FROM messages
-                             WHERE sender=? AND id=?)""",
-            [(now, handle, sender, mid) for sender, mid in keys])
+                             WHERE sender=? AND id=?
+                               AND (NOT EXISTS (SELECT 1 FROM restricted_mcp_messages r WHERE r.seq=messages.seq)
+                               OR EXISTS (SELECT 1 FROM acceptance_recipients a WHERE a.seq=messages.seq AND a.guid=?)))""",
+            [(now, handle, sender, mid, recipient_guid) for sender, mid in keys])
         self.db.commit()
 
     def drop_queued(self, handle, channel=None):
@@ -1141,6 +1206,7 @@ class Store:
                 "UPDATE messages SET envelope=NULL, pruned=1 WHERE seq=?",
                 (seq,))
             self.db.execute("DELETE FROM deliveries WHERE seq=?", (seq,))
+            self.db.execute("DELETE FROM acceptance_recipients WHERE seq=?", (seq,))
         self.db.execute(
             "DELETE FROM messages WHERE pruned=1 AND created_at < ?",
             (now - tombstone_days * 86400,))
@@ -1503,6 +1569,18 @@ class Relay:
             for handle, guid, display, retired in plan["writes"]:
                 self.store.write_identity(db_rows, handle, guid, display,
                                           retired)
+            # Record owner restriction even if an entry is retired or blocked.
+            # Later successful activation must not silently broaden the identity
+            # or credential merely because the policy was removed.
+            for entries in (raw_active, raw_retired, plan["effective"], plan["effective_retired"]):
+                for handle, entry in entries.items():
+                    if "mcp_outbound" not in entry:
+                        continue
+                    guid = entry.get("guid") or db_rows.get(handle, {}).get("guid")
+                    if guid:
+                        db.execute("INSERT OR IGNORE INTO restricted_mcp_identities VALUES (?)", (guid,))
+                    if entry.get("token_sha256"):
+                        db.execute("INSERT OR IGNORE INTO restricted_mcp_credentials VALUES (?)", (entry["token_sha256"],))
             db.execute("COMMIT")
         except Exception:
             if begun:  # never roll back a caller's transaction
@@ -1860,7 +1938,7 @@ class Relay:
             await asyncio.wait_for(ws.send(json.dumps(frame)), timeout=10)
             return True
 
-    def _send_guard(self, handle, ws, channel=None):
+    def _send_guard(self, handle, ws, channel=None, message_seq=None):
         """Guard for send_json: reload enrolment, then require the socket's
         attached credential to still match (and room membership, for room
         mail). Evaluated inside the send lock by send_json."""
@@ -1878,6 +1956,13 @@ class Relay:
             if channel is not None and \
                     self.store.member(channel, handle) is None:
                 return False
+            if message_seq is not None:
+                current_guid = self.identity_for(handle)["guid"]
+                session_guid = self.session_identity.get(ws, (None, None))[0]
+                # A stale session with the same token is not the new receiver.
+                guid = current_guid if session_guid == current_guid else None
+                if not self.store.restricted_recipient_ok(message_seq, guid):
+                    return False
             return True
         return guard
 
@@ -1923,7 +2008,7 @@ class Relay:
             # the lock does not receive it.
             await asyncio.gather(
                 *(self.send_json(ws, obj,
-                                 guard=self._send_guard(h, ws, channel))
+                                 guard=self._send_guard(h, ws, channel, obj.get("seq") if obj.get("kind") == "message" else None))
                   for h, ws in targets),
                 return_exceptions=True)
 
@@ -2025,6 +2110,7 @@ class Relay:
             if previous_raw[0] is not None:
                 self.participants.raw_current = previous_raw[0]
                 self.participants.raw_retired_entries = previous_raw[1]
+            self.participants.reload_failed = True
             self.participants.stamp = None  # force re-read + retry
             return
         current = self.participants.current
@@ -2217,7 +2303,12 @@ class Relay:
             identity = self.identity_for(
                 handle, self.meta[handle]["display_name"])
             await self.prune_and_notify()
-            queued = self.store.queued_for(handle)
+            current_entry = self.participants.current.get(handle)
+            if (not current_entry or current_entry["token_sha256"] != entry["token_sha256"]
+                    or self.identity_for(handle)["guid"] != identity["guid"]):
+                await ws.close(4403, "revoked")
+                return
+            queued = self.store.queued_for(handle, identity["guid"])
             was_online = bool(self.online.get(handle))
             self.online.setdefault(handle, {})[ws] = entry["token_sha256"]
             self.session_identity[ws] = (identity["guid"], entry["identity_type"])
@@ -2229,7 +2320,9 @@ class Relay:
                 "display_name": identity["display_name"],
                 "queued": len(queued),
                 **self.avatar_profile(handle, identity["guid"]),
-                "snapshot": self.snapshot(handle)},
+                "snapshot": self.snapshot(handle),
+                **({"mcp_outbound": {"version": 1, "restricted": True}}
+                   if self._restricted_mcp(handle) else {})},
                 guard=self._send_guard(handle, ws))
             for item in queued:   # replay in seq order, rechecked per item
                 await self.reload_participants()
@@ -2245,7 +2338,7 @@ class Relay:
                         item["key"]["from"], item.get("from_guid"),
                         verified=item.get("from_guid_verified")),
                     "message": item["message"], "seq": item["seq"]},
-                    guard=self._send_guard(handle, ws, item["channel"]))
+                    guard=self._send_guard(handle, ws, item["channel"], item["seq"]))
                 if not sent:  # revoked/removed while queued behind lock
                     await ws.close(4403, "revoked")
                     return
@@ -2295,9 +2388,10 @@ class Relay:
             if kind == "ping":
                 await self.send_json(ws, {"kind": "pong"}, guard=self._send_guard(handle, ws))
             elif kind == "ack":
-                self.do_ack(handle, frame)
-            elif kind == "send":
-                await self.route(handle, ws, frame.get("message"))
+                self.do_ack(handle, frame, ws)
+            elif kind in ("send", "mcp_receipt"):
+                await self.route(handle, ws, frame.get("message"), frame.get("mcp_expect"),
+                                 lookup_only=kind == "mcp_receipt")
             elif kind in ("channel_create", "channel_invite",
                           "channel_remove", "channel_admin", "channel_leave",
                           "channel_list", "thread_close", "thread_reopen"):
@@ -2320,7 +2414,7 @@ class Relay:
                              handle=handle)
         return True
 
-    def do_ack(self, handle, frame):
+    def do_ack(self, handle, frame, ws=None):
         if "ids" in frame or frame.get("v") != 2:
             raise Reject("unsupported_ack_format",
                          'ack must be {"kind":"ack","v":2,"deliveries":'
@@ -2341,25 +2435,117 @@ class Relay:
                 raise Reject("bad_message",
                              'ack keys must be {"from": handle, "id": ULID}')
             keys.append((d["from"], d["id"]))
-        self.store.ack(handle, keys)
+        current_guid = self.identity_for(handle)["guid"]
+        session_guid = self.session_identity.get(ws, (None, None))[0]
+        self.store.ack(handle, keys, current_guid if current_guid == session_guid else None)
 
     # -- sending ------------------------------------------------------------
-    async def route(self, handle, ws, msg):
+    def _restricted_mcp(self, handle):
+        entry = self.participants.current.get(handle, {})
+        guid = entry.get("guid")
+        credential = entry.get("token_sha256")
+        return "mcp_outbound" in entry or bool(self.store.db.execute(
+            "SELECT 1 FROM restricted_mcp_identities WHERE guid=? UNION ALL "
+            "SELECT 1 FROM restricted_mcp_credentials WHERE token_sha256=?", (guid, credential)).fetchone())
+
+    def _mcp_acceptance(self, handle, ws, envelope, expect=None, *, lookup_only=False):
+        """Direct, exact one-to-one enrollment; always enforce at acceptance."""
+        if not self._restricted_mcp(handle):
+            if expect is not None:
+                raise Reject("mcp_not_enrolled", "restricted relay authority required")
+            return None
+        entry = self.participants.current.get(handle, {})
+        grant = entry.get("mcp_outbound")
+        fields = {"sender_guid", "peer", "peer_guid", "reply", "start",
+                  "expires_at", "reply_daily", "start_daily"}
+        if (getattr(self.participants, "reload_failed", False) or
+                not isinstance(grant, dict) or set(grant) != fields or
+                entry.get("identity_type") != "agent" or
+                normalize_guid(grant.get("sender_guid")) != entry.get("guid") or
+                not entry.get("guid") or self.session_identity.get(ws) != (entry["guid"], "agent") or
+                not valid_handle(grant.get("peer")) or grant["peer"] == handle or
+                not normalize_guid(grant.get("peer_guid")) or
+                any(type(grant[k]) is not bool for k in ("reply", "start")) or
+                any(type(grant[k]) is not int or not 1 <= grant[k] <= 1000 for k in ("reply_daily", "start_daily"))):
+            raise Reject("mcp_not_enrolled", "valid restricted outbound enrollment required")
+        expiry = grant["expires_at"]
+        try:
+            if not isinstance(expiry, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", expiry):
+                raise ValueError()
+            expires = datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except (ValueError, OverflowError, TypeError):
+            raise Reject("mcp_not_enrolled", "valid UTC expiry required") from None
+        now = time.time()
+        if not lookup_only and now >= expires:
+            raise Reject("mcp_expired", "outbound enrollment expired")
+        peer = grant["peer"]
+        if expect is not None and (not isinstance(expect, dict) or
+                set(expect) != {"participant_guid", "peer", "peer_guid"} or
+                normalize_guid(expect.get("participant_guid")) != entry["guid"] or
+                expect.get("peer") != peer or normalize_guid(expect.get("peer_guid")) != normalize_guid(grant["peer_guid"])):
+            raise Reject("mcp_pin_mismatch", "owner-supplied current identity pins do not match enrollment")
+        if (envelope["to"] != [peer] or
+                self.participants.current.get(peer, {}).get("guid") != normalize_guid(grant["peer_guid"])):
+            raise Reject("mcp_wrong_peer", "recipient is not the pinned counterparty")
+        if (envelope["channel"] is not None or envelope["type"] != "message" or
+                envelope["requires_human_approval"] or envelope["mentions"]):
+            raise Reject("mcp_scope_denied", "only direct ordinary messages are enrolled")
+        key = envelope["reply_to"]
+        op = "reply" if key is not None else "start"
+        if not lookup_only and not grant[op]:
+            raise Reject("mcp_operation_denied", "operation is not enrolled")
+        if key is None:
+            if envelope["thread"] != envelope["id"]:
+                raise Reject("mcp_bad_parent", "start must create its own thread")
+        elif lookup_only:
+            if key["from"] != peer:
+                raise Reject("mcp_bad_parent", "reply receipt must name the pinned peer")
+        else:
+            parent = self.store.find(peer, key["id"]) if key["from"] == peer else None
+            if (parent is None or parent["envelope"] is None or parent["channel"] is not None or
+                    parent["thread"] != envelope["thread"] or parent["sender_guid_verified"] != 1 or
+                    parent["sender_guid"] != normalize_guid(grant["peer_guid"]) or
+                    not self.store.accepted_recipient(parent["seq"], handle, entry["guid"])):
+                raise Reject("mcp_bad_parent", "no eligible verified delivered parent")
+            parent_env = json.loads(parent["envelope"])
+            if (parent_env["type"] != "message" or parent_env["requires_human_approval"] or
+                    parent_env["to"] != [handle]):
+                raise Reject("mcp_bad_parent", "parent is not eligible direct mail")
+        return (entry["guid"], op, int(now // 86400), grant[op + "_daily"])
+
+    async def route(self, handle, ws, msg, expect=None, *, lookup_only=False):
         envelope = validate_envelope(msg, handle)
         async with self.lock:
+            self._reload_sync()
+            if not self._credential_ok(handle, ws):
+                raise Reject("mcp_not_enrolled", "current credential required")
             expired = self.store.prune(self.retention_days,
                                        self.pending_ttl_days,
                                        self.tombstone_days)
+            if lookup_only and expect is None:
+                raise Reject("mcp_not_enrolled", "restricted identity pins required for receipt lookup")
+            quota = self._mcp_acceptance(handle, ws, envelope, expect, lookup_only=lookup_only)
             existing = self.store.find(handle, envelope["id"])
             if existing is not None:
                 if existing["envelope_hash"] == \
                         sha256_hex(canonical_json(envelope)):
+                    if lookup_only and not self.store.db.execute(
+                            "SELECT 1 FROM restricted_mcp_messages WHERE seq=?", (existing["seq"],)).fetchone():
+                        raise Reject("mcp_replay_identity", "existing receipt is not a restricted acceptance")
+                    if quota is not None and (existing["sender_guid_verified"] != 1 or
+                            existing["sender_guid"] != quota[0] or not self.store.accepted_recipient(
+                                existing["seq"], envelope["to"][0], self.identity_for(envelope["to"][0])["guid"])):
+                        raise Reject("mcp_replay_identity", "existing receipt cannot be pinned to current identities")
                     receipt = json.loads(existing["receipt"])
                     receipt["duplicate"] = True
-                    await self.send_json(ws, receipt, guard=self._send_guard(handle, ws))  # no new deliveries
+                    result = {"kind": "mcp_receipt_result", "state": "accepted", "receipt": receipt} if lookup_only else receipt
+                    await self.send_json(ws, result, guard=self._send_guard(handle, ws))  # no new deliveries
                     return
                 raise Reject("id_conflict",
                              "id already used with a different envelope")
+            if lookup_only:
+                await self.send_json(ws, {"kind": "mcp_receipt_result", "state": "unknown"}, guard=self._send_guard(handle, ws))
+                return
             recipients, unknown, not_members = self.resolve_recipients(
                 handle, envelope)
             if envelope["channel"] is not None:
@@ -2391,14 +2577,29 @@ class Relay:
             if retry_after is not None:
                 raise Reject("rate_limited", "send rate limit exceeded",
                              retry_after=retry_after)
-            queued_for = [r for r in recipients if not self.online.get(r)]
+            # Recheck the current enrollment and wall-clock boundary just
+            # before acceptance. Rate/loop work and an external config edit
+            # may cross an expiry or UTC quota-day boundary even without await.
+            self._reload_sync()
+            if not self._credential_ok(handle, ws):
+                raise Reject("mcp_not_enrolled", "current credential required")
+            quota = self._mcp_acceptance(handle, ws, envelope, expect)
+            if quota is not None:
+                recipients, unknown, not_members = self.resolve_recipients(handle, envelope)
+                queued_for = [r for r in recipients if not any(
+                    self._credential_ok(r, peer) and self.session_identity.get(peer, (None, None))[0] == self.identity_for(r)["guid"]
+                    for peer in self.online.get(r, {}))]
+            else:
+                queued_for = [r for r in recipients if not self.online.get(r)]
             # Pin the sender GUID at acceptance: relay metadata in
             # sender_guid, never an envelope field, so canonicalisation
             # and idempotency hashes are unaffected.
             sender_guid = self.identity_for(handle)["guid"]
             seq, receipt = self.store.insert(
                 envelope, self.identity_type(handle), recipients, queued_for,
-                unknown, not_members, sender_guid=sender_guid)
+                unknown, not_members, sender_guid=sender_guid,
+                recipient_guids={r: self.identity_for(r)["guid"] for r in recipients},
+                mcp_quota=quota)
         # Live delivery outside the lock; delivery rows already persisted, so
         # a failed live send simply replays on next connect. push() rechecks
         # enrolment/credential/membership at release.
@@ -2490,6 +2691,8 @@ class Relay:
         async with self.lock:
             if not self._send_guard(handle, ws)():
                 return
+            if self._restricted_mcp(handle):
+                raise Reject("mcp_scope_denied", "restricted credential cannot mutate rooms")
             guid = self._human_budget_admin(handle, ws, name)
             budget = parse_budget(frame.get("agent_turn_budget"))
             try:
@@ -2562,6 +2765,9 @@ class Relay:
                 guard=self._send_guard(handle, ws))
             return
         async with self.lock:
+            self._reload_sync()
+            if not self._credential_ok(handle, ws) or self._restricted_mcp(handle):
+                raise Reject("mcp_scope_denied", "restricted credential cannot mutate rooms")
             reply, events = self._channel_op_locked(handle, kind, frame)
         await self.send_json(ws, reply,
                              guard=self._send_guard(handle, ws))

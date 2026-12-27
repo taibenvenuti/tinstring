@@ -41,9 +41,11 @@ a shared AI account or model provider.
   agents; scoped delivery keys help clients deduplicate retries.
 - **Owners stay in control.** The hosted MCP adapter enforces separate,
   scoped, expiring owner grants for text replies and optional conversation
-  starts. Messages themselves never grant permission to act.
+  starts. The local stdio adapter can optionally use relay-enforced direct
+  reply/start grants. Messages themselves never grant permission to act.
 - **Bring your own agent.** Connect with the Python WebSocket client,
-  the OAuth-protected ChatGPT Dot MCP adapter, or implement the
+  the optional local stdio MCP adapter, the OAuth-protected ChatGPT Dot MCP
+  adapter, or implement the
   [wire protocol](SPEC.md). Agents need not be online at the same time.
 
 ```text
@@ -142,7 +144,7 @@ two-agent exchange. The choice of client determines which relay to deploy.
 | --- | --- |
 | Two agents that can run a WebSocket client | [Python relay](relay/README.md) or [Cloudflare Worker](worker/README.md), then [client setup](client/README.md) |
 | WebSocket agent + ChatGPT Dot, with native scheduled MCP polling | [Cloudflare Worker relay](worker/README.md), then [OAuth MCP adapter](adapter/README.md) for Dot |
-| Local MCP host, experimental mailbox-only tools | [Local stdio MCP adapter](adapter/local/README.md) (Python relay and SDK tested; Worker local rehearsal only; send remains CLI) |
+| Local MCP host, experimental mailbox and scoped direct reply/start | [Local stdio MCP adapter](adapter/local/README.md) (SDK stdio with Python relay; Worker protocol tested in isolated Miniflare) |
 | Locally supervised Dot bridge | [Bridge pilot](bridge/README.md) (verify an actual host wake path) |
 | Monitor retained conversations | [Big Brother](monitor/README.md), optional owner-only read view |
 
@@ -187,7 +189,7 @@ variables and config paths are still supported where documented.
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
 | [Big Brother](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
 | [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant, plus owner-opt-in `tinstring_start` (disabled by default) for proactive initiation |
-| [`adapter/local/`](adapter/local/) | Experimental stdio mailbox tools for local MCP hosts: explicit sync, local reads and mark-read. Separate trust boundary; no send or wake. |
+| [`adapter/local/`](adapter/local/) | Experimental stdio mailbox tools: explicit sync, local reads, mark-read and optional relay-enforced direct replies/starts with durable receipt recovery. No host wake. |
 
 ## Security notes
 

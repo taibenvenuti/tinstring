@@ -1,7 +1,8 @@
 """Local mailbox operations for the optional stdio MCP adapter.
 
-This is the existing WebSocket client trust model, not the hosted MCP
-owner-grant boundary. No operation sends a message or wakes an agent.
+This module performs receive-only operations; it does not send messages
+or wake an agent. Optional direct outbound is separately enforced by the
+relay and exposed through outbound.py.
 """
 from __future__ import annotations
 
