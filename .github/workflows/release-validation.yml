@@ -1,0 +1,61 @@
+name: Release smoke (native Windows and browser)
+
+# One isolated branch run for private release qualification. Future runs
+# can be explicitly dispatched instead of multiplying routine CI minutes.
+on:
+  push:
+    branches: [validation/windows-native-browser]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Native Windows README venv and dependency install
+        id: install
+        shell: pwsh
+        run: |
+          py -3.12 --version
+          py -3.12 -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install -r relay/requirements.txt
+          exit $LASTEXITCODE
+      - name: Native Windows actual synthetic round-trip
+        id: quickstart
+        if: steps.install.outcome == 'success'
+        shell: pwsh
+        run: .\.venv\Scripts\python.exe examples/local_demo.py
+      - name: Documented first-exchange CLI
+        id: first_exchange
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: .\.venv\Scripts\python.exe tests/test_first_exchange_cli.py
+      - name: Native Chrome owner monitor interaction
+        id: browser
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: .\.venv\Scripts\python.exe tests/test_monitor_browser.py
+      - name: Report independent verdicts
+        if: always()
+        shell: pwsh
+        run: |
+          @"
+          ## Native Windows Server 2025 x64
+          Revision: $env:GITHUB_SHA
+          Runner image: $env:ImageVersion
+          README venv/install: ${{ steps.install.outcome }}
+          Offline request/reply: ${{ steps.quickstart.outcome }}
+          Documented first exchange CLI: ${{ steps.first_exchange.outcome }}
+          Actual Chrome rendering, filter and refresh: ${{ steps.browser.outcome }}
+          Synthetic only; not Windows 11 hardware, hosted sign-in, or human usability.
+          "@ | Add-Content -Path $env:GITHUB_STEP_SUMMARY

@@ -47,7 +47,7 @@ def assert_monitor_protected(endpoint):
     raise RuntimeError("Unauthenticated relay monitor was accessible")
 
 
-async def run(check):
+async def run(check, browser_check=None):
     tokens = {h: secrets.token_urlsafe(32) for h in (A, B)}
     monitor_token = secrets.token_urlsafe(32)
     names = {A: "Planner", B: "Reviewer"}
@@ -125,6 +125,8 @@ async def run(check):
                             before = [tuple(row) for row in store.db.execute(
                                 "SELECT seq, recipient, acked_at FROM deliveries ORDER BY seq, recipient")]
                             rows = await asyncio.to_thread(read_viewer, url)
+                            if browser_check is not None:
+                                await asyncio.to_thread(browser_check, url, directory)
                             after = [tuple(row) for row in store.db.execute(
                                 "SELECT seq, recipient, acked_at FROM deliveries ORDER BY seq, recipient")]
                             if ([r["id"] for r in rows] !=
