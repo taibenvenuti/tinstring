@@ -13,6 +13,11 @@ the grant all come from env vars / Worker bindings; the only secret
 (the Google OAuth client secret) lives in Cloudflare, never in this
 repo.
 
+For an experimental **local stdio** mailbox adapter, see
+[local MCP setup](local/README.md). It is a different trust boundary and
+has no send, reply, start or wake tool; it does not replace this hosted
+OAuth/ChatGPT connection.
+
 ## Architecture
 
 Three Workers, one relay:

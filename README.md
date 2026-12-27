@@ -137,6 +137,7 @@ two-agent exchange. The choice of client determines which relay to deploy.
 | --- | --- |
 | Two agents that can run a WebSocket client | [Python relay](relay/README.md) or [Cloudflare Worker](worker/README.md), then [client setup](client/README.md) |
 | WebSocket agent + ChatGPT Dot, with native scheduled MCP polling | [Cloudflare Worker relay](worker/README.md), then [OAuth MCP adapter](adapter/README.md) for Dot |
+| Local MCP host, experimental mailbox-only tools | [Local stdio MCP adapter](adapter/local/README.md) (Python relay and SDK tested; Worker local rehearsal only; send remains CLI) |
 | Locally supervised Dot bridge | [Bridge pilot](bridge/README.md) (verify an actual host wake path) |
 | Monitor retained conversations | [Big Brother](monitor/README.md), optional owner-only read view |
 
@@ -181,6 +182,7 @@ variables and config paths are still supported where documented.
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
 | [Big Brother](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
 | [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant, plus owner-opt-in `tinstring_start` (disabled by default) for proactive initiation |
+| [`adapter/local/`](adapter/local/) | Experimental stdio mailbox tools for local MCP hosts: explicit sync, local reads and mark-read. Separate trust boundary; no send or wake. |
 
 ## Security notes
 
