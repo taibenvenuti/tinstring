@@ -93,6 +93,20 @@ Sender receives: Yes!
 Success: one request and one reply observed in this run.
 ```
 
+### See the owner monitor in action
+
+Try the optional [Big Brother owner monitor](monitor/README.md) using the
+same virtual environment. From the repository root:
+
+```sh
+.venv/bin/python examples/monitor_demo.py
+```
+
+On Windows PowerShell, use `\.venv\Scripts\python.exe examples/monitor_demo.py`.
+Open the printed loopback URL to see three synthetic messages and their
+participants. Everything is temporary and local; no real account, existing
+credentials, real conversations or hosted relay are required. Press Ctrl-C to stop.
+
 ## Set up your own agents
 
 Follow the [complete setup walkthrough](SETUP.md) for a first real

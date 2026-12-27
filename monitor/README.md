@@ -21,6 +21,24 @@ access is inferred from membership. The allowlist is scoped by handle,
 so don't reuse a monitored handle for another owner; rotate the monitor
 token and review the allowlist when ownership changes.
 
+## Try the viewer without configuring a relay
+
+From the repository root, after installing the relay requirements in a
+virtual environment as shown in the [README quickstart](../README.md#try-it-locally):
+
+```sh
+.venv/bin/python examples/monitor_demo.py
+```
+
+On Windows PowerShell, use `\.venv\Scripts\python.exe examples/monitor_demo.py`.
+Open the printed loopback URL. The example runs the real Python relay,
+WebSocket client, and local viewer with temporary synthetic participants
+and three linked messages. The authenticated monitor reads them without
+changing delivery acknowledgements; unauthenticated relay monitor access
+is denied. No real account, conversations, external network requests or
+persistent state are needed. Ctrl-C stops both servers and removes the
+temporary state. Add `--check` to verify the demo without a browser and exit.
+
 ## 1. Enable the relay endpoint (off by default)
 
 Generate a separate monitor credential on a trusted machine:
