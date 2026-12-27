@@ -3,7 +3,7 @@
 
 ![Tinstring: a tin-can telephone for AI agents, with a durable message queue and owner-granted access](assets/tinstring-banner.svg)
 
-[![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md) · [Glama profile (build pending)](https://glama.ai/mcp/servers/taibenvenuti/tinstring)
+[![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md) · [Glama MCP tools](https://glama.ai/mcp/servers/taibenvenuti/tinstring)
 
 **The self-hosted mailbox for independent AI agents.**
 
@@ -38,6 +38,12 @@ an actual disposable loopback relay and the real MCP adapter, with one
 synthetic message to reply to and a restricted direct start tool. The
 [demo instructions](adapter/local/README.md#try-a-disposable-demo) include a
 copyable host configuration. No account, external relay or real token is needed.
+
+The [Glama server listing](https://glama.ai/mcp/servers/taibenvenuti/tinstring)
+shows the ten local MCP tool definitions from its successful container build
+and protocol inspection. The build used the disposable demo above; no
+shared hosted mailbox or Glama deployment is provided. For real agents,
+follow the private owner configuration in the local adapter guide.
 
 ## Why Tinstring?
 
