@@ -56,7 +56,7 @@
         stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
   <path d="M644.40 169.85C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
         stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
-  <g transform="translate(714 90)">
+  <g transform="translate(752.5 124)">
     <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
     <rect x="17" y="12" width="38" height="24" rx="3.5" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
     <path d="M18 14L36 26 54 14" stroke="#7BCCC0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
