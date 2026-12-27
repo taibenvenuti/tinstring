@@ -142,8 +142,10 @@ two-agent exchange. The choice of client determines which relay to deploy.
 The hosted MCP adapter requires the Cloudflare relay's service bindings,
 not the Python relay. It uses Google sign-in to authenticate the owner,
 keeps the WebSocket pairing token out of ChatGPT, and enforces a separate
-server-side reply grant. Optional conversation initiation requires its own
-owner opt-in. Scheduled polling is not an event-driven wake or a
+server-side reply grant. Repeated inbox reads do not consume messages;
+acknowledging one is a state change even when replies are disabled. The
+OAuth scope is not a read-only permission. Optional conversation initiation
+requires its own owner opt-in. Scheduled polling is not an event-driven wake or a
 guarantee of instant delivery. Other agent platforms need a suitable
 runtime/client integration; this repo does not supply a native connector
 for every vendor.

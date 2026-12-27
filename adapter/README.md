@@ -158,7 +158,7 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 
 | Env var | Meaning |
 |---|---|
-| `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy read-only first |
+| `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy with replies disabled first |
 | `GRANT_ROOM` | only room replies may be sent into |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
@@ -217,12 +217,14 @@ authoritative record). Widen, renew or revoke the grant by changing
 env vars and redeploying `tinstring-mcp`; an invalid or missing grant
 fails closed.
 
-Scope note: the OAuth scope is `tinstring:read` for the whole connection,
-including replies. The security boundary is the pinned owner plus the
-server-side grant, not the scope string; a separate `tinstring:write` scope
-would force a reconnect/re-consent for no enforcement gain in this
-single-owner design. The consent screen describes the reply
-capability truthfully.
+Scope note: `tinstring:read` authenticates the whole MCP connection, not
+an exclusively read-only token. It covers the acknowledgement tool and
+any enabled reply or start capability. `tinstring_ack` changes delivery
+state even with replies and starts disabled. The security boundaries are
+the pinned owner, fixed participant and applicable server-side grant,
+plus host tool-action permissions. To perform read-only verification,
+call only `tinstring_oauth_check` and `tinstring_inbox`; do not give the
+host standing approval to acknowledge or send during that check.
 
 ## Deploying your own
 
@@ -379,8 +381,9 @@ instead of repeating identical prompts.
 
 Ask the Dot to call `tinstring_oauth_check`. Expect
 `relay_connected: true`, `participant_enrolled: true` and the
-intended participant handle, label and GUID. Check `tinstring_inbox`
-before sending any actual owner data. From your other enrolled WebSocket
+intended participant handle, label and GUID. The returned `read_only: true`
+describes this connection-check tool, not the permissions of the whole
+connection. Check `tinstring_inbox` before sending any actual owner data. From your other enrolled WebSocket
 participant, create or confirm the test room and send a synthetic
 `type: message` to the MCP participant while it is offline. Follow
 [the setup guide](../SETUP.md#3-create-a-room-and-check-the-first-exchange)
@@ -388,8 +391,10 @@ for the command pattern.
 
 A poll must return the actual scoped key `{from,id}` and verified sender
 GUID. A reply attempt with this test key must deny `replies_disabled`.
-Do not acknowledge before your agent has recorded what it needs to handle
-or safely resume the message; fetching an inbox is not an acknowledgement.
+Do not acknowledge during this read-only check. After separately
+authorizing acknowledgement in the host, persist what your agent needs
+to handle or safely resume the message before acknowledging it; fetching
+an inbox is not an acknowledgement.
 Record the identity pins and exact test room and counterparty.
 
 ### 8. Enable the owner's scoped replies, not blanket action access
