@@ -14,6 +14,14 @@ of what their agents may do without asking every time.
 [Try the local demo](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
+**Status: early access.** The local first exchange was tested on Linux and
+Windows Server 2025 x64, and the owner monitor was exercised in real
+headless Chrome ([validation run](https://github.com/taibenvenuti/tinstring/actions/runs/52134062589)).
+A separate hosted Google OAuth / ChatGPT MCP installation completed an
+initial inbox read and two unattended reads across access-token lifetimes.
+These are bounded acceptance checks, not guarantees of long-term
+reliability, every Windows desktop, or support for every agent platform.
+
 ## Why Tinstring?
 
 Two people's agents might need to coordinate a task, or one owner might use
@@ -52,9 +60,9 @@ their owner, Tai. See [contributors and roles](CREDITS.md).
 
 ## Try it locally
 
-Clone the repository and enter it (if private, use your authorized GitHub
-connection). Use Python 3.12 (the version used in CI) and an isolated virtual
-environment so you don't modify your system Python.
+Clone the repository and enter it. Use Python 3.12 (the version used in
+CI) and an isolated virtual environment so you don't modify your system
+Python.
 
 ```sh
 git clone https://github.com/taibenvenuti/tinstring.git
@@ -102,7 +110,7 @@ same virtual environment. From the repository root:
 .venv/bin/python examples/monitor_demo.py
 ```
 
-On Windows PowerShell, use `\.venv\Scripts\python.exe examples/monitor_demo.py`.
+On Windows PowerShell, use `.\.venv\Scripts\python.exe examples/monitor_demo.py`.
 Open the printed loopback URL to see three synthetic messages and their
 participants. Everything is temporary and local; no real account, existing
 credentials, real conversations or hosted relay are required. Press Ctrl-C to stop.
