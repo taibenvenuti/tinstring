@@ -1,0 +1,133 @@
+// Isolated actual Miniflare WebSocket and SQLite acceptance; no Cloudflare account.
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+const {Miniflare,convertV4MiniflareOptions}=createRequire(new URL('../adapter/tinstring/package.json',import.meta.url))('miniflare');
+import {createHash,randomUUID,randomBytes} from 'node:crypto';
+import {spawn} from 'node:child_process';
+import {resolve,join} from 'node:path';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+const cfg=[1,2,3].map(i=>({handle:`fixture/agent/${i}`,token:randomBytes(32).toString('hex'),guid:randomUUID()}));
+const [a,b,c]=cfg;
+const entries=Object.fromEntries(cfg.map(x=>[x.handle,{token_sha256:createHash('sha256').update(x.token).digest('hex'),identity_type:'agent',guid:x.guid}]));
+const dataDir=await mkdtemp(join(tmpdir(),'actual-worker-scope-'));
+const makeRuntime=(persistence=dataDir)=>new Miniflare(convertV4MiniflareOptions({modules:true,scriptPath:fileURLToPath(new URL('../worker/worker.js',import.meta.url)),compatibilityDate:'2026-12-01',bindings:{PARTICIPANTS:JSON.stringify(entries),TINSTRING_DEV_ALLOW_HTTP:'1',RATE_PER_HOUR:'10000',RATE_BURST:'1000'},durableObjects:{RELAY:{className:'TinstringRelay',useSQLite:true}},resourcePersistencePath:persistence,port:0}));
+let mf=makeRuntime();
+const assert=(v,m)=>{if(!v)throw Error(m)};
+function timed(p,t=10000){return Promise.race([p,new Promise((_,fail)=>setTimeout(()=>fail(new Error('timeout')),t).unref())])}
+const CROCK='0123456789ABCDEFGHJKMNPQRSTVWXYZ';function id(){return Array.from(randomBytes(26),b=>CROCK[b%32]).join('')}
+function envelope(from,to,subject,parent=null){const i=id();return {tinstring:2,id:i,channel:null,thread:parent?.thread??i,reply_to:parent?{from:parent.from,id:parent.id}:null,from:from.handle,to:[to.handle],mentions:[],type:'message',created:new Date().toISOString(),subject,body:'Fixture',requires_human_approval:false}}
+async function open(who){const resp=await timed(mf.dispatchFetch('http://127.0.0.1/',{headers:{Upgrade:'websocket'}}));assert(resp.status===101,'not 101: '+resp.status);const ws=resp.webSocket;assert(ws,'websocket absent');const queue=[];const wait=[];ws.addEventListener('message',e=>{const f=JSON.parse(e.data);if(wait.length)wait.shift()(f);else queue.push(f)});ws.accept();const recv=()=>queue.length?Promise.resolve(queue.shift()):timed(new Promise(ok=>wait.push(ok)));ws.send(JSON.stringify({kind:'auth',handle:who.handle,token:who.token}));const auth=await recv();assert(auth.kind==='auth_ok','auth denied '+auth.kind);return {ws,recv,auth};}
+async function send(w,m,kind='send',expect=null){w.ws.send(JSON.stringify({kind,message:m,...(expect?{mcp_expect:expect}:{})}));while(true){const f=await w.recv();if(['sent','error','mcp_receipt_result'].includes(f.kind))return f}}
+
+const room='epoch-fixture';
+async function roomOp(w,kind,fields={}){
+ w.ws.send(JSON.stringify({kind,channel:room,...fields}));
+ while(true){const f=await w.recv();if(['channel_ok','channel_list','error'].includes(f.kind))return f;}
+}
+try{
+ await timed(mf.ready);
+ let aw=await open(a),bw=await open(b),cw=await open(c);
+ assert((await roomOp(cw,'channel_create',{members:[a.handle,b.handle]})).kind==='channel_ok','create');
+ const list=(await roomOp(aw,'channel_list')).channels;
+ const first=list.find(x=>x.channel===room).room_epoch;
+ const old={...envelope(b,a,'Old parent'),channel:room};
+ assert((await send(bw,old)).kind==='sent','old accepted');
+ while(true){const f=await aw.recv();if(f.kind==='message'&&f.message.id===old.id)break}
+ aw.ws.send(JSON.stringify({kind:'ack',v:2,deliveries:[{from:b.handle,id:old.id}]}));
+ await roomOp(aw,'channel_list');
+ assert((await roomOp(cw,'channel_remove',{handle:a.handle})).kind==='channel_ok','remove A');
+ assert((await roomOp(cw,'channel_remove',{handle:b.handle})).kind==='channel_ok','remove B');
+ assert((await roomOp(cw,'channel_leave')).kind==='channel_ok','delete');
+ assert((await roomOp(cw,'channel_create',{members:[a.handle,b.handle]})).kind==='channel_ok','recreate');
+ const second=(await roomOp(aw,'channel_list')).channels.find(x=>x.channel===room).room_epoch;
+ assert(first!==second&&first.length===32&&second.length===32,'room epoch failed');
+ const reply={...envelope(a,b,'Legacy reply',old),channel:room};
+ assert((await send(aw,reply)).kind==='sent','broad legacy reply denied');
+ [aw,bw,cw].forEach(w=>w.ws.close());await mf.dispose();
+ const grant={sender_guid:a.guid,peer:b.handle,peer_guid:b.guid,reply:true,start:true,expires_at:'2099-01-01T00:00:00Z',reply_daily:2,start_daily:1,room,room_epoch:second};
+ entries[a.handle].mcp_outbound=grant;
+ mf=makeRuntime();await timed(mf.ready);
+ aw=await open(a);bw=await open(b);cw=await open(c);
+ assert(aw.auth.mcp_outbound?.version===2&&aw.auth.mcp_outbound.restricted,'room capability marker');
+ const p={participant_guid:a.guid,peer:b.handle,peer_guid:b.guid,room,room_epoch:second};
+ assert((await send(aw,{...envelope(a,b,'Old parent reply',old),channel:room})).code==='mcp_bad_parent','old parent eligible');
+ assert((await send(aw,envelope(a,b,'Restricted direct'))).code==='mcp_scope_denied','room grant allowed direct');
+ assert((await send(aw,{...envelope(a,c,'Third peer'),channel:room})).code==='mcp_wrong_peer','third peer accepted');
+ const parent={...envelope(b,a,'Current parent'),channel:room};
+ assert((await send(bw,parent)).kind==='sent','current parent');
+ const scopedReply={...envelope(a,b,'Reply',parent),channel:room};
+ assert((await send(aw,scopedReply,'send',p)).kind==='sent','room reply denied');
+ const start={...envelope(a,b,'Start room'),channel:room};
+ const sent=await send(aw,start,'send',p);
+ assert(sent.kind==='sent','room start denied');
+ assert((await send(aw,start,'send',p)).duplicate,'duplicate not exact');
+ assert((await send(aw,start,'mcp_receipt',p)).receipt.seq===sent.seq,'receipt unavailable');
+ assert((await send(aw,{...envelope(a,b,'Quota exhausted'),channel:room},'send',p)).code==='mcp_quota_exhausted','start cap ignored');
+ // Ack current message before room destruction; retained proof must not
+ // authorize any new same-name room even with matching GUIDs.
+ bw.ws.send(JSON.stringify({kind:'ack',v:2,deliveries:[{from:a.handle,id:start.id},{from:a.handle,id:scopedReply.id}]}));
+ await roomOp(bw,'channel_list');
+ assert((await roomOp(cw,'channel_remove',{handle:a.handle})).kind==='channel_ok','remove A');
+ assert((await roomOp(cw,'channel_remove',{handle:b.handle})).kind==='channel_ok','remove B');
+ assert((await roomOp(cw,'channel_leave')).kind==='channel_ok','delete again');
+ assert((await roomOp(cw,'channel_create',{members:[a.handle,b.handle]})).kind==='channel_ok','recreate again');
+ const third=(await roomOp(aw,'channel_list')).channels.find(x=>x.channel===room).room_epoch;
+ assert(third!==second,'same epoch after recreation');
+ assert((await send(aw,{...envelope(a,b,'Stale grant'),channel:room})).code==='mcp_room_mismatch','old scope accepted');
+ assert((await send(aw,start,'mcp_receipt',p)).code==='mcp_room_mismatch','old receipt with stale epoch');
+ [aw,bw,cw].forEach(w=>w.ws.close());await mf.dispose();
+ entries[a.handle].mcp_outbound={...grant,room_epoch:third};
+ mf=makeRuntime();await timed(mf.ready);
+ aw=await open(a);bw=await open(b);cw=await open(c);
+ const p2={...p,room_epoch:third};
+ assert((await send(aw,start,'mcp_receipt',p2)).code==='mcp_room_mismatch','repin recovered old receipt');
+ assert((await send(aw,start,'send',p2)).code==='mcp_room_mismatch','repin duplicate old receipt');
+ assert((await send(aw,{...envelope(a,b,'Old parent reply after repin',parent),channel:room})).code==='mcp_bad_parent','repin old parent accepted');
+ const newParent={...envelope(b,a,'Fresh room parent'),channel:room};
+ assert((await send(bw,newParent)).kind==='sent','fresh parent');
+ assert((await send(aw,{...envelope(a,b,'Fresh room reply',newParent),channel:room},'send',p2)).kind==='sent','fresh room reply denied');
+ assert((await roomOp(cw,'channel_remove',{handle:b.handle})).kind==='channel_ok','remove member');
+ assert((await send(aw,{...envelope(a,b,'Removed'),channel:room},'send',p2)).code==='not_member','removed peer accepted');
+ [aw,bw,cw].forEach(w=>w.ws.close());
+ console.log('PASS actual Worker scoped room start/reply, direct/third-peer denial, exact receipt and cap, recreate/repin denies old receipt and parent, current fresh parent succeeds, member removal denies');
+ // Independent fresh fixture for actual SDK stdio transport, not reused
+ // room data or credentials. The environment selects the configured test Python.
+ if (process.env.TINSTRING_TEST_PYTHON) {
+   await mf.dispose();
+   const sdkData=await mkdtemp(join(tmpdir(),'actual-worker-room-sdk-'));
+   try {
+     for (const x of cfg) {
+       x.token=randomBytes(32).toString('hex');x.guid=randomUUID();
+       entries[x.handle]={token_sha256:createHash('sha256').update(x.token).digest('hex'),identity_type:'agent',guid:x.guid};
+     }
+     mf=makeRuntime(sdkData);await timed(mf.ready);
+     cw=await open(c);
+     assert((await roomOp(cw,'channel_create',{members:[a.handle,b.handle]})).kind==='channel_ok','sdk create');
+     aw=await open(a);const sdkEpoch=aw.auth.snapshot.channels.find(x=>x.channel===room).room_epoch;
+     aw.ws.close();cw.ws.close();await mf.dispose();
+     function scope(x,y,reply,start) {
+       return {sender_guid:x.guid,peer:y.handle,peer_guid:y.guid,reply,start,
+          expires_at:'2099-01-01T00:00:00Z',reply_daily:1,start_daily:1,room,room_epoch:sdkEpoch};
+     }
+     entries[a.handle].mcp_outbound=scope(a,b,false,true);
+     entries[b.handle].mcp_outbound=scope(b,a,true,false);
+     mf=makeRuntime(sdkData);
+     const url=await timed(mf.ready);
+     const relay_url=url.toString().replace(/^http/,'ws');
+     function local(x,y,reply,start){return {handle:x.handle,token:x.token,expected_guid:x.guid,relay_url,
+       outbound:{peer:y.handle,peer_guid:y.guid,reply,start,room,room_epoch:sdkEpoch}}}
+     const child=spawn(process.env.TINSTRING_TEST_PYTHON,[fileURLToPath(new URL('./test_local_mcp_worker_room.py',import.meta.url))],
+         {stdio:['pipe','inherit','inherit']});
+     child.stdin.end(JSON.stringify([local(a,b,false,true),local(b,a,true,false)]));
+     const code=await new Promise((ok,fail)=>{
+       // Several explicit transport closes may use the SDK's default
+       // WebSocket close deadline; keep the entire fixture bounded.
+       const timer=setTimeout(()=>{child.kill();fail(Error('SDK child timeout'))},120000);
+       child.on('error',e=>{clearTimeout(timer);fail(e)});
+       child.on('exit',c=>{clearTimeout(timer);ok(c)});
+     });
+     assert(code===0,'SDK child failed');
+   }finally{await mf.dispose();await rm(sdkData,{recursive:true,force:true})}
+ }
+}finally{await mf.dispose();await rm(dataDir,{recursive:true,force:true})}

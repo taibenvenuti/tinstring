@@ -445,6 +445,10 @@ CREATE TABLE IF NOT EXISTS acceptance_recipients (
     guid TEXT NOT NULL,
     PRIMARY KEY (seq, recipient)
 );
+CREATE TABLE IF NOT EXISTS acceptance_rooms (
+    seq INTEGER PRIMARY KEY REFERENCES messages(seq),
+    epoch TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS channels (
     name TEXT PRIMARY KEY,
     created_by TEXT NOT NULL,
@@ -536,6 +540,10 @@ class Store:
         self.db.execute("""CREATE TRIGGER IF NOT EXISTS restricted_mcp_message_delete
             AFTER DELETE ON messages BEGIN
             DELETE FROM restricted_mcp_messages WHERE seq=OLD.seq;
+            END""")
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS acceptance_room_delete
+            AFTER DELETE ON messages BEGIN
+            DELETE FROM acceptance_rooms WHERE seq=OLD.seq;
             END""")
         self._merge_archives()
         self._normalize_timestamps()
@@ -994,7 +1002,7 @@ class Store:
             (sender, msg_id)).fetchone()
 
     def insert(self, envelope, sender_type, recipients, queued_for,
-               unknown, not_members, sender_guid=None, recipient_guids=None, mcp_quota=None):
+               unknown, not_members, sender_guid=None, recipient_guids=None, mcp_quota=None, room_epoch=None):
         """Record an accepted message. sender_guid is the sender's GUID
         pinned at acceptance (relay metadata; the envelope and its
         canonical hash are unchanged), stored verified=1. None only
@@ -1022,6 +1030,10 @@ class Store:
             seq = cur.lastrowid
             if mcp_quota is not None:
                 self.db.execute("INSERT INTO restricted_mcp_messages VALUES (?)", (seq,))
+            # Explicit route-only capture, never infer an old room identity
+            # from an imported message or from today's room registry.
+            if envelope["channel"] is not None and room_epoch is not None:
+                self.db.execute("INSERT INTO acceptance_rooms VALUES (?,?)", (seq, room_epoch))
             receipt = {"kind": "sent",
                        "key": {"from": envelope["from"], "id": envelope["id"]},
                        "from": envelope["from"], "id": envelope["id"],
@@ -1040,6 +1052,10 @@ class Store:
                     [(seq, r, recipient_guids[r]) for r in recipients if recipient_guids.get(r)])
         return seq, receipt
 
+    def accepted_room_epoch(self, seq):
+        row = self.db.execute("SELECT epoch FROM acceptance_rooms WHERE seq=?", (seq,)).fetchone()
+        return row["epoch"] if row is not None else None
+
     def accepted_recipient(self, seq, handle, guid):
         """Require both a present delivery and an acceptance-time GUID.
 
@@ -1050,16 +1066,24 @@ class Store:
             "SELECT 1 FROM acceptance_recipients a JOIN deliveries d ON d.seq=a.seq "
             "WHERE a.seq=? AND a.guid=? AND a.recipient=d.recipient AND d.recipient=?", (seq, guid, handle)).fetchone())
 
-    def restricted_recipient_ok(self, seq, guid):
-        """Restricted delivery cannot retarget a different receiver GUID.
+    def restricted_recipient_ok(self, seq, guid, handle=None):
+        """Keep legacy delivery semantics; restrict scoped mail at release.
 
-        Preserve legacy release semantics for other mail. A GUID-preserving
-        rename may keep a delivery to the same identity, not to a new holder.
+        A direct receipt pins the current recipient identity. A room receipt
+        also pins the accepted room incarnation and actual current delivery
+        and membership, never a new room reusing its name.
         """
         return self.db.execute(
-            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE seq=?) "
-            "OR EXISTS (SELECT 1 FROM acceptance_recipients WHERE seq=? AND guid=?)",
-            (seq, seq, guid)).fetchone() is not None
+            """SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE seq=?)
+               OR EXISTS (
+                 SELECT 1 FROM acceptance_recipients a JOIN messages m ON m.seq=a.seq
+                 WHERE a.seq=? AND a.guid=? AND (m.channel IS NULL OR EXISTS (
+                   SELECT 1 FROM acceptance_rooms ar
+                   JOIN room_epochs re ON re.channel=m.channel AND re.epoch=ar.epoch
+                   JOIN channel_members cm ON cm.channel=m.channel AND cm.handle=?
+                   JOIN deliveries d ON d.seq=m.seq AND d.recipient=cm.handle
+                   WHERE ar.seq=m.seq)))""",
+            (seq, seq, guid, handle)).fetchone() is not None
 
     def queued_for(self, handle, recipient_guid=None):
         rows = self.db.execute(
@@ -1081,19 +1105,18 @@ class Store:
                  "from_guid_verified": bool(
                      r["stored_guid"] and r["guid_verified"] == 1),
                  "message": json.loads(r["envelope"])} for r in rows
-                if self.restricted_recipient_ok(r["seq"], recipient_guid)]
+                if self.restricted_recipient_ok(r["seq"], recipient_guid, handle)]
 
     def ack(self, handle, keys, recipient_guid=None):
         """keys: [(sender, id)] — scoped, never id alone."""
         now = time.time()
-        self.db.executemany(
-            """UPDATE deliveries SET acked_at=?
-               WHERE recipient=? AND acked_at IS NULL
-                 AND seq IN (SELECT seq FROM messages
-                             WHERE sender=? AND id=?
-                               AND (NOT EXISTS (SELECT 1 FROM restricted_mcp_messages r WHERE r.seq=messages.seq)
-                               OR EXISTS (SELECT 1 FROM acceptance_recipients a WHERE a.seq=messages.seq AND a.guid=?)))""",
-            [(now, handle, sender, mid, recipient_guid) for sender, mid in keys])
+        for sender, mid in keys:
+            message = self.db.execute("SELECT seq FROM messages WHERE sender=? AND id=?",
+                                      (sender, mid)).fetchone()
+            if message is None or not self.restricted_recipient_ok(message["seq"], recipient_guid, handle):
+                continue
+            self.db.execute("UPDATE deliveries SET acked_at=? WHERE recipient=? AND acked_at IS NULL AND seq=?",
+                            (now, handle, message["seq"]))
         self.db.commit()
 
     def drop_queued(self, handle, channel=None):
@@ -1961,7 +1984,7 @@ class Relay:
                 session_guid = self.session_identity.get(ws, (None, None))[0]
                 # A stale session with the same token is not the new receiver.
                 guid = current_guid if session_guid == current_guid else None
-                if not self.store.restricted_recipient_ok(message_seq, guid):
+                if not self.store.restricted_recipient_ok(message_seq, guid, handle):
                     return False
             return True
         return guard
@@ -2321,7 +2344,7 @@ class Relay:
                 "queued": len(queued),
                 **self.avatar_profile(handle, identity["guid"]),
                 "snapshot": self.snapshot(handle),
-                **({"mcp_outbound": {"version": 1, "restricted": True}}
+                **({"mcp_outbound": {"version": self._mcp_capability_version(handle), "restricted": True}}
                    if self._restricted_mcp(handle) else {})},
                 guard=self._send_guard(handle, ws))
             for item in queued:   # replay in seq order, rechecked per item
@@ -2448,8 +2471,12 @@ class Relay:
             "SELECT 1 FROM restricted_mcp_identities WHERE guid=? UNION ALL "
             "SELECT 1 FROM restricted_mcp_credentials WHERE token_sha256=?", (guid, credential)).fetchone())
 
+    def _mcp_capability_version(self, handle):
+        grant = self.participants.current.get(handle, {}).get("mcp_outbound")
+        return 2 if isinstance(grant, dict) and ("room" in grant or "room_epoch" in grant) else 1
+
     def _mcp_acceptance(self, handle, ws, envelope, expect=None, *, lookup_only=False):
-        """Direct, exact one-to-one enrollment; always enforce at acceptance."""
+        """Exact one-to-one direct or one room incarnation, checked at acceptance."""
         if not self._restricted_mcp(handle):
             if expect is not None:
                 raise Reject("mcp_not_enrolled", "restricted relay authority required")
@@ -2459,7 +2486,7 @@ class Relay:
         fields = {"sender_guid", "peer", "peer_guid", "reply", "start",
                   "expires_at", "reply_daily", "start_daily"}
         if (getattr(self.participants, "reload_failed", False) or
-                not isinstance(grant, dict) or set(grant) != fields or
+                not isinstance(grant, dict) or set(grant) not in (fields, fields | {"room", "room_epoch"}) or
                 entry.get("identity_type") != "agent" or
                 normalize_guid(grant.get("sender_guid")) != entry.get("guid") or
                 not entry.get("guid") or self.session_identity.get(ws) != (entry["guid"], "agent") or
@@ -2468,6 +2495,15 @@ class Relay:
                 any(type(grant[k]) is not bool for k in ("reply", "start")) or
                 any(type(grant[k]) is not int or not 1 <= grant[k] <= 1000 for k in ("reply_daily", "start_daily"))):
             raise Reject("mcp_not_enrolled", "valid restricted outbound enrollment required")
+        room = grant.get("room")
+        epoch = grant.get("room_epoch")
+        room_scoped = "room" in grant
+        if room_scoped and (not isinstance(room, str) or not CHANNEL_RE.fullmatch(room)
+                            or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch)):
+            raise Reject("mcp_not_enrolled", "valid pinned room incarnation required")
+        pin_fields = {"participant_guid", "peer", "peer_guid"}
+        if room_scoped:
+            pin_fields |= {"room", "room_epoch"}
         expiry = grant["expires_at"]
         try:
             if not isinstance(expiry, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", expiry):
@@ -2480,16 +2516,22 @@ class Relay:
             raise Reject("mcp_expired", "outbound enrollment expired")
         peer = grant["peer"]
         if expect is not None and (not isinstance(expect, dict) or
-                set(expect) != {"participant_guid", "peer", "peer_guid"} or
+                set(expect) != pin_fields or
+                (room_scoped and (expect.get("room") != room or expect.get("room_epoch") != epoch)) or
                 normalize_guid(expect.get("participant_guid")) != entry["guid"] or
                 expect.get("peer") != peer or normalize_guid(expect.get("peer_guid")) != normalize_guid(grant["peer_guid"])):
             raise Reject("mcp_pin_mismatch", "owner-supplied current identity pins do not match enrollment")
         if (envelope["to"] != [peer] or
                 self.participants.current.get(peer, {}).get("guid") != normalize_guid(grant["peer_guid"])):
             raise Reject("mcp_wrong_peer", "recipient is not the pinned counterparty")
-        if (envelope["channel"] is not None or envelope["type"] != "message" or
+        if (envelope["channel"] != room or envelope["type"] != "message" or
                 envelope["requires_human_approval"] or envelope["mentions"]):
-            raise Reject("mcp_scope_denied", "only direct ordinary messages are enrolled")
+            raise Reject("mcp_scope_denied", "only ordinary messages within the pinned scope are enrolled")
+        if room_scoped:
+            if self.store.room_epoch(room) != epoch:
+                raise Reject("mcp_room_mismatch", "current room incarnation does not match enrollment")
+            if self.store.member(room, handle) is None or self.store.member(room, peer) is None:
+                raise Reject("not_member", "both pinned participants must be current room members")
         key = envelope["reply_to"]
         op = "reply" if key is not None else "start"
         if not lookup_only and not grant[op]:
@@ -2502,7 +2544,8 @@ class Relay:
                 raise Reject("mcp_bad_parent", "reply receipt must name the pinned peer")
         else:
             parent = self.store.find(peer, key["id"]) if key["from"] == peer else None
-            if (parent is None or parent["envelope"] is None or parent["channel"] is not None or
+            if (parent is None or parent["envelope"] is None or parent["channel"] != room or
+                    (room_scoped and self.store.accepted_room_epoch(parent["seq"]) != epoch) or
                     parent["thread"] != envelope["thread"] or parent["sender_guid_verified"] != 1 or
                     parent["sender_guid"] != normalize_guid(grant["peer_guid"]) or
                     not self.store.accepted_recipient(parent["seq"], handle, entry["guid"])):
@@ -2510,7 +2553,7 @@ class Relay:
             parent_env = json.loads(parent["envelope"])
             if (parent_env["type"] != "message" or parent_env["requires_human_approval"] or
                     parent_env["to"] != [handle]):
-                raise Reject("mcp_bad_parent", "parent is not eligible direct mail")
+                raise Reject("mcp_bad_parent", "parent is not eligible scoped mail")
         return (entry["guid"], op, int(now // 86400), grant[op + "_daily"])
 
     async def route(self, handle, ws, msg, expect=None, *, lookup_only=False):
@@ -2529,7 +2572,10 @@ class Relay:
             if existing is not None:
                 if existing["envelope_hash"] == \
                         sha256_hex(canonical_json(envelope)):
-                    if lookup_only and not self.store.db.execute(
+                    scoped_room = quota is not None and envelope["channel"] is not None
+                    if scoped_room and self.store.accepted_room_epoch(existing["seq"]) != self.store.room_epoch(envelope["channel"]):
+                        raise Reject("mcp_room_mismatch", "receipt is not from the pinned room incarnation")
+                    if (lookup_only or scoped_room) and not self.store.db.execute(
                             "SELECT 1 FROM restricted_mcp_messages WHERE seq=?", (existing["seq"],)).fetchone():
                         raise Reject("mcp_replay_identity", "existing receipt is not a restricted acceptance")
                     if quota is not None and (existing["sender_guid_verified"] != 1 or
@@ -2586,6 +2632,8 @@ class Relay:
             quota = self._mcp_acceptance(handle, ws, envelope, expect)
             if quota is not None:
                 recipients, unknown, not_members = self.resolve_recipients(handle, envelope)
+                if recipients != envelope["to"]:
+                    raise Reject("mcp_scope_denied", "pinned recipient is unavailable")
                 queued_for = [r for r in recipients if not any(
                     self._credential_ok(r, peer) and self.session_identity.get(peer, (None, None))[0] == self.identity_for(r)["guid"]
                     for peer in self.online.get(r, {}))]
@@ -2599,7 +2647,8 @@ class Relay:
                 envelope, self.identity_type(handle), recipients, queued_for,
                 unknown, not_members, sender_guid=sender_guid,
                 recipient_guids={r: self.identity_for(r)["guid"] for r in recipients},
-                mcp_quota=quota)
+                mcp_quota=quota,
+                room_epoch=self.store.room_epoch(envelope["channel"]) if envelope["channel"] is not None else None)
         # Live delivery outside the lock; delivery rows already persisted, so
         # a failed live send simply replays on next connect. push() rechecks
         # enrolment/credential/membership at release.

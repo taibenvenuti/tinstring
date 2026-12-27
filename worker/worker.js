@@ -593,6 +593,10 @@ export class TinstringRelay extends DurableObjectBase {
         message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
         recipient TEXT NOT NULL, guid TEXT NOT NULL, PRIMARY KEY (message_seq, recipient)
       );
+      CREATE TABLE IF NOT EXISTS acceptance_rooms (
+        message_seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
+        epoch TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS channels (
         channel TEXT PRIMARY KEY,
         created_by TEXT NOT NULL,
@@ -1662,13 +1666,13 @@ export class TinstringRelay extends DurableObjectBase {
       queued: queued.length,
       ...this.avatarProfile(handle, enrolled.guid),
       snapshot: this.snapshot(handle),
-      ...(this.restrictedMcp(this.participants().get(handle)) ? {mcp_outbound:{version:1,restricted:true}} : {}),
+      ...(this.restrictedMcp(this.participants().get(handle)) ? {mcp_outbound:{version:this.mcpCapabilityVersion(this.participants().get(handle)),restricted:true}} : {}),
     });
     for (const item of queued) {  // rechecked per item at release
       const state = ws.deserializeAttachment() ?? {};
       if (!this.socketCredentialOk(state)) return this.closeStale(ws);
       const currentGuid=this.participants().get(handle)?.guid;
-      if (!this.restrictedRecipientOk(item.seq,state.guid===currentGuid?currentGuid:null)) continue;
+      if (!this.restrictedRecipientOk(item.seq,state.guid===currentGuid?currentGuid:null,handle)) continue;
       if (item.channel !== null &&
           !this.memberRole(item.channel, handle)) continue;
       this.send(ws, {
@@ -1695,15 +1699,33 @@ export class TinstringRelay extends DurableObjectBase {
       "SELECT 1 FROM restricted_mcp_credentials WHERE token_sha256=?", entry.guid, entry.token_sha256).toArray().length > 0;
   }
 
-  restrictedRecipientOk(seq, guid) {
-    return this.sql.exec("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?) " +
-      "OR EXISTS (SELECT 1 FROM acceptance_recipients WHERE message_seq=? AND guid=?)",seq,seq,guid ?? null).toArray().length > 0;
+  restrictedRecipientOk(seq, guid, handle = null) {
+    // Direct scoped mail pins identity; room scoped mail also pins the
+    // original incarnation, actual delivery and current membership.
+    return this.sql.exec(`SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?)
+      OR EXISTS (
+        SELECT 1 FROM acceptance_recipients a JOIN messages m ON m.seq=a.message_seq
+        WHERE a.message_seq=? AND a.guid=? AND (m.channel IS NULL OR EXISTS (
+          SELECT 1 FROM acceptance_rooms ar
+          JOIN room_epochs re ON re.channel=m.channel AND re.epoch=ar.epoch
+          JOIN channel_members cm ON cm.channel=m.channel AND cm.handle=?
+          JOIN deliveries d ON d.message_seq=m.seq AND d.recipient=cm.handle
+          WHERE ar.message_seq=m.seq)))`,seq,seq,guid ?? null,handle).toArray().length > 0;
+  }
+
+  acceptedRoomEpoch(seq) {
+    return this.sql.exec("SELECT epoch FROM acceptance_rooms WHERE message_seq=?",seq).toArray()[0]?.epoch ?? null;
   }
 
   acceptedRecipient(seq, handle, guid) {
     return !!guid && this.sql.exec(
       "SELECT 1 FROM acceptance_recipients a JOIN deliveries d ON d.message_seq=a.message_seq " +
       "WHERE a.message_seq=? AND a.guid=? AND a.recipient=d.recipient AND d.recipient=?", seq, guid, handle).toArray().length > 0;
+  }
+
+  mcpCapabilityVersion(entry) {
+    const grant = entry?.mcp_outbound;
+    return isObject(grant) && (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch")) ? 2 : 1;
   }
 
   mcpAcceptance(handle, initial, socketState, envelope, clientExpect = null, lookupOnly = false) {
@@ -1719,6 +1741,8 @@ export class TinstringRelay extends DurableObjectBase {
     if (!restricted) return clientExpect == null ? {} : denied("mcp_not_enrolled", "restricted relay authority required");
     const grant = entry.mcp_outbound;
     const fields = ["sender_guid", "peer", "peer_guid", "reply", "start", "expires_at", "reply_daily", "start_daily"];
+    const roomScoped = isObject(grant) && (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch"));
+    if (roomScoped) fields.push("room","room_epoch");
     if (this._participantsSyncFailed || !isObject(grant) || Object.keys(grant).length !== fields.length ||
         !fields.every(k => Object.hasOwn(grant, k)) || entry.identity_type !== "agent" ||
         normalizeGuid(grant.sender_guid) !== entry.guid || !entry.guid ||
@@ -1728,21 +1752,32 @@ export class TinstringRelay extends DurableObjectBase {
         ![grant.reply_daily, grant.start_daily].every(v => Number.isInteger(v) && v >= 1 && v <= 1000)) {
       return denied("mcp_not_enrolled", "valid restricted outbound enrollment required");
     }
+    const room = roomScoped ? grant.room : null, epoch = roomScoped ? grant.room_epoch : null;
+    if (roomScoped && (typeof room !== "string" || room.match(CHANNEL_RE)?.[0] !== room ||
+        typeof epoch !== "string" || epoch.length!==32 || !/^[a-f0-9]{32}$/.test(epoch)))
+      return denied("mcp_not_enrolled", "valid pinned room incarnation required");
+    const pinFields = ["participant_guid","peer","peer_guid",...(roomScoped?["room","room_epoch"]:[])];
     const expiry = grant.expires_at;
     if (typeof expiry !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(expiry) || expiry.startsWith("0000") || !Number.isFinite(Date.parse(expiry)) || new Date(expiry).toISOString() !== expiry.replace("Z", ".000Z"))
       return denied("mcp_not_enrolled", "valid UTC expiry required");
     const now = Date.now();
     if (!lookupOnly && now >= Date.parse(expiry)) return denied("mcp_expired", "outbound enrollment expired");
     const peer = grant.peer, peerGuid = normalizeGuid(grant.peer_guid);
-    if (clientExpect != null && (!isObject(clientExpect) || Object.keys(clientExpect).length!==3 ||
-        !["participant_guid","peer","peer_guid"].every(k=>Object.hasOwn(clientExpect,k)) ||
+    if (clientExpect != null && (!isObject(clientExpect) || Object.keys(clientExpect).length!==pinFields.length ||
+        !pinFields.every(k=>Object.hasOwn(clientExpect,k)) ||
+        (roomScoped && (clientExpect.room!==room || clientExpect.room_epoch!==epoch)) ||
         normalizeGuid(clientExpect.participant_guid)!==entry.guid || clientExpect.peer!==peer ||
         normalizeGuid(clientExpect.peer_guid)!==peerGuid))
       return denied("mcp_pin_mismatch", "owner-supplied current identity pins do not match enrollment");
     if (envelope.to.length !== 1 || envelope.to[0] !== peer || participants.get(peer)?.guid !== peerGuid)
       return denied("mcp_wrong_peer", "recipient is not the pinned counterparty");
-    if (envelope.channel !== null || envelope.type !== "message" || envelope.requires_human_approval || envelope.mentions.length)
-      return denied("mcp_scope_denied", "only direct ordinary messages are enrolled");
+    if (envelope.channel !== room || envelope.type !== "message" || envelope.requires_human_approval || envelope.mentions.length)
+      return denied("mcp_scope_denied", "only ordinary messages within the pinned scope are enrolled");
+    if (roomScoped) {
+      if (this.roomEpoch(room)!==epoch) return denied("mcp_room_mismatch","current room incarnation does not match enrollment");
+      if (!this.memberRole(room,handle) || !this.memberRole(room,peer))
+        return denied("not_member","both pinned participants must be current room members");
+    }
     const key = envelope.reply_to, op = key === null ? "start" : "reply";
     if (!lookupOnly && !grant[op]) return denied("mcp_operation_denied", "operation is not enrolled");
     if (key === null) {
@@ -1752,14 +1787,15 @@ export class TinstringRelay extends DurableObjectBase {
     } else {
       const parent = key.from === peer ? this.sql.exec(
         "SELECT seq, payload, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?", peer,key.id).toArray()[0]:null;
-      if (!parent || parent.payload === null || parent.channel !== null || parent.thread !== envelope.thread ||
+      if (!parent || parent.payload === null || parent.channel !== room || parent.thread !== envelope.thread ||
+          (roomScoped && this.acceptedRoomEpoch(parent.seq)!==epoch) ||
           Number(parent.sender_guid_verified)!==1 || parent.sender_guid !== peerGuid || !this.acceptedRecipient(parent.seq,handle,entry.guid))
         return denied("mcp_bad_parent", "no eligible verified delivered parent");
       let parentEnvelope;
       try { parentEnvelope = JSON.parse(parent.payload); } catch { return denied("mcp_bad_parent", "invalid parent"); }
       if (parentEnvelope.type !== "message" || parentEnvelope.requires_human_approval || !Array.isArray(parentEnvelope.to) ||
           parentEnvelope.to.length!==1 || parentEnvelope.to[0]!==handle)
-        return denied("mcp_bad_parent", "parent is not eligible direct mail");
+        return denied("mcp_bad_parent", "parent is not eligible scoped mail");
     }
     return { quota: { guid: entry.guid, peerGuid, op, day: Math.floor(now/DAY_MS), cap: grant[op+"_daily"] } };
   }
@@ -1813,7 +1849,10 @@ export class TinstringRelay extends DurableObjectBase {
       if (dupPinError) return { error: dupPinError };
       authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
       if (authority.error) return authority;
-      if (lookupOnly && !this.sql.exec("SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?",prior.seq).toArray().length)
+      const scopedRoom=authority.quota && envelope.channel!==null;
+      if (scopedRoom && this.acceptedRoomEpoch(prior.seq)!==this.roomEpoch(envelope.channel))
+        return {error:{code:"mcp_room_mismatch",detail:"receipt is not from the pinned room incarnation"}};
+      if ((lookupOnly || scopedRoom) && !this.sql.exec("SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?",prior.seq).toArray().length)
         return {error:{code:"mcp_replay_identity",detail:"existing receipt is not a restricted acceptance"}};
       if (authority.quota && (Number(prior.sender_guid_verified)!==1 || prior.sender_guid!==authority.quota.guid ||
           !this.acceptedRecipient(prior.seq,envelope.to[0],authority.quota.peerGuid)))
@@ -1928,6 +1967,8 @@ export class TinstringRelay extends DurableObjectBase {
     authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
     if (authority.error) return authority;
     const quota = authority.quota;
+    if (quota && (recipients.length!==1 || recipients[0]!==envelope.to[0]))
+      return {error:{code:"mcp_scope_denied",detail:"pinned recipient is unavailable"}};
     // The durable receipt describes the online snapshot at acceptance, as
     // in the Python relay. Every delivery is durable before live push.
     const currentParticipants = this.participants();
@@ -1940,6 +1981,7 @@ export class TinstringRelay extends DurableObjectBase {
     }));
     if (quota && typeof this.ctx?.storage?.transactionSync !== "function")
       return { error: { code:"mcp_not_enrolled", detail:"atomic acceptance storage required" } };
+    const acceptedRoomEpoch = envelope.channel === null ? null : this.roomEpoch(envelope.channel);
     const result = this.inTransaction(() => {
       if (quota) {
         const count = this.sql.exec("SELECT accepted FROM mcp_daily_acceptance WHERE guid=? AND operation=? AND utc_day=?",quota.guid,quota.op,quota.day).toArray()[0]?.accepted ?? 0;
@@ -1953,6 +1995,8 @@ export class TinstringRelay extends DurableObjectBase {
         envelope.id,handle,identity,senderGuid,envelope.channel,envelope.thread,canonicalJson,JSON.stringify(recipients),Date.now());
       const seq = this.sql.exec("SELECT last_insert_rowid() AS seq").toArray()[0].seq;
       if (quota) this.sql.exec("INSERT INTO restricted_mcp_messages VALUES (?)",seq);
+      if (acceptedRoomEpoch !== null)
+        this.sql.exec("INSERT INTO acceptance_rooms VALUES (?,?)",seq,acceptedRoomEpoch);
       for (const r of recipients) {
         this.sql.exec("INSERT OR IGNORE INTO deliveries (message_seq, recipient) VALUES (?, ?)",seq,r);
         const guid=recipientGuids.get(r);
@@ -2012,7 +2056,7 @@ export class TinstringRelay extends DurableObjectBase {
       if (state.handle !== handle) continue;
       if (!this.socketCredentialOk(state)) { this.closeStale(ws); continue; }
       const currentGuid=this.participants().get(handle)?.guid;
-      if (!this.restrictedRecipientOk(seq,state.guid===currentGuid?currentGuid:null)) continue;
+      if (!this.restrictedRecipientOk(seq,state.guid===currentGuid?currentGuid:null,handle)) continue;
       try {
         this.send(ws, {
           kind: "message",
@@ -2041,7 +2085,7 @@ export class TinstringRelay extends DurableObjectBase {
        ORDER BY m.seq`, handle).toArray();
     const out = [];
     for (const r of rows) {
-      if (!this.restrictedRecipientOk(r.seq,recipientGuid)) continue;
+      if (!this.restrictedRecipientOk(r.seq,recipientGuid,handle)) continue;
       try {
         out.push({
           message: JSON.parse(r.payload), seq: r.seq, channel: r.channel,
@@ -2091,7 +2135,7 @@ export class TinstringRelay extends DurableObjectBase {
            AND message_seq IN (SELECT seq FROM messages
                                WHERE sender=? AND id=?)`,
         handle, d.from, d.id).toArray()[0];
-      if (!pending || !this.restrictedRecipientOk(pending.message_seq,recipientGuid)) continue;
+      if (!pending || !this.restrictedRecipientOk(pending.message_seq,recipientGuid,handle)) continue;
       this.sql.exec(
         `UPDATE deliveries SET acked_at=?
          WHERE recipient=? AND acked_at IS NULL
@@ -2190,6 +2234,7 @@ export class TinstringRelay extends DurableObjectBase {
         // Explicit cleanup as well as schema FKs; preserve the marker until
         // the tombstone itself expires.
         this.sql.exec("DELETE FROM restricted_mcp_messages WHERE message_seq IN (SELECT seq FROM messages WHERE payload IS NULL AND received_at < ?)", cutoff);
+        this.sql.exec("DELETE FROM acceptance_rooms WHERE message_seq IN (SELECT seq FROM messages WHERE payload IS NULL AND received_at < ?)", cutoff);
         this.sql.exec("DELETE FROM acceptance_recipients WHERE message_seq IN (SELECT seq FROM messages WHERE payload IS NULL AND received_at < ?)", cutoff);
         this.sql.exec("DELETE FROM messages WHERE payload IS NULL AND received_at < ?", cutoff);
       });
@@ -2427,7 +2472,7 @@ export class TinstringRelay extends DurableObjectBase {
               OR m.recipients LIKE ?)`,
       key.from, key.id, handle,
       `%"${handle.replace(/[%_\\]/g, "\\$&")}"%`).toArray()[0];
-    if (!row || !this.restrictedRecipientOk(row.seq,this.participants().get(handle)?.guid))
+    if (!row || !this.restrictedRecipientOk(row.seq,this.participants().get(handle)?.guid,handle))
       return { ok: true, participant: handle, found: false };
     let recipients = [];
     try { recipients = JSON.parse(row.recipients ?? "[]"); } catch { /* [] */ }

@@ -66,6 +66,8 @@ def create_server(cfg):
         if grant is not None:
             result.update({"outbound_peer": grant["peer"], "reply_configured": grant["reply"],
                            "start_configured": grant["start"], "relay_authority_verified": False})
+            if "room" in grant:
+                result.update(outbound_room=grant["room"], outbound_room_epoch=grant["room_epoch"])
         return result
 
     @mcp.tool(annotations=network_write)
@@ -133,7 +135,7 @@ def create_server(cfg):
         if grant["start"]:
             @mcp.tool(annotations=network_write)
             async def tinstring_local_start(request_id: RequestId, subject: Subject, body: Body) -> dict:
-                """Start one direct ordinary message to the owner-pinned peer.
+                """Start one ordinary message within the owner-pinned direct or room scope.
                 Requires matching restricted authority at the relay. The same
                 ID never sends twice; uncertain outcomes require reconcile."""
                 try:
@@ -146,8 +148,8 @@ def create_server(cfg):
         if grant["reply"]:
             @mcp.tool(annotations=network_write)
             async def tinstring_local_reply(request_id: RequestId, key: ScopedKey, subject: Subject, body: Body) -> dict:
-                """Reply to one verified direct message from the owner-pinned
-                peer. Recipient/thread are derived from the exact local key; the
+                """Reply to one verified scoped message from the owner-pinned
+                peer. Recipient, channel and thread are not caller-selected; the
                 relay independently verifies the accepted parent and grant."""
                 try:
                     return await submit(cfg, request_id, "reply", subject, body, key.model_dump(by_alias=True))
