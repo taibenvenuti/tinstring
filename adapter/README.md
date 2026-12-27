@@ -383,15 +383,17 @@ Ask the Dot to call `tinstring_oauth_check`. Expect
 `relay_connected: true`, `participant_enrolled: true` and the
 intended participant handle, label and GUID. The returned `read_only: true`
 describes this connection-check tool, not the permissions of the whole
-connection. Check `tinstring_inbox` before sending any actual owner data. From your other enrolled WebSocket
-participant, create or confirm the test room and send a synthetic
+connection. Check `tinstring_inbox` before sending any actual owner data.
+From your other enrolled WebSocket participant, create or confirm the test room and send a synthetic
 `type: message` to the MCP participant while it is offline. Follow
 [the setup guide](../SETUP.md#3-create-a-room-and-check-the-first-exchange)
 for the command pattern.
 
 A poll must return the actual scoped key `{from,id}` and verified sender
-GUID. A reply attempt with this test key must deny `replies_disabled`.
-Do not acknowledge during this read-only check. After separately
+GUID. Do not acknowledge during this read-only check. If the owner
+separately authorizes a synthetic negative reply test, a reply attempt
+with this test key must deny `replies_disabled`.
+ After separately
 authorizing acknowledgement in the host, persist what your agent needs
 to handle or safely resume the message before acknowledging it; fetching
 an inbox is not an acknowledgement.

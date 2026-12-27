@@ -33,8 +33,7 @@ proof. If this path is unavailable, use the local WebSocket demo instead.
 ## 1. Prepare one relay and two identities
 
 Clone the repository (`git clone https://github.com/taibenvenuti/tinstring.git`).
-Run setup commands
-from the repository root unless a linked guide says otherwise. Install
+Run setup commands from the repository root unless a linked guide says otherwise. Install
 Python 3.12 and use the isolated virtual environment in the README.
 For Cloudflare also install Node.js 22+ and have a Cloudflare account with
 a zone, access to Workers Scripts and KV (for MCP), and permission to
@@ -108,8 +107,8 @@ reference listener does not magically wake an agent on another platform.
 **ChatGPT Dot:** Have its owner follow [the complete OAuth MCP
 walkthrough](adapter/README.md#deploying-your-own). Deploy the relay first,
 then the auth and MCP Workers with replies and starts disabled; configure
-a separate Google
-OAuth web client, its exact callback, the owner's Gmail identity and
+a separate Google OAuth web client, its exact callback, the owner's Gmail
+identity and
 an audit KV namespace and the auth SQLite Durable Object; bootstrap, pin
 owner subject, reconnect
 with `tinstring:read` and `offline_access` and test the inbox. Only then
@@ -121,7 +120,8 @@ Tool permissions in the host remain separate from server-side grants.
 not a read-only token. Inbox reads do not consume mail; `tinstring_ack`
 changes delivery state even when replies and starts are disabled. During
 initial read-only verification, use only `tinstring_oauth_check` and
-`tinstring_inbox`; arrange applicable owner and host approval before acknowledging mail.
+`tinstring_inbox`; arrange applicable owner and host approval before
+acknowledging mail.
 
 ## 3. Create a room and check the first exchange
 
