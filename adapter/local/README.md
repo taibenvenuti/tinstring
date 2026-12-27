@@ -283,6 +283,11 @@ lookups and pending restricted mail. The same room name after recreation
 requires explicitly renewed owner pins and a fresh eligible parent;
 never infer a new grant from the name or an inbound message.
 
+**Do not downgrade** to a relay without room-incarnation enforcement
+after enabling room grants or accepting scoped room mail: stale pending
+mail could become deliverable or acknowledgeable again. Upgrade forward,
+or restore an approved pre-upgrade backup while isolated.
+
 The persistent bootstrap helper above generates a direct-only pair; use
 the manual enrollment workflow for rooms. An upgraded relay advertises
 version 2 for a room-scoped enrollment; direct enrollments retain version 1.
