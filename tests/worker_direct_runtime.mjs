@@ -62,6 +62,15 @@ try{
  const again=await open(a);assert((await send(again,envelope(a,b,'Cap persists'))).code==='mcp_quota_exhausted','quota reset on restart');const repeat=await send(again,m);assert(repeat.duplicate&&repeat.seq===r.seq,'receipt reset');again.ws.close();
  console.log('PASS actual miniflare durable object restart preserves quota and duplicate receipt');
  await mf.dispose();
+ const priorPolicy=entries[a.handle].mcp_outbound;
+ entries[a.handle].mcp_outbound={...priorPolicy,reply:false,start:false,expires_at:'2000-01-01T00:00:00Z'};
+ mf=makeRuntime();await timed(mf.ready);
+ const narrowed=await open(a);const recovered=await send(narrowed,m,'mcp_receipt',pins);
+ assert(recovered.state==='accepted'&&recovered.receipt.seq===r.seq,'expired grant lost receipt recovery');
+ assert((await send(narrowed,m)).code==='mcp_expired','expired grant allowed send');
+ assert((await send(narrowed,envelope(a,b,'Unknown'),'mcp_receipt',pins)).state==='unknown','unknown recovery');
+ narrowed.ws.close();await mf.dispose();entries[a.handle].mcp_outbound=priorPolicy;
+ console.log('PASS actual Worker receipt lookup after send flags disabled and expiry; no new send');
  entries[b.handle].guid=randomUUID();mf=makeRuntime();await timed(mf.ready);
  const replacement=await open(b);assert(replacement.auth.guid===entries[b.handle].guid&&replacement.auth.queued===0,'restricted delivery retargeted');
  replacement.ws.send(JSON.stringify({kind:'ack',v:2,deliveries:keys}));

@@ -230,6 +230,59 @@ async def generic_post_commit_error_is_unknown():
         assert (await sync_pending(b))['ack_frames_submitted'] == 1
         print('PASS generic error after acceptance is unknown, lookup-only recovery and one durable delivery')
 
+async def recovery_after_owner_narrows_and_parent_prunes():
+    import sqlite3
+    async with fixture() as (directory, (a, b)):
+        policy=grant(a,b);update(directory,a,policy);cfg=local(a,b)
+        parent=client.make_message(b,a['handle'],subject='Parent',body='Fixture')
+        accepted_parent=await execute(b,parent)
+        mid=client.new_id();key={'from':b['handle'],'id':parent['id']}
+        args={'request_id':mid,'key':key,'subject':'Reply','body':'Fixture'}
+        original=Relay.send_json;seqs=[]
+        async def lose(self,ws,obj,guard=None):
+            if isinstance(obj,dict) and obj.get('kind')=='sent' and obj.get('id')==mid:
+                seqs.append(obj['seq']);await ws.close(1011,'synthetic lost receipt');return False
+            return await original(self,ws,obj,guard)
+        async with host(directory,cfg) as (_,call):
+            assert (await call('sync'))['ack_frames_submitted']==1
+            with patch.object(Relay,'send_json',lose):
+                assert (await call('reply',args))['state']=='outcome_unknown'
+            with sqlite3.connect(cfg['inbox_db']) as db:
+                db.execute('DELETE FROM messages WHERE sender=? AND id=?',(key['from'],key['id']))
+            assert (await call('reply',args))['state']=='outcome_unknown'
+        with sqlite3.connect(directory/'relay.db') as db:
+            db.execute('UPDATE deliveries SET acked_at=0 WHERE seq=?',(accepted_parent['seq'],))
+        update(directory,a,{**policy,'reply':False,'start':False,'expires_at':'2000-01-01T00:00:00Z'})
+        off=local(a,b,reply=False,start=False)
+        async with host(directory,off,'-off') as (tools,call):
+            assert 'tinstring_local_reply' not in tools and 'tinstring_local_start' not in tools
+            recovered=await call('reconcile',{'request_id':mid})
+            assert recovered['state']=='accepted' and recovered['receipt']['seq']==seqs[0]
+            assert (await call('outcome',{'request_id':mid}))==recovered
+        from outbound import submit
+        assert (await submit(off,mid,'reply',args['subject'],args['body'],key))==recovered
+        assert (await sync_pending(b))['ack_frames_submitted']==1
+        assert (await sync_pending(b))['ack_frames_submitted']==0
+        print('PASS durable same intent after parent prune; receipt-only SDK lookup after local/relay disable and expiry, one delivery')
+
+async def fence_before_submission():
+    import sqlite3
+    from outbound import prepare, exchange
+    async with fixture() as (directory,(a,b)):
+        update(directory,a,grant(a,b));cfg=local(a,b)
+        mid=client.new_id();prepare(cfg,mid,'start','Paused','Fixture')
+        original=client._authed_ws
+        async def expire(cfg):
+            result=await original(cfg)
+            with sqlite3.connect(cfg['inbox_db']) as db:
+                db.execute('UPDATE mcp_outbox SET lease_until=0 WHERE request_id=?',(mid,))
+            return result
+        with patch.object(client,'_authed_ws',expire):
+            assert (await exchange(cfg,mid))['state']=='outcome_unknown'
+        assert (await exchange(cfg,mid,lookup=True))['state']=='outcome_unknown'
+        assert (await sync_pending(b))['ack_frames_submitted']==0
+        print('PASS expired lease during authentication does not submit a send')
+
 async def main():
     await acceptance()
     await broad_preflight()
@@ -238,5 +291,7 @@ async def main():
     await concurrent_and_abandoned()
     await bad_receipt_and_pins()
     await generic_post_commit_error_is_unknown()
+    await recovery_after_owner_narrows_and_parent_prunes()
+    await fence_before_submission()
 if __name__ == '__main__':
     asyncio.run(main())

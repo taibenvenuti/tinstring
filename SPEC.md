@@ -511,8 +511,10 @@ Use a new GUID and distinct credential for a different enrollment.
   the current restricted enrollment at acceptance. It cannot broaden scope.
 - A restricted send is one direct ordinary message to the configured peer.
   The relay validates the current sender/peer GUIDs, explicit operation,
-  expiry, and daily cap at acceptance; room operations and room messages
-  are denied. A start has `thread=id` and no `reply_to`; a reply must match
+  expiry, and daily cap at acceptance; room sends and room mutations
+  are denied. Existing membership-gated room reads, human-admin-only audit
+  and the auth snapshot remain as before; this is an outbound restriction,
+  not a new inbox visibility model. A start has `thread=id` and no `reply_to`; a reply must match
   an actual retained parent from the pinned peer, with its verified sender
   GUID, exact thread, and an acceptance-captured recipient GUID plus
   current delivery for the sender. Legacy recipient proof is not backfilled.
@@ -526,7 +528,12 @@ Use a new GUID and distinct credential for a different enrollment.
 - `{"kind":"mcp_receipt","message":<exact original envelope>,"mcp_expect":<pins>}`
   queries acceptance without a new send or quota charge. A matching current
   verified acceptance returns `{"kind":"mcp_receipt_result","state":"accepted","receipt":...}`;
-  no matching retained row returns `state:"unknown"`. Denials and retention
+  no matching retained row returns `state:"unknown"`. An exact lookup
+  requires the same valid restricted configuration and current sender/peer
+  pins and an actual restricted acceptance; it does not require the send
+  switch to remain enabled, an unexpired send grant, or the original reply
+  parent to remain retained. Removed/malformed configuration, changed
+  identity pins or missing receipt proof fail closed. Denials and retention
   are not evidence of non-delivery. A local outbox with an uncertain send
   must not automatically resubmit; query the same immutable envelope only.
 

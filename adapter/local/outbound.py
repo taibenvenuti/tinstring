@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 from local_sync import (LocalBoundaryError, ULID, binding, bind_db,
                         dedicated_path, _connect_existing, _check_binding,
-                        _scoped_key, read_local_message, valid_handle, client)
+                        _scoped_key, valid_handle, client)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS mcp_outbox (
     request_id TEXT PRIMARY KEY, args_hash TEXT NOT NULL, envelope TEXT NOT NULL,
@@ -140,50 +140,65 @@ def outcome(cfg, request_id):
 
 
 def prepare(cfg, request_id, operation, subject, body, key=None):
-    """Persist immutable envelope and pins before any network action."""
+    """Persist immutable envelope and pins before any network action.
+
+    Compare an existing intent before consulting mutable local parent data
+    or send switches. Reopening its result cannot create a new send.
+    """
     request_key(request_id)
     grant = outbound_config(cfg)
-    if grant is None or operation not in ("reply", "start") or not grant[operation]:
+    if grant is None or operation not in ("reply", "start"):
         raise LocalBoundaryError("operation not enabled by local owner")
     if not isinstance(subject, str) or not 1 <= len(subject) <= 200 or not isinstance(body, str) or len(body) > 20000:
         raise LocalBoundaryError("invalid subject or body")
     if operation == "start":
         if key is not None:
             raise LocalBoundaryError("start cannot name a parent")
-        thread, parent_key = request_id, None
+        parent_key = None
     else:
         sender, parent_id = _scoped_key(key)
         if sender != grant["peer"]:
             raise LocalBoundaryError("reply parent is not the pinned counterparty")
-        parent = read_local_message(cfg, {"from": sender, "id": parent_id})
-        if (not isinstance(parent, dict) or parent.get("from_guid_verified") is not True
-                or parent.get("from_guid") != grant["peer_guid"]
-                or parent.get("from") != sender or parent.get("id") != parent_id
-                or parent.get("channel") is not None or parent.get("to") != [cfg["handle"]]
-                or parent.get("type") != "message" or parent.get("requires_human_approval") is not False
-                or not isinstance(parent.get("thread"), str) or ULID.fullmatch(parent["thread"]) is None):
-            raise LocalBoundaryError("verified direct reply parent required")
-        thread, parent_key = parent["thread"], {"from": sender, "id": parent_id}
+        parent_key = {"from": sender, "id": parent_id}
     pins = pins_for(cfg)
-    args = {"operation": operation, "subject": subject, "body": body,
-            "thread": thread, "reply_to": parent_key, "pins": pins}
-    digest = hashlib.sha256(canonical(args).encode()).hexdigest()
     now = time.time()
     db = _db(cfg, write=True, create=True)
     try:
         row = _get(db, request_id)
         if row is not None:
-            if row["args_hash"] != digest:
+            previous = json.loads(row["envelope"])
+            args = {"operation": operation, "subject": subject, "body": body,
+                    "thread": previous["thread"], "reply_to": parent_key, "pins": pins}
+            if row["args_hash"] != hashlib.sha256(canonical(args).encode()).hexdigest():
                 raise LocalBoundaryError("request_id_conflict")
+            db.execute("COMMIT")
+            return _view(row, request_id, now)
+        if not grant[operation]:
+            raise LocalBoundaryError("operation not enabled by local owner")
+        if operation == "start":
+            thread = request_id
         else:
-            env = {"tinstring": 2, "id": request_id, "channel": None,
-                   "thread": thread, "reply_to": parent_key, "from": cfg["handle"],
-                   "to": [grant["peer"]], "mentions": [], "type": "message",
-                   "created": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-                   "subject": subject, "body": body, "requires_human_approval": False}
-            db.execute("INSERT INTO mcp_outbox VALUES (?,?,?,?,?,?,'prepared',NULL,NULL,NULL,NULL)",
-                       (request_id, digest, canonical(env), canonical(pins), now, now+SEND_WINDOW))
-            row = _get(db, request_id)
+            local_row = db.execute("SELECT payload FROM messages WHERE sender=? AND id=?", (sender, parent_id)).fetchone()
+            parent = json.loads(local_row[0]) if local_row else None
+            if (not isinstance(parent, dict) or parent.get("from_guid_verified") is not True
+                    or parent.get("from_guid") != grant["peer_guid"]
+                    or parent.get("from") != sender or parent.get("id") != parent_id
+                    or parent.get("channel") is not None or parent.get("to") != [cfg["handle"]]
+                    or parent.get("type") != "message" or parent.get("requires_human_approval") is not False
+                    or not isinstance(parent.get("thread"), str) or ULID.fullmatch(parent["thread"]) is None):
+                raise LocalBoundaryError("verified direct reply parent required")
+            thread = parent["thread"]
+        args = {"operation": operation, "subject": subject, "body": body,
+                "thread": thread, "reply_to": parent_key, "pins": pins}
+        digest = hashlib.sha256(canonical(args).encode()).hexdigest()
+        env = {"tinstring": 2, "id": request_id, "channel": None,
+               "thread": thread, "reply_to": parent_key, "from": cfg["handle"],
+               "to": [grant["peer"]], "mentions": [], "type": "message",
+               "created": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+               "subject": subject, "body": body, "requires_human_approval": False}
+        db.execute("INSERT INTO mcp_outbox VALUES (?,?,?,?,?,?,'prepared',NULL,NULL,NULL,NULL)",
+                   (request_id, digest, canonical(env), canonical(pins), now, now+SEND_WINDOW))
+        row = _get(db, request_id)
         db.execute("COMMIT")
         return _view(row, request_id, now)
     except BaseException:
@@ -213,7 +228,7 @@ def claim(cfg, request_id, *, lookup=False):
         if row is not None:
             envelope = json.loads(row["envelope"])
             operation = "reply" if envelope["reply_to"] is not None else "start"
-            if json.loads(row["pins"]) != current_pins or not grant[operation]:
+            if json.loads(row["pins"]) != current_pins or (not lookup and view["state"] == "prepared" and not grant[operation]):
                 raise LocalBoundaryError("current outbound owner configuration changed")
         eligible = row is not None and (view["state"] == "outcome_unknown" if lookup else view["state"] == "prepared")
         if not eligible:
@@ -268,6 +283,18 @@ def finish(cfg, row, state, *, receipt=None, reason=None):
         db.close()
 
 
+def lease_current(cfg, row):
+    """A paused process must not submit once its durable lease expired."""
+    db = _db(cfg)
+    try:
+        current = _get(db, row["request_id"])
+        return bool(current and current["state"] == "inflight" and
+                    current["lease_id"] == row["lease_id"] and current["lease_until"] > time.time())
+    finally:
+        if db is not None:
+            db.close()
+
+
 async def exchange(cfg, request_id, *, lookup=False):
     """One explicit send OR one exact receipt lookup; never an auto retry."""
     row, current = claim(cfg, request_id, lookup=lookup)
@@ -286,6 +313,8 @@ async def exchange(cfg, request_id, *, lookup=False):
                     or marker["version"] != 1 or marker["restricted"] is not True):
                 state, reason = ("outcome_unknown" if lookup else "prepared"), "restricted_relay_authority_unavailable"
             else:
+                if not lease_current(cfg, row):
+                    return outcome(cfg, request_id)
                 frame = {"kind": "mcp_receipt" if lookup else "send",
                          "message": json.loads(row["envelope"]), "mcp_expect": json.loads(row["pins"])}
                 submitted = True

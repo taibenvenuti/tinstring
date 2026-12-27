@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from test_local_mcp import fixture, client
+from test_local_mcp import fixture, client, sync_pending
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from relay import Store, Participants, Relay
@@ -23,13 +23,13 @@ async def execute(cfg, message, *, kind='send', expect=None):
         await ws.send(json.dumps(dict(kind='auth', handle=cfg['handle'], token=cfg['token'])))
         auth = json.loads(await ws.recv())
         assert auth['kind'] == 'auth_ok', auth
-        frame = dict(kind=kind, message=message) if kind in ('send', 'mcp_receipt') else dict(kind=kind, channel='test-room', members=[])
+        frame = dict(kind=kind, message=message) if kind in ('send', 'mcp_receipt') else {**dict(kind=kind,channel='test-room',members=[]),**message}
         if expect is not None:
             frame['mcp_expect'] = expect
         await ws.send(json.dumps(frame))
         for _ in range(100):
             x = json.loads(await asyncio.wait_for(ws.recv(), 5))
-            if x['kind'] in ('sent', 'error', 'channel_ok', 'channel_event', 'mcp_receipt_result'):
+            if x['kind'] in ('sent', 'error', 'channel_ok', 'channel_event', 'mcp_receipt_result', 'channel_list', 'thread_status', 'channel_budget_audit'):
                 return x
         raise AssertionError('no receipt')
 
@@ -282,6 +282,66 @@ async def expiry_at_acceptance():
         assert result.get('code') == 'mcp_operation_denied', result
         print('PASS expiry/config change at acceptance denies without quota or delivery')
 
+async def receipt_after_narrowing_and_room_reads():
+    async with fixture(3) as (directory, (a, b, c)):
+        policy = dict(sender_guid=a['expected_guid'], peer=b['handle'], peer_guid=b['expected_guid'],
+                      reply=True, start=True, expires_at='2099-01-01T00:00:00Z', reply_daily=1, start_daily=1)
+        update(directory, a, policy)
+        pins = {'participant_guid': a['expected_guid'], 'peer': b['handle'], 'peer_guid': b['expected_guid']}
+        room = await execute(b, {'members': [a['handle']]}, kind='channel_create')
+        assert room['kind'] in ('channel_ok', 'channel_event')
+        assert (await execute(a, {}, kind='channel_list'))['kind'] == 'channel_list'
+        assert (await execute(a, {'thread': client.new_id()}, kind='thread_status'))['kind'] == 'thread_status'
+        assert (await execute(a, {}, kind='channel_budget_audit'))['code'] == 'not_admin'
+        assert (await execute(a, {'channel': 'other-room'}, kind='channel_create'))['code'] == 'mcp_scope_denied'
+        parent = client.make_message(b, a['handle'], subject='Parent', body='Fixture')
+        p = await execute(b, parent)
+        assert (await sync_pending(a))['ack_frames_submitted'] == 1
+        reply = client.make_message(a, b['handle'], subject='Reply', body='Fixture', reply_to=parent, thread=parent['thread'])
+        sent = await execute(a, reply, expect=pins)
+        assert sent['kind'] == 'sent'
+        # Force only parent retention to expire; the outgoing receipt remains.
+        with sqlite3.connect(directory / 'relay.db') as db:
+            db.execute('UPDATE deliveries SET acked_at=0 WHERE seq=?', (p['seq'],))
+        update(directory, a, {**policy, 'reply': False, 'start': False, 'expires_at': '2000-01-01T00:00:00Z'})
+        lookup = await execute(a, reply, kind='mcp_receipt', expect=pins)
+        assert lookup['state'] == 'accepted' and lookup['receipt']['seq'] == sent['seq'], lookup
+        assert (await execute(a, reply, expect=pins))['code'] == 'mcp_expired'
+        unknown = client.make_message(a, b['handle'], subject='Never sent', body='Fixture')
+        assert (await execute(a, unknown, kind='mcp_receipt', expect=pins))['state'] == 'unknown'
+        with sqlite3.connect(directory / 'relay.db') as db:
+            assert db.execute('SELECT envelope FROM messages WHERE seq=?',(p['seq'],)).fetchone()[0] is None
+            assert db.execute('SELECT accepted FROM mcp_daily_acceptance').fetchone()[0] == 1
+        update(directory, a, {**policy, 'peer_guid': c['expected_guid']})
+        assert (await execute(a, reply, kind='mcp_receipt', expect=pins))['code'] == 'mcp_pin_mismatch'
+        update(directory,a,{**policy,'expires_at':'2099-12-31T23:59:60Z'})
+        assert (await execute(a,unknown,expect=pins))['code']=='mcp_not_enrolled'
+        assert (await execute(b, parent, kind='mcp_receipt', expect={'participant_guid':b['expected_guid'],'peer':a['handle'],'peer_guid':a['expected_guid']}))['code'] == 'mcp_not_enrolled'
+        print('PASS read-only room parity, receipt after disable/expiry/parent prune, peer pin and broad lookup denial')
+
+async def retired_restriction_sticky():
+    async with fixture() as (directory, (a, b)):
+        file=directory/'participants.json'
+        config=json.loads(file.read_text())
+        original=config[a['handle']].copy()
+        config[a['handle']]={'retired':True,'guid':a['expected_guid'],'mcp_outbound':None}
+        file.write_text(json.dumps(config))
+        assert (await execute(b, {}, kind='channel_list'))['kind']=='channel_list'
+        blocked_guid=str(uuid.uuid4());blocked_token=secrets.token_urlsafe(16)
+        blocked={'token_sha256':hashlib.sha256(blocked_token.encode()).hexdigest(),'identity_type':'agent','guid':blocked_guid}
+        config[a['handle']]={**blocked,'mcp_outbound':None}
+        file.write_text(json.dumps(config))
+        assert (await execute(b, {}, kind='channel_list'))['kind']=='channel_list'
+        config[a['handle']]=original
+        c={**a,'handle':'fixture/agent/3','token':blocked_token,'expected_guid':blocked_guid}
+        config[c['handle']]=blocked
+        file.write_text(json.dumps(config))
+        msg=client.make_message(a,b['handle'],subject='Omitted',body='Fixture')
+        assert (await execute(a,msg))['code']=='mcp_not_enrolled'
+        msg=client.make_message(c,b['handle'],subject='Blocked omitted',body='Fixture')
+        assert (await execute(c,msg))['code']=='mcp_not_enrolled'
+        print('PASS retired/blocked explicit restriction remains sticky on activation without grant')
+
 async def all_tests():
     await direct_policy()
     await race_and_live_revocation()
@@ -289,5 +349,7 @@ async def all_tests():
     await same_id_and_rollback()
     await recipient_identity_not_retargeted()
     await expiry_at_acceptance()
+    await receipt_after_narrowing_and_room_reads()
+    await retired_restriction_sticky()
 if __name__ == '__main__':
     asyncio.run(all_tests())

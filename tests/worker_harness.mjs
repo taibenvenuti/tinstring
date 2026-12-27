@@ -1798,4 +1798,75 @@ pass("identical retry after restart");
   pass("restricted grant expiry crossing before transaction is denied without quota or delivery");
 }
 
+// Restricted receipt lookup is distinct from send authority. Existing room
+// read operations remain membership-gated, not new room write authority.
+{
+  const a="recovery/agent/1", b="recovery/agent/2", c="recovery/agent/3";
+  const ids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:"agent",guid:ids[h]}]));
+  const policy={sender_guid:ids[a],peer:b,peer_guid:ids[b],reply:true,start:true,
+    expires_at:"2099-01-01T00:00:00Z",reply_daily:1,start_daily:1};
+  entries[a].mcp_outbound=policy;
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws;
+  const pins={participant_guid:ids[a],peer:b,peer_guid:ids[b]};
+  async function req(ws,frame,kind) {
+    await relay.webSocketMessage(ws,JSON.stringify(frame));return ws.take(kind);
+  }
+  await req(bw,{kind:"channel_create",channel:"read-room",members:[a]},"channel_ok");
+  const list=await req(aw,{kind:"channel_list"},"channel_list");
+  assert(list.channels.some(room=>room.channel==="read-room"));
+  assert.equal((await req(aw,{kind:"thread_status",channel:"read-room",thread:ulid()},"thread_status")).channel,"read-room");
+  assert.equal((await req(aw,{kind:"channel_budget_audit",channel:"read-room"},"error")).code,"not_admin");
+  assert.equal((await req(aw,{kind:"channel_create",channel:"forbidden",members:[]},"error")).code,"mcp_scope_denied");
+  const parent=message(b,a,"Parent"),pr=await send(relay,bw,parent);
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"ack",v:2,deliveries:[pr.key]}));
+  const reply=message(a,b,"Reply",{reply_to:{from:b,id:parent.id},thread:parent.thread});
+  const sent=await req(aw,{kind:"send",message:reply,mcp_expect:pins},"sent");
+  db.prepare("UPDATE deliveries SET acked_at=0 WHERE message_seq=?").run(pr.seq);
+  entries[a].mcp_outbound={...policy,reply:false,start:false,expires_at:"2000-01-01T00:00:00Z"};
+  env.PARTICIPANTS=JSON.stringify(entries);
+  const rec=await req(aw,{kind:"mcp_receipt",message:reply,mcp_expect:pins},"mcp_receipt_result");
+  assert.equal(rec.state,"accepted");assert.equal(rec.receipt.seq,sent.seq);
+  assert.equal(db.prepare("SELECT payload FROM messages WHERE seq=?").get(pr.seq).payload,null);
+  assert.equal((await send(relay,aw,reply)).code,"mcp_expired");
+  assert.equal((await req(aw,{kind:"mcp_receipt",message:message(a,b,"Unknown"),mcp_expect:pins},"mcp_receipt_result")).state,"unknown");
+  assert.equal(db.prepare("SELECT accepted FROM mcp_daily_acceptance").get().accepted,1);
+  entries[a].mcp_outbound={...policy,peer_guid:ids[c]};env.PARTICIPANTS=JSON.stringify(entries);
+  assert.equal((await req(aw,{kind:"mcp_receipt",message:reply,mcp_expect:pins},"error")).code,"mcp_pin_mismatch");
+  entries[a].mcp_outbound={...policy,expires_at:"2099-12-31T23:59:60Z"};env.PARTICIPANTS=JSON.stringify(entries);
+  assert.equal((await send(relay,aw,message(a,b,"Leap second"))).code,"mcp_not_enrolled");
+  entries[a].mcp_outbound=policy;env.PARTICIPANTS=JSON.stringify(entries);
+  await relay.webSocketMessage(bw,JSON.stringify({kind:"ack",v:2,deliveries:[sent.key]}));
+  db.prepare("UPDATE deliveries SET acked_at=0 WHERE message_seq=?").run(sent.seq);
+  db.prepare("UPDATE messages SET received_at=0 WHERE seq=?").run(sent.seq);
+  await relay.prune();
+  assert.equal(db.prepare("SELECT count(*) n FROM restricted_mcp_messages WHERE message_seq=?").get(sent.seq).n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM acceptance_recipients WHERE message_seq=?").get(sent.seq).n,0);
+  pass("receipt lookup after disable/expiry/parent prune, room read parity, rotated pins, malformed expiry and explicit tombstone cleanup");
+}
+
+// A restriction first recorded on a retired or blocked entry is sticky.
+{
+  const a="retired/agent/1",b="retired/agent/2",c="retired/agent/3";
+  const ga=crypto.randomUUID(),gb=crypto.randomUUID(),gc=crypto.randomUUID();
+  const entries={[a]:{retired:true,guid:ga,mcp_outbound:null},
+    [b]:{token_sha256:sha256(b),identity_type:"agent",guid:gb}};
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const bw=(await connect(relay,ctx,b,b)).ws;
+  // Re-enrollment of the tombstoned handle with a different GUID is blocked.
+  entries[a]={token_sha256:sha256(c),identity_type:"agent",guid:gc,mcp_outbound:null};
+  env.PARTICIPANTS=JSON.stringify(entries);
+  await relay.webSocketMessage(bw,JSON.stringify({kind:"ping"}));bw.take("pong");
+  entries[a]={token_sha256:sha256(a),identity_type:"agent",guid:ga};
+  entries[c]={token_sha256:sha256(c),identity_type:"agent",guid:gc};
+  env.PARTICIPANTS=JSON.stringify(entries);
+  const aw=(await connect(relay,ctx,a,a)).ws,cw=(await connect(relay,ctx,c,c)).ws;
+  assert.equal((await send(relay,aw,message(a,b,"Retired policy omitted"))).code,"mcp_not_enrolled");
+  assert.equal((await send(relay,cw,message(c,b,"Blocked policy omitted"))).code,"mcp_not_enrolled");
+  pass("retired and blocked explicit restrictions survive later activation without grant");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

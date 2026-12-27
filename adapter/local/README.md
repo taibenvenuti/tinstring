@@ -107,8 +107,9 @@ following is a fictitious example (no real token):
 }
 ```
 
-This is one direct peer, ordinary `message` only, with no approvals,
-mentions, rooms or broadcasts. Replies must refer to an actual retained
+This is one direct outbound peer, ordinary `message` only, with no approvals,
+mentions, room sends/mutations or broadcasts. Existing room inbox reception,
+membership-gated reads and auth snapshot remain unchanged. Replies must refer to an actual retained
 direct message accepted from the pinned peer for this identity; a parent
 from before recipient GUID capture, a different recipient/thread or a
 re-enrolled identity cannot qualify. New starts create their own thread.
@@ -119,7 +120,7 @@ cannot receive or acknowledge previously accepted restricted mail. The expiry
 is a whole-second UTC timestamp ending `Z`.
 
 Restriction is sticky for the enrollment GUID and credential digest once
-recorded. Removing or corrupting the grant, rotating credentials on the
+recorded, including explicit restrictions on retired or blocked entries. Removing or corrupting the grant, rotating credentials on the
 same identity, or reusing its token under another identity does not silently
 restore unrestricted sends. To revoke, set both booleans false or remove
 the grant/participant. A new unrestricted enrollment must use a distinct
@@ -154,14 +155,19 @@ relay/token cannot be used to send via these tools.
    Both take a subject and plaintext body; there is no recipient argument.
 3. An `accepted` result confirms relay acceptance, not human reading.
    Repeating an identical local request returns its durable state, not a
-   second send. Changed content under the same request ID is a conflict.
+   second send, even after the local parent is pruned. Changed content
+   under the same request ID is a conflict.
 4. If `prepared`, no send was submitted; an explicit call with the same
    arguments may attempt it within the one-hour local preparation window.
    If `inflight`, wait for the attempt or lease to resolve. If
    `outcome_unknown`, do **not** retry a send or invent another ID. Call
    `tinstring_local_reconcile` to look up that exact acceptance, without
-   sending or consuming a quota. Missing or inaccessible proof remains
-   unknown, including after retention or revocation; owner judgment is
+   sending or consuming a quota. The same receipt can be recovered after
+   local or relay send switches are turned off, after send expiry, or
+   after the original parent is pruned, provided the valid restricted
+   configuration and current identity pins still match and acceptance
+   proof remains. Removed/malformed config, changed pins or receipt
+   retention leave the result unknown; owner judgment is
    required before any new intentional message. `denied` is terminal for
    that local request. `expired` is an unsent local preparation that aged out.
 

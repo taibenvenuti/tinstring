@@ -1569,11 +1569,18 @@ class Relay:
             for handle, guid, display, retired in plan["writes"]:
                 self.store.write_identity(db_rows, handle, guid, display,
                                           retired)
-            # A restricted credential cannot silently become broad by omitting policy.
-            db.executemany("INSERT OR IGNORE INTO restricted_mcp_identities VALUES (?)",
-                [(entry["guid"],) for entry in plan["effective"].values() if "mcp_outbound" in entry])
-            db.executemany("INSERT OR IGNORE INTO restricted_mcp_credentials VALUES (?)",
-                [(entry["token_sha256"],) for entry in plan["effective"].values() if "mcp_outbound" in entry])
+            # Record owner restriction even if an entry is retired or blocked.
+            # Later successful activation must not silently broaden the identity
+            # or credential merely because the policy was removed.
+            for entries in (raw_active, raw_retired, plan["effective"], plan["effective_retired"]):
+                for handle, entry in entries.items():
+                    if "mcp_outbound" not in entry:
+                        continue
+                    guid = entry.get("guid") or db_rows.get(handle, {}).get("guid")
+                    if guid:
+                        db.execute("INSERT OR IGNORE INTO restricted_mcp_identities VALUES (?)", (guid,))
+                    if entry.get("token_sha256"):
+                        db.execute("INSERT OR IGNORE INTO restricted_mcp_credentials VALUES (?)", (entry["token_sha256"],))
             db.execute("COMMIT")
         except Exception:
             if begun:  # never roll back a caller's transaction
@@ -2441,7 +2448,7 @@ class Relay:
             "SELECT 1 FROM restricted_mcp_identities WHERE guid=? UNION ALL "
             "SELECT 1 FROM restricted_mcp_credentials WHERE token_sha256=?", (guid, credential)).fetchone())
 
-    def _mcp_acceptance(self, handle, ws, envelope, expect=None):
+    def _mcp_acceptance(self, handle, ws, envelope, expect=None, *, lookup_only=False):
         """Direct, exact one-to-one enrollment; always enforce at acceptance."""
         if not self._restricted_mcp(handle):
             if expect is not None:
@@ -2469,7 +2476,7 @@ class Relay:
         except (ValueError, OverflowError, TypeError):
             raise Reject("mcp_not_enrolled", "valid UTC expiry required") from None
         now = time.time()
-        if now >= expires:
+        if not lookup_only and now >= expires:
             raise Reject("mcp_expired", "outbound enrollment expired")
         peer = grant["peer"]
         if expect is not None and (not isinstance(expect, dict) or
@@ -2485,11 +2492,14 @@ class Relay:
             raise Reject("mcp_scope_denied", "only direct ordinary messages are enrolled")
         key = envelope["reply_to"]
         op = "reply" if key is not None else "start"
-        if not grant[op]:
+        if not lookup_only and not grant[op]:
             raise Reject("mcp_operation_denied", "operation is not enrolled")
         if key is None:
             if envelope["thread"] != envelope["id"]:
                 raise Reject("mcp_bad_parent", "start must create its own thread")
+        elif lookup_only:
+            if key["from"] != peer:
+                raise Reject("mcp_bad_parent", "reply receipt must name the pinned peer")
         else:
             parent = self.store.find(peer, key["id"]) if key["from"] == peer else None
             if (parent is None or parent["envelope"] is None or parent["channel"] is not None or
@@ -2514,11 +2524,14 @@ class Relay:
                                        self.tombstone_days)
             if lookup_only and expect is None:
                 raise Reject("mcp_not_enrolled", "restricted identity pins required for receipt lookup")
-            quota = self._mcp_acceptance(handle, ws, envelope, expect)
+            quota = self._mcp_acceptance(handle, ws, envelope, expect, lookup_only=lookup_only)
             existing = self.store.find(handle, envelope["id"])
             if existing is not None:
                 if existing["envelope_hash"] == \
                         sha256_hex(canonical_json(envelope)):
+                    if lookup_only and not self.store.db.execute(
+                            "SELECT 1 FROM restricted_mcp_messages WHERE seq=?", (existing["seq"],)).fetchone():
+                        raise Reject("mcp_replay_identity", "existing receipt is not a restricted acceptance")
                     if quota is not None and (existing["sender_guid_verified"] != 1 or
                             existing["sender_guid"] != quota[0] or not self.store.accepted_recipient(
                                 existing["seq"], envelope["to"][0], self.identity_for(envelope["to"][0])["guid"])):
