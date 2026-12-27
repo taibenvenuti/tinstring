@@ -148,7 +148,11 @@ def bootstrap(args):
     print(f"Relay (run separately): (umask 077; {shlex.join(command)})")
     print(f"Host A configuration: {root / 'a/mcp.json'}")
     print(f"Host B configuration: {root / 'b/mcp.json'}")
-    print(f"Outbound flags: A reply={args.a_reply}, start={args.a_start}; B reply={args.b_reply}, start={args.b_start}")
+    for i, label in enumerate(("A", "B")):
+        j = 1 - i
+        reply, start = operations[i]
+        print(f"{label}: {handles[i]} (GUID {guids[i]}) -> {handles[j]} (GUID {guids[j]}); "
+              f"reply={str(reply).lower()}, start={str(start).lower()}")
     if any(reply or start for reply, start in operations):
         print(f"Grant expiry: {expires}; each operation capped at {args.daily_limit} per UTC day.")
     else:

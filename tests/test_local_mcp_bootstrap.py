@@ -54,7 +54,18 @@ def check_files(path, result):
         entry = entries[cfg["handle"]]
         assert entry["token_sha256"] == hashlib.sha256(cfg["token"].encode()).hexdigest()
         assert entry["guid"] == cfg["expected_guid"]
-        assert entry["mcp_outbound"]["peer_guid"] == configs[1-i]["expected_guid"]
+        grant = entry["mcp_outbound"]
+        peer = configs[1-i]
+        assert grant["peer_guid"] == peer["expected_guid"]
+        label = ("A", "B")[i]
+        expected = (f'{label}: {cfg["handle"]} (GUID {cfg["expected_guid"]}) -> '
+                    f'{peer["handle"]} (GUID {peer["expected_guid"]}); '
+                    f'reply={str(grant["reply"]).lower()}, start={str(grant["start"]).lower()}')
+        assert expected in result.stdout.splitlines()
+        if grant["reply"] or grant["start"]:
+            assert (f'Grant expiry: {grant["expires_at"]}; each operation capped at '
+                    f'{grant["reply_daily"]} per UTC day.') in result.stdout.splitlines()
+            assert grant["reply_daily"] == grant["start_daily"]
         assert cfg["token"] not in result.stdout + result.stderr
         assert cfg["token"] not in (path / "participants.json").read_text()
         assert all(cfg["token"] not in (path / name / "mcp.json").read_text() for name in ("a", "b"))
@@ -145,6 +156,8 @@ async def run():
                 rid = (await call("new_request_id"))["request_id"]
                 sent = await call("start", {"request_id": rid, "subject": "Hello", "body": "Fixture"})
                 assert sent["state"] == "accepted", sent
+                exhausted = await execute(a, client.make_message(a, B, subject="Second start", body="Fixture"))
+                assert exhausted["code"] == "mcp_quota_exhausted", exhausted
             async with host(exchange / "b") as (_, call):
                 assert (await call("sync"))["ack_frames_submitted"] == 1
                 row = (await call("inbox"))["messages"][0]
@@ -169,7 +182,27 @@ async def run():
             update(exchange, a, {**grant, "expires_at": "2000-01-01T00:00:00Z"})
             expired = await execute(a, client.make_message(a, B, subject="Expired", body="Fixture"))
             assert expired["code"] == "mcp_expired", expired
-    print("PASS fresh config modes/pins, no secrets in output, unsafe paths refused, default five tools and raw sends denied, real offline SDK start/reply, asymmetric raw denial, reply quota and expiry, quoted path, inherited monitor off")
+        # Independently validate a receive-only mailbox that has a real
+        # retained eligible parent from its only permitted peer.
+        receive_only = parent / "receive-only"
+        result = setup(receive_only, "--a-start", "--grant-hours", "1",
+                       "--daily-limit", "1", port=local_port())
+        a, b = check_files(receive_only, result)
+        assert "outbound" not in b
+        async with generated_relay(result):
+            parent_message = client.make_message(a, B, subject="Real parent", body="Fixture")
+            assert (await execute(a, parent_message))["kind"] == "sent"
+            async with host(receive_only / "b") as (tools, call):
+                assert len(tools) == 5 and "tinstring_local_reply" not in tools
+                assert (await call("sync"))["ack_frames_submitted"] == 1
+                row = (await call("inbox"))["messages"][0]
+                key = {k: row[k] for k in ("from", "id")}
+                assert key == {"from": A, "id": parent_message["id"]}
+                assert (await call("message", {"key": key}))["message"]["thread"] == parent_message["thread"]
+                denied = await execute(b, client.make_message(b, A, subject="Denied reply", body="Fixture",
+                                                             thread=parent_message["thread"], reply_to=key))
+                assert denied["code"] == "mcp_operation_denied", denied
+    print("PASS fresh config modes/pins, no secrets in output, unsafe paths refused, default five tools and raw sends denied, real offline SDK start/reply, asymmetric raw denial, both quotas and expiry, valid-parent receive-only refusal, exact pinned summary, quoted path, inherited monitor off")
 
 
 if __name__ == "__main__":

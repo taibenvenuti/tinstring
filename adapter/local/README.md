@@ -99,8 +99,8 @@ four independent flags are `--a-start`, `--a-reply`, `--b-start`,
 `--b-reply`. Any enabled operation requires explicit grant duration
 (`--grant-hours`, 1–720) and per-operation UTC-day cap
 (`--daily-limit`, 1–1000). The example grants 24 hours and five messages
-per operation. Check the printed expiry and limits before starting the
-relay. No room sends or broadcasts are enabled.
+per operation. Check the printed participant and peer handles/GUIDs,
+operation flags, expiry and limits before starting the relay. No room sends or broadcasts are enabled.
 
 1. Copy the printed relay command into a separate terminal; it starts
    the new loopback relay with only the generated enrollment and database.
