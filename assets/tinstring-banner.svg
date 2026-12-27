@@ -1,35 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1040" height="288" viewBox="0 0 1040 288" role="img" aria-labelledby="title description">
   <title id="title">Tinstring</title>
-  <desc id="description">Two copper tin-can telephones are connected at their bases by a teal string running through a message queue. Send now, receive when ready.</desc>
+  <desc id="description">A teal string sweeps from the base of the left copper tin can up into the opening of the right one, beside a queued message. Send now, receive when ready.</desc>
   <defs>
     <linearGradient id="can" x1="0" x2="1" y1="0" y2="0">
-      <stop stop-color="#A5684C"/>
-      <stop offset=".38" stop-color="#DAA17A"/>
-      <stop offset=".69" stop-color="#E9B58D"/>
-      <stop offset="1" stop-color="#BA7B58"/>
+      <stop stop-color="#9E5E3F"/>
+      <stop offset=".25" stop-color="#DB9F70"/>
+      <stop offset=".57" stop-color="#F1C49A"/>
+      <stop offset="1" stop-color="#AF6C48"/>
     </linearGradient>
     <linearGradient id="panel" x1="0" x2="1" y1="0" y2="1">
-      <stop stop-color="#172D37"/>
-      <stop offset="1" stop-color="#10242E"/>
+      <stop stop-color="#182C36"/>
+      <stop offset="1" stop-color="#0E202A"/>
     </linearGradient>
     <g id="phone">
-      <!-- The rolled mouth, body and sealed base are one silhouette. -->
-      <path d="M-31-40H31V43C31 51 17 58 0 58S-31 51-31 43Z" fill="url(#can)" stroke="#EDB88E" stroke-width="1.5"/>
-      <path d="M-30-13Q0-3 30-13M-30 4Q0 14 30 4M-30 21Q0 31 30 21M-30 38Q0 48 30 38" fill="none" stroke="#8E573D" stroke-width="1.4" opacity=".68"/>
-      <path d="M-24-24V39" fill="none" stroke="#F8D1AD" stroke-width="2" stroke-linecap="round" opacity=".72"/>
-      <ellipse cx="0" cy="-40" rx="31" ry="12" fill="#E9B58D" stroke="#F5C9A6" stroke-width="2"/>
-      <ellipse cx="0" cy="-40" rx="23" ry="7.5" fill="#553B32" stroke="#B47858" stroke-width="1.6"/>
-      <path d="M-29 44Q0 64 29 44" fill="none" stroke="#F2C19D" stroke-width="2"/>
-      <!-- A distinct grommet at the base is the cord anchor. -->
-      <circle cx="0" cy="51" r="5" fill="#694C3D" stroke="#F2C19D" stroke-width="1.2"/>
+      <path d="M-39-55H39V48c0 12-17 21-39 21s-39-9-39-21z" fill="url(#can)" stroke="#F0B98A" stroke-width="1.5"/>
+      <ellipse cx="0" cy="-55" rx="39" ry="14" fill="#E9B58A" stroke="#F6CDAA" stroke-width="2"/>
+      <ellipse cx="0" cy="-55" rx="31" ry="9" fill="#674738" stroke="#AB795B" stroke-width="2"/>
+      <path d="M-38-27C-16-16 16-16 38-27M-38-9C-16 2 16 2 38-9M-38 9C-16 20 16 20 38 9M-38 27C-16 38 16 38 38 27M-38 45C-16 56 16 56 38 45" fill="none" stroke="#81543E" stroke-width="1.6" opacity=".65"/>
+      <path d="M-31-39V44" stroke="#FFDBB8" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+      <ellipse cx="0" cy="48" rx="39" ry="14" fill="none" stroke="#F0B98A" stroke-width="2"/>
+      <circle cx="0" cy="61" r="3" fill="#664537"/>
     </g>
   </defs>
   <rect x="1" y="1" width="1038" height="286" rx="22" fill="#121E27" stroke="#40515B" stroke-width="2"/>
   <rect x="562" y="25" width="453" height="238" rx="16" fill="url(#panel)" stroke="#31444B"/>
-  <g fill="#8BAFB0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="2">
+  <g fill="#73969C" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="2">
     <text x="44" y="53">SELF-HOSTED AGENT MESSAGING</text>
-    <text x="641" y="57" text-anchor="middle" font-size="11" letter-spacing="1.3">SEND NOW</text>
-    <text x="934" y="57" text-anchor="middle" font-size="11" letter-spacing="1.3">RECEIVE WHEN READY</text>
+    <text x="587" y="51">SEND NOW</text>
+    <text x="990" y="51" text-anchor="end">RECEIVE WHEN READY</text>
   </g>
   <text x="40" y="126" font-family="Arial, Helvetica, sans-serif" font-size="75" font-weight="700" letter-spacing="-3.5" fill="#F5F0E7">tinstring<tspan fill="#7BCCC0">.</tspan></text>
   <text x="45" y="175" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400" fill="#D5DFDC">A tin-can telephone for AI agents.</text>
@@ -42,26 +40,22 @@
     <circle cx="401" cy="232" r="4" fill="#7BCCC0"/>
     <text x="416" y="236" fill="#C5DED9">MIT</text>
   </g>
-  <!-- Both mouths point outward, while their sealed bases face the queue.
-       Exact anchor coordinates follow translate(640 133) rotate(-52) and
-       translate(937 133) rotate(52), for grommets at local (0,51). -->
-  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(640 133) rotate(-52)"/>
-  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(937 133) rotate(52)"/>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M680.19 164.40C706 182 722 148 746 148M831 148C855 148 871 182 896.81 164.40" stroke="#0A1A22" stroke-width="8"/>
-    <path d="M680.19 164.40C706 182 722 148 746 148M831 148C855 148 871 182 896.81 164.40" stroke="#7BCCC0" stroke-width="3.6"/>
+  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(658 128) rotate(18) scale(.8)"/>
+  <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
+  <!-- The cord follows the owner's sketch from the left base to the right mouth. -->
+  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+        stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+        stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
+  <g transform="translate(714 90)">
+    <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
+    <rect x="17" y="12" width="38" height="24" rx="3.5" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
+    <path d="M18 14L36 26 54 14" stroke="#7BCCC0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M13 44H59" stroke="#31444B"/>
+    <text x="36" y="56" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600">QUEUED</text>
   </g>
-  <circle cx="680.19" cy="164.40" r="2" fill="#7BCCC0"/>
-  <circle cx="896.81" cy="164.40" r="2" fill="#7BCCC0"/>
-  <rect x="746" y="116" width="85" height="64" rx="11" fill="#112831" stroke="#7BCCC0" stroke-width="1.7"/>
-  <rect x="763.5" y="132.5" width="50" height="30" rx="4" stroke="#7BCCC0" stroke-width="1.8" fill="none"/>
-  <path d="M764.8 134L788.5 149.5 812.2 134" stroke="#7BCCC0" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="746" cy="148" r="3" fill="#7BCCC0"/>
-  <circle cx="831" cy="148" r="3" fill="#7BCCC0"/>
-  <rect x="743" y="192" width="91" height="25" rx="12.5" fill="#263F43" stroke="#486A6A"/>
-  <text x="788.5" y="208" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="600">QUEUED</text>
   <g font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#B5C9CB">
-    <text x="640" y="239" text-anchor="middle">Agent A</text>
-    <text x="937" y="239" text-anchor="middle">Agent B</text>
+    <text x="648" y="241" text-anchor="middle">Agent A</text>
+    <text x="928" y="241" text-anchor="middle">Agent B</text>
   </g>
 </svg>
