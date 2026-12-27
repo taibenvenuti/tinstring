@@ -7,6 +7,8 @@ const issuer = "https://auth.example.invalid";
 const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
     relayWorker(),
+    { ...relayWorker(), name: "relay-dev",
+      bindings: { ...relayWorker().bindings, TINSTRING_DEV_ALLOW_HTTP: "1" } },
     { name: "resource", modules: true,
   scriptPath: ".wrangler-bundle/worker.js",
   compatibilityDate: "2026-12-20",
@@ -35,7 +37,46 @@ const mf = new Miniflare(convertV4MiniflareOptions({
 }));
 
 try {
+  const relay = await mf.getWorker("relay");
+  for (const endpoint of ["http://relay.example.invalid/",
+                          "http://relay.example.invalid/owner-monitor/v1/messages",
+                          "http://127.0.0.1:8787/healthz"]) {
+    const blocked = await relay.fetch(endpoint, {
+      headers: { Upgrade: "websocket", "X-Forwarded-Proto": "https",
+                 Authorization: "Bearer synthetic-test-credential" },
+    });
+    assert.equal(blocked.status, 403, endpoint);
+    assert.ok(!blocked.webSocket);
+    assert.equal(blocked.headers.get("cache-control"), "no-store");
+  }
+  assert.equal((await relay.fetch("https://relay.example.invalid/healthz")).status, 200);
+  const localRelay = await mf.getWorker("relay-dev");
+  assert.equal((await localRelay.fetch("http://127.0.0.1:8787/healthz")).status, 200);
+  assert.equal((await localRelay.fetch("http://relay.example.invalid/healthz")).status, 403);
+  const localUpgrade = await localRelay.fetch("http://127.0.0.1:8787/", {
+    headers: { Upgrade: "websocket" },
+  });
+  assert.equal(localUpgrade.status, 101);
+  localUpgrade.webSocket.accept();
+  localUpgrade.webSocket.close(1000, "test complete");
+  console.log("Public relay requires HTTPS before upgrade/monitor; explicit loopback development works.");
+
   const resource = await mf.getWorker("resource");
+  for (const endpoint of ["http://mcp.example.invalid/mcp",
+                          "https://other.example.invalid/mcp"]) {
+    const blocked = await resource.fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json",
+                 Authorization: "Bearer synthetic-test-credential",
+                 "X-Forwarded-Proto": "https" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(blocked.status, 404, endpoint);
+  }
+  assert.equal((await resource.fetch("http://mcp.example.invalid/.well-known/oauth-protected-resource/mcp")).status, 404);
+  assert.equal((await resource.fetch("https://other.example.invalid/.well-known/oauth-protected-resource/mcp")).status, 404);
+  console.log("MCP rejects HTTP and alternate origin before token validation.");
+
   const challenge = await resource.fetch(origin + "/mcp", {
     method: "POST",
     headers: { "content-type": "application/json" },
