@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1040" height="288" viewBox="0 0 1040 288" role="img" aria-labelledby="title description">
   <title id="title">Tinstring</title>
-  <desc id="description">A pair of copper tin-can telephones joined by a teal string, on a dark blue background. Send now, receive when ready.</desc>
+  <desc id="description">A teal string sweeps from the base of the left copper tin can up into the opening of the right one, beside a queued message. Send now, receive when ready.</desc>
   <defs>
     <linearGradient id="can" x1="0" x2="1" y1="0" y2="0">
       <stop stop-color="#9E5E3F"/>
@@ -40,17 +40,20 @@
     <circle cx="401" cy="232" r="4" fill="#7BCCC0"/>
     <text x="416" y="236" fill="#C5DED9">MIT</text>
   </g>
-  <path d="M640 180C684 244 731 188 788 154S905 103 936 180" stroke="#0A1A22" stroke-width="9" fill="none" stroke-linecap="round"/>
-  <path d="M640 180C684 244 731 188 788 154S905 103 936 180" stroke="#7BCCC0" stroke-width="3" fill="none" stroke-linecap="round"/>
   <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(658 128) rotate(18) scale(.8)"/>
   <use href="#phone" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#phone" transform="translate(917 128) rotate(-18) scale(.8)"/>
-  <g transform="translate(747 123)">
-    <rect width="83" height="48" rx="12" fill="#10232C" stroke="#7BCCC0" stroke-width="1.6"/>
-    <rect x="18" y="15" width="47" height="18" rx="3" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
-    <path d="M19 16L42 27 64 16" stroke="#7BCCC0" stroke-width="1.5" fill="none"/>
+  <!-- The cord follows the owner's sketch from the left base to the right mouth. -->
+  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+        stroke="#0A1A22" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <path d="M642.92 174.41C646 205 668 219 697 216C742 215 771 184 793 149C816 113 818 62 854 58C870 56 889 71 903.40 86.15"
+        stroke="#7BCCC0" stroke-width="3.6" fill="none" stroke-linecap="round"/>
+  <g transform="translate(714 90)">
+    <rect width="72" height="66" rx="11" fill="#10232C" stroke="#7BCCC0" stroke-width="1.5"/>
+    <rect x="17" y="12" width="38" height="24" rx="3.5" stroke="#7BCCC0" fill="none" stroke-width="1.5"/>
+    <path d="M18 14L36 26 54 14" stroke="#7BCCC0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M13 44H59" stroke="#31444B"/>
+    <text x="36" y="56" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600">QUEUED</text>
   </g>
-  <rect x="743" y="191" width="91" height="26" rx="13" fill="#253F43" stroke="#486A6A"/>
-  <text x="788.5" y="208" text-anchor="middle" fill="#D5ECE7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="600">QUEUED</text>
   <g font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#B5C9CB">
     <text x="648" y="241" text-anchor="middle">Agent A</text>
     <text x="928" y="241" text-anchor="middle">Agent B</text>
