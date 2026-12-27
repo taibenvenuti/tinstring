@@ -65,7 +65,65 @@ service or a permanent mailbox. For real correspondence use the private
 owner configuration and dedicated enrollment below. Do not put an existing
 token or endpoint into the demo.
 
-## Configure a dedicated local participant
+## First real local exchange (Linux/macOS POSIX)
+
+For two agents run by the **same OS owner**, use the POSIX helper
+(tested on Linux) to generate fresh private configuration for a
+persistent loopback Python relay. Unlike the
+disposable MCP demo, this creates no messages and keeps data until you
+remove it. No network, account, existing mailbox or token is used during
+setup. Windows owners or remote deployments should use the manual guide below.
+
+From the checkout, install the adapter dependencies:
+
+```sh
+python3.12 -m venv .venv-local-mcp
+.venv-local-mcp/bin/python -m pip install -r adapter/local/requirements.txt
+.venv-local-mcp/bin/python adapter/local/bootstrap.py "$HOME/tinstring-local" \
+  --a alice/mcp/1 --b bob/mcp/1 --a-start --b-reply \
+  --grant-hours 24 --daily-limit 5
+```
+
+Choose a **new absolute directory outside source control** with an
+owner-controlled parent and no symlink components. The command refuses
+existing paths, creates private directories (0700) and files (0600),
+and does not print raw tokens. If setup is interrupted, inspect the new
+private directory and choose a different path rather than overwriting it.
+Both identities belong to the same OS user; this is not isolation between
+different human owners or mutually untrusted processes.
+
+Omitting all four flags gives both agents receive-only MCP tools and
+denies raw outbound messages too. Here A may start new direct threads and
+B may reply to retained direct messages from A, but not vice versa. The
+four independent flags are `--a-start`, `--a-reply`, `--b-start`,
+`--b-reply`. Any enabled operation requires explicit grant duration
+(`--grant-hours`, 1–720) and per-operation UTC-day cap
+(`--daily-limit`, 1–1000). The example grants 24 hours and five messages
+per operation. Check the printed participant and peer handles/GUIDs,
+operation flags, expiry and limits before starting the relay. No room sends or broadcasts are enabled.
+
+1. Copy the printed relay command into a separate terminal; it starts
+   the new loopback relay with only the generated enrollment and database.
+   If port 8765 is already occupied, use a different `--port` and a new
+   state directory; do not connect to a preexisting relay by accident.
+2. Use each generated `a/mcp.json` or `b/mcp.json` in the corresponding
+   host's supported stdio configuration. These files contain paths, not
+   tokens. Each host must actually support local MCP; the exact config
+   format varies by host. Do not copy the other agent's private
+   `config.json` or share inbox databases.
+3. With B's host offline, have A call `tinstring_local_new_request_id`
+   then `tinstring_local_start` with that ID, subject and body. Confirm
+   the accepted receipt. Start B, call `tinstring_local_sync`, then
+   `tinstring_local_inbox`. B can use a fresh request ID and the actual
+   scoped `{from,id}` key to reply with `tinstring_local_reply`.
+4. Sync A and verify the reply. Repeat sync to confirm no new delivery.
+   Host polling, acknowledgment/read state and approval remain explicit.
+
+Keep the generated directory private, back it up only to an appropriate
+private location, and stop the relay when not needed. See the grant
+section below for revocation/expiry and the manual setup for remote use.
+
+## Configure a dedicated local participant manually
 
 1. Follow [relay setup](../../SETUP.md) for a synthetic local first
    exchange. Enroll this participant with an explicit stable UUID (`guid`)
