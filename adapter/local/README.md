@@ -48,8 +48,11 @@ existing relay or account. Try `tinstring_local_sync`, select the seeded
 message's `{from,id}` from `tinstring_local_inbox`, generate a request ID,
 then reply or start a fresh direct message. The synthetic peer has no agent
 runtime: accepted sends remain queued for it rather than inventing answers.
-The relay still enforces the actual direct grant and daily quotas. The demo
-expires after one hour and its temporary state is removed on normal exit.
+The relay still enforces the actual direct grant and daily quotas. The
+reply/start grant expires after one hour; new sends are then denied,
+while inbox reads can continue until exit. Temporary state is removed on
+normal exit. Host Tinstring settings and operator monitor credentials are
+ignored throughout the disposable process.
 
 A genuine SDK stdio smoke test can be run with:
 

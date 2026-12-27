@@ -10,6 +10,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import sys
@@ -53,6 +54,11 @@ async def seed_peer(cfg):
 
 
 async def main():
+    # This process is for the disposable fixture only. Do not retain host
+    # Tinstring settings for request-time code such as owner_monitor.
+    for name in tuple(os.environ):
+        if name.startswith(("TINSTRING_", "M2M_")) or name == "IDENTITY_RENAMES":
+            del os.environ[name]
     tokens = {h: secrets.token_urlsafe(32) for h in (LOCAL, PEER)}
     guids = {h: str(uuid.uuid4()) for h in (LOCAL, PEER)}
     with tempfile.TemporaryDirectory(prefix="tinstring-mcp-demo-") as temp:
