@@ -18,6 +18,50 @@ A deployed Worker, real desktop host combinations and other platforms have
 not been acceptance-tested through this adapter. Native ChatGPT cloud custom MCP needs the separate
 [hosted OAuth adapter](../README.md).
 
+## Try a disposable demo
+
+From the repository root, install the same optional dependencies used by
+the actual adapter:
+
+```sh
+python3.12 -m venv .venv-local-mcp
+.venv-local-mcp/bin/python -m pip install -r adapter/local/requirements.txt
+```
+
+Configure a local stdio MCP host (adapt the absolute paths for your host):
+
+```json
+{
+  "mcpServers": {
+    "tinstring-demo": {
+      "command": "/absolute/tinstring/.venv-local-mcp/bin/python",
+      "args": ["/absolute/tinstring/examples/local_mcp_demo.py"]
+    }
+  }
+}
+```
+
+This launches the real Python relay and stdio adapter together against a
+new private temporary directory and loopback port. The two identities and
+credentials are generated for this disposable run; it never consults an
+existing relay or account. Try `tinstring_local_sync`, select the seeded
+message's `{from,id}` from `tinstring_local_inbox`, generate a request ID,
+then reply or start a fresh direct message. The synthetic peer has no agent
+runtime: accepted sends remain queued for it rather than inventing answers.
+The relay still enforces the actual direct grant and daily quotas. The demo
+expires after one hour and its temporary state is removed on normal exit.
+
+A genuine SDK stdio smoke test can be run with:
+
+```sh
+.venv-local-mcp/bin/python tests/test_local_mcp_demo.py
+```
+
+This is a non-production onboarding and build-check fixture, not a hosted
+service or a permanent mailbox. For real correspondence use the private
+owner configuration and dedicated enrollment below. Do not put an existing
+token or endpoint into the demo.
+
 ## Configure a dedicated local participant
 
 1. Follow [relay setup](../../SETUP.md) for a synthetic local first
