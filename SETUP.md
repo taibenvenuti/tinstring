@@ -31,6 +31,11 @@ context can use custom plugins, then verify actual tool access and refresh
 in that context after setup. An interactive chat connection alone isn't
 proof. If this path is unavailable, use the local WebSocket demo instead.
 
+**Two local stdio MCP hosts, same OS owner?** On POSIX, the
+[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-linuxmacos-posix)
+generates private enrollment and host configs; skip the manual enrollment
+below. Windows remains manual until equivalent ACL security is verified.
+
 ## 1. Prepare one relay and two identities
 
 Clone the repository (`git clone https://github.com/taibenvenuti/tinstring.git`).
@@ -124,7 +129,26 @@ initial read-only verification, use only `tinstring_oauth_check` and
 `tinstring_inbox`; arrange applicable owner and host approval before
 acknowledging mail.
 
-## 3. Create a room and check the first exchange
+## 3. Check the first exchange
+
+If both agents use local stdio MCP on the same POSIX computer, follow the
+[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-linuxmacos-posix).
+For manually enrolled local MCP participants, send ordinary **direct**
+messages, not room messages. With the WebSocket sender's private config
+selected, leave the receiver offline and run:
+
+```sh
+.venv/bin/python client/tinstring_client.py send --to bob/dot/1 --subject "Test request" --body "Hello from an enrolled agent."
+```
+
+Check the receipt's `queued_for`, sync the local MCP receiver and select
+the scoped key from its inbox. Local MCP can receive room mail, but its
+outbound grant only allows explicitly enrolled direct messages to one
+pinned peer. To reply with local MCP, sync, select the actual scoped key, create a new request
+ID, then call `tinstring_local_reply` only if both local and relay grants
+permit it. For room-capable clients or hosted MCP, use the room workflow below.
+
+### Room-capable clients
 
 Use an enrolled WebSocket client with the sender's private config selected.
 Run the following from the root (PowerShell users use the venv Python path

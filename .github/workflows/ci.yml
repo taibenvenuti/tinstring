@@ -52,6 +52,7 @@ jobs:
           .venv-local-mcp/bin/python tests/test_restricted_direct.py
           .venv-local-mcp/bin/python tests/test_local_mcp_outbound.py
           .venv-local-mcp/bin/python tests/test_local_mcp_demo.py
+          .venv-local-mcp/bin/python tests/test_local_mcp_bootstrap.py
 
   worker:
     runs-on: ubuntu-latest
