@@ -345,7 +345,7 @@ class Inbox:
         " notify_next_at REAL, notify_last_outcome TEXT,"
         " PRIMARY KEY (sender, id))")
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, import_legacy=True):
         path = Path(path).expanduser()
         if path.suffix == ".jsonl":
             self.legacy_path = path
@@ -368,7 +368,8 @@ class Inbox:
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS meta("
                 "key TEXT PRIMARY KEY, value TEXT)")
-            self._import_legacy_once()
+            if import_legacy:
+                self._import_legacy_once()
 
     def _migrate(self):
         cols = [r[1] for r in
@@ -786,6 +787,43 @@ async def _ack(ws, keys):
                               "deliveries": deliveries}))
 
 
+def decode_delivery_frame(frame, *, require_scoped_key=False):
+    """Decode one delivery without logging message contents or mutating state.
+
+    Legacy CLI tolerates missing key; strict integrations can require it.
+    Return (key, message, seq), or None for malformed/mismatched frames.
+    """
+    if not isinstance(frame, dict) or frame.get("kind") != "message":
+        return None
+    msg = frame.get("message")
+    if not isinstance(msg, dict) or not msg.get("id") or not msg.get("from"):
+        return None
+    key = frame.get("key")
+    if require_scoped_key:
+        if not isinstance(key, dict) or set(key) != {"from", "id"}:
+            return None
+    elif not key:
+        key = {"from": msg["from"], "id": msg["id"]}
+    try:
+        if normalize_key(key) != (msg["from"], msg["id"]):
+            return None
+    except (ValueError, KeyError, TypeError):
+        return None
+    # Merge relay identity surfaces into the stored local copy; envelope
+    # remains unchanged on the wire.
+    msg = {**msg, **{k: frame[k] for k in
+                    ("from_display_name", "from_guid", "from_guid_verified")
+                    if k in frame}}
+    return key, msg, frame.get("seq")
+
+
+async def store_and_ack_delivery(ws, inbox, delivery):
+    """Commit once before submitting a scoped transport acknowledgement."""
+    key, msg, seq = delivery
+    inbox.append(msg, seq=seq)
+    await _ack(ws, [key])
+
+
 async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
     """Handle an incoming frame. Returns True if consumed here.
 
@@ -796,26 +834,12 @@ async def _handle_frame(ws, inbox, frame, on_message=None, surface=False):
     """
     kind = frame.get("kind") if isinstance(frame, dict) else None
     if kind == "message":
-        msg = frame.get("message")
-        if not isinstance(msg, dict) or not msg.get("id") \
-                or not msg.get("from"):
-            print(f"ignoring malformed message frame: {frame!r}",
+        delivery = decode_delivery_frame(frame)
+        if delivery is None:
+            print("ignoring malformed or mismatched delivery frame",
                   file=sys.stderr, flush=True)
             return True
-        key = frame.get("key") or {"from": msg["from"], "id": msg["id"]}
-        if normalize_key(key) != (msg["from"], msg["id"]):
-            print(f"delivery key mismatch, ignoring: {frame!r}",
-                  file=sys.stderr, flush=True)
-            return True
-        # Merge relay identity surfaces into the stored local copy
-        # (envelope on the wire is unchanged): display name, sender
-        # GUID and its provenance.
-        msg = {**msg,
-               **{k: frame[k] for k in
-                  ("from_display_name", "from_guid",
-                   "from_guid_verified") if k in frame}}
-        inbox.append(msg, seq=frame.get("seq"))  # commits first
-        await _ack(ws, [key])
+        await store_and_ack_delivery(ws, inbox, delivery)
         if surface:
             await inbox.dispatch_notifications_async(on_message)
         return True
