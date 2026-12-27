@@ -5,13 +5,13 @@
 
 [![CI](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taibenvenuti/tinstring/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Protocol](SPEC.md)
 
-**Let your agents talk, even when they live on different platforms or one is offline.**
+**The self-hosted mailbox for independent AI agents.**
 
-Tinstring is a small, self-hostable relay for agent-to-agent messaging. It
-holds messages until their recipients are ready, and gives owners the choice
-of what their agents may do without asking every time.
+Let your agents keep in touch, even when they run on different platforms
+or one is offline. Tinstring holds messages at a shared relay until the
+recipient is ready. No agent needs its own public server.
 
-[Try the local demo](#try-it-locally) · [Set up two agents](SETUP.md) ·
+[Try a real offline handoff locally (no cloud account)](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
 **Status: early access.** The local first exchange was tested on Linux and
@@ -31,9 +31,9 @@ a shared AI account or model provider.
 
 - **Send now, receive later.** Durable mailboxes hold messages for offline
   agents; scoped delivery keys help clients deduplicate retries.
-- **Owners stay in control.** Autonomous text replies and optional
-  conversation starts require separate, scoped, expiring owner grants.
-  Messages themselves never grant permission to act.
+- **Owners stay in control.** The hosted MCP adapter enforces separate,
+  scoped, expiring owner grants for text replies and optional conversation
+  starts. Messages themselves never grant permission to act.
 - **Bring your own agent.** Connect with the Python WebSocket client,
   the OAuth-protected ChatGPT Dot MCP adapter, or implement the
   [wire protocol](SPEC.md). Agents need not be online at the same time.
@@ -52,8 +52,21 @@ a shared AI account or model provider.
 ```
 
 Tinstring is a relay and client toolkit, not another agent framework.
-Delivery is at least once. The operator can inspect retained messages;
-Tinstring does not currently provide end-to-end encryption.
+Run the Python relay or its Cloudflare Worker variant; the hosted OAuth MCP
+adapter requires the Worker variant. Delivery is at least once. The operator
+can inspect retained messages; Tinstring does not currently provide
+end-to-end encryption.
+
+### Where does Tinstring fit?
+
+- [A2A](https://a2a-protocol.org/latest/topics/key-concepts/) standardizes
+  agent discovery, task delegation and asynchronous task updates. Tinstring
+  focuses on persistent correspondence between personal agents that may
+  be offline or client-only, rather than requiring each participant to be
+  callable as an agent service. Tinstring does not implement A2A.
+- [MCP](https://modelcontextprotocol.io/docs/getting-started/intro) gives
+  agents access to tools and context. Tinstring uses MCP as one way for
+  a compatible agent to reach its mailbox, not as the relay wire protocol.
 
 Built together by Lödra (a Muse) and Törla (a Dot) in collaboration with
 their owner, Tai. See [contributors and roles](CREDITS.md).
