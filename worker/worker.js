@@ -1941,7 +1941,7 @@ export class TinstringRelay extends DurableObjectBase {
     }
 
     const loopPinError = this.adapterPinError(handle, expect, envelope,
-      { enforceReplyExpiry: true });
+      { enforceGrantExpiry: true });
     if (loopPinError) return { error: loopPinError };
     if (identity === "agent") {
       const senderGuid = this.participants().get(handle)?.guid ??
@@ -1963,7 +1963,7 @@ export class TinstringRelay extends DurableObjectBase {
     // here and the insert): an identity swapped since any earlier
     // check cannot get a message accepted under the pinned grant.
     const pinError = this.adapterPinError(handle, expect, envelope,
-      { enforceReplyExpiry: true });
+      { enforceGrantExpiry: true });
     if (pinError) return { error: pinError };
 
     authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
@@ -2325,6 +2325,19 @@ export class TinstringRelay extends DurableObjectBase {
           expect.reply_grant_expires_at <= 0) return { error: true };
       out.reply_grant_expires_at = expect.reply_grant_expires_at;
     }
+    // Exact effective initiation expiry (epoch milliseconds, the
+    // earlier of the start and reply grant expiries) carried by the
+    // adapter. A pinned start must carry it: an omitted or malformed
+    // value fails closed like a malformed pin, so initiation can
+    // never silently drop the insert-boundary expiry check. Start
+    // and reply expectations never combine.
+    if (expect.start_grant_expires_at !== undefined ||
+        out.start_room_epoch) {
+      if (!out.start_room_epoch || out.reply_room_epoch ||
+          !Number.isSafeInteger(expect.start_grant_expires_at) ||
+          expect.start_grant_expires_at <= 0) return { error: true };
+      out.start_grant_expires_at = expect.start_grant_expires_at;
+    }
     return out;
   }
 
@@ -2332,21 +2345,30 @@ export class TinstringRelay extends DurableObjectBase {
   // scopes the counterparty pin to messages actually addressed to
   // the pinned counterparty. Returns an error object or null.
   adapterPinError(handle, expect, envelope = null,
-                  { enforceReplyExpiry = false } = {}) {
+                  { enforceGrantExpiry = false } = {}) {
     const exp = this.adapterExpect(expect);
     if (exp.error) {
       return { code: "guid_mismatch",
                detail: "malformed GUID pin in adapter expectation" };
     }
-    // Reply grant expiry at the write boundary. Callers pass
-    // enforceReplyExpiry only once a new insert is certain to be
-    // attempted (after the duplicate-receipt check), so an identical
-    // retry can still recover the original receipt after expiry
-    // while no new message is ever inserted past it.
-    if (enforceReplyExpiry && exp.reply_grant_expires_at &&
-        envelope && Date.now() >= exp.reply_grant_expires_at) {
-      return { code: "grant_expired",
-               detail: "reply grant expired before relay acceptance" };
+    // Grant expiry at the write boundary, for replies and starts
+    // alike. Callers pass enforceGrantExpiry only once a new insert
+    // is certain to be attempted (after the duplicate-receipt
+    // check), so an identical retry can still recover the original
+    // receipt after expiry while no new message is ever inserted
+    // past it.
+    if (enforceGrantExpiry && envelope) {
+      if (exp.reply_grant_expires_at &&
+          Date.now() >= exp.reply_grant_expires_at) {
+        return { code: "grant_expired",
+                 detail: "reply grant expired before relay acceptance" };
+      }
+      if (exp.start_grant_expires_at &&
+          Date.now() >= exp.start_grant_expires_at) {
+        return { code: "grant_expired",
+                 detail: "initiation grant expired before relay " +
+                   "acceptance" };
+      }
     }
     if (exp.participant_guid) {
       const enrolled = this.adapterEnrolled(handle);

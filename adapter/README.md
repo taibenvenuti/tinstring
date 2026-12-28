@@ -158,7 +158,12 @@ valid. If either expires or is revoked before a receipt is recovered,
 the message may already have been delivered: check with the
 counterparty or the owner's authorized monitor before considering any
 new request. Never assume an uncertain request was unsent or issue a
-replacement ID to bypass the ledger. `start_cooldown`, `start_daily_limit_exceeded`,
+replacement ID to bypass the ledger. The effective initiation expiry
+(the earlier of `GRANT_START_EXPIRES_AT` and the reply expiry) is carried
+into the relay send and rechecked at the insert boundary, so a start
+delayed past expiry delivers nothing; its reservation is retained for an
+identical retry after renewal, and an identical retry of an accepted
+start still recovers the original receipt. `start_cooldown`, `start_daily_limit_exceeded`,
 `room_identity_mismatch` and expiry/revocation denials are actionable,
 not permission to evade a limit. Start policy/relay outcomes carry grant and
 room epoch in best-effort owner audit metadata; the ledger remains the

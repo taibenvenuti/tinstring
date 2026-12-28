@@ -425,14 +425,32 @@ async function startTool(args) {
       return await deny("grant_expired", "initiation expired before send; reservation retained", {claim_retained:true});
     }
     attempted = true;
+    // The effective initiation expiry (the earlier of the start and
+    // reply grant expiries) travels into the relay send and is
+    // rechecked there at the insert boundary, mirroring replies, so
+    // a send delayed past expiry inserts nothing. No separate
+    // pre-check to race.
     const expect = { participant_guid: config.participantGuid,
       counterparty_handle: config.counterparty, counterparty_guid: config.counterpartyGuid,
-      start_room: selected.room, start_room_epoch: selected.roomEpoch };
+      start_room: selected.room, start_room_epoch: selected.roomEpoch,
+      start_grant_expires_at: Math.min(config.startExpiresAt,
+                                       config.expiresAt) };
     const sent = await env.RELAY.send(config.participant,envelope,expect);
     if (!sent.ok) {
       // A prior attempted reservation might already have been accepted;
       // a later denial from a revoked room/pin is not proof it wasn't.
       if (claim.attempted || reservation.previouslyAttempted) return await deny("outcome_unknown", "a prior start may have been accepted; reservation retained");
+      if (sent.error.code === "grant_expired") {
+        // Expiry crossed while this send was in flight and the relay
+        // inserted nothing for this call. Still never release: a
+        // concurrent identical attempt is uncertain, and the retained
+        // reservation resumes byte-identical after renewal, so the
+        // daily caps cannot be bypassed with a replacement request.
+        return await deny("grant_expired",
+          "initiation expired before the relay accepted the start; " +
+          "reservation retained for an identical retry after renewal",
+          { claim_retained: true });
+      }
       const released = await ledger.release({claimKey,now:Date.now()});
       if (released.state === "sent") return result(released.receipt,true);
       if (released.claimRetained || released.state !== "released") return await deny("outcome_unknown", "another identical start may have been accepted; reservation retained");
