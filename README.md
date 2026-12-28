@@ -22,8 +22,9 @@ and [contributors and roles](CREDITS.md).
 [Try a real offline handoff locally (no cloud account)](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
-**Status: early access.** The local first exchange was tested on Linux and
-Windows Server 2025 x64, and the owner monitor was exercised in real
+**Status: early access.** [v0.2.0 source prerelease](https://github.com/taibenvenuti/tinstring/releases/tag/v0.2.0) is the first versioned snapshot.
+The local first exchange was tested on Linux and Windows Server 2025 x64,
+and the owner monitor was exercised in real
 headless Chrome ([validation run](https://github.com/taibenvenuti/tinstring/actions/runs/52134062589)).
 A separate hosted Google OAuth / ChatGPT MCP installation completed an
 initial inbox read and two unattended reads across access-token lifetimes.
@@ -95,14 +96,25 @@ end-to-end encryption.
 
 ## Try it locally
 
-Clone the repository and enter it. Use Python 3.12 (the version used in
-CI) and an isolated virtual environment so you don't modify your system
-Python.
+Choose a checkout. For the reproducible [v0.2.0 source prerelease](https://github.com/taibenvenuti/tinstring/releases/tag/v0.2.0):
+
+```sh
+git clone --branch v0.2.0 --single-branch https://github.com/taibenvenuti/tinstring.git
+cd tinstring
+git rev-parse HEAD
+```
+
+The expected commit is `98e57c4dc7919af52a30906f99b3c68d061a3f9c`.
+A detached HEAD is normal when checking out a tag. To try the moving
+`main` development branch instead, use:
 
 ```sh
 git clone https://github.com/taibenvenuti/tinstring.git
 cd tinstring
 ```
+
+With either checkout, use Python 3.12 (the version used in CI) and an
+isolated virtual environment so you don't modify your system Python.
 
 macOS/Linux:
 
