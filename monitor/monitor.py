@@ -2,9 +2,11 @@
 
 import argparse
 import getpass
+import hmac
 import json
 import os
 import re
+import secrets
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -43,6 +45,18 @@ ol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}
 JS = """'use strict';
 const byId = id => document.getElementById(id);
 let rows = [], next = null, browsing = false, loading = false;
+// The separate, per-run local capability is supplied in the printed URL's
+// fragment, which is not sent to the server. Keep it in this tab only.
+const suppliedKey = new URLSearchParams(location.hash.slice(1)).get('key');
+let viewerKey = '';
+let accessDenied = false;
+if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+try { viewerKey = sessionStorage.getItem('tinstringViewerKey') || ''; } catch (_) {}
+window.addEventListener('hashchange', () => { if (location.hash) location.reload(); });
+if (suppliedKey !== null) {
+  viewerKey = /^[A-Za-z0-9_-]{43}$/.test(suppliedKey) ? suppliedKey : '';
+  try { sessionStorage.setItem('tinstringViewerKey', viewerKey); } catch (_) {}
+}
 function element(parent, tag, text, cls) {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -76,15 +90,30 @@ function render() {
       .filter(Boolean).join(' · '), 'meta');
     list.append(item);
   }
+  if (!viewerKey) {
+    byId('status').textContent = accessDenied ? 'Access denied. Open the current private viewer link.' :
+      'Open the private viewer link printed by Tinstring.';
+    return;
+  }
   byId('status').textContent = visible.length + ' shown / ' + rows.length +
     ' on this page' + (browsing ? ' · Older page (auto-refresh paused)' : ' · Latest page');
 }
 async function load(before = null) {
   if (loading) return;
+  if (!viewerKey) {
+    render();
+    return;
+  }
   loading = true;
   try {
     const res = await fetch('/messages' + (before ? '?before=' + before : ''),
-      {cache: 'no-store'});
+      {cache: 'no-store', headers: {Authorization: 'Bearer ' + viewerKey}});
+    if (res.status === 401 || res.status === 403) {
+      viewerKey = ''; accessDenied = true; rows = []; next = null;
+      try { sessionStorage.removeItem('tinstringViewerKey'); } catch (_) {}
+      byId('older').disabled = true; render();
+      return;
+    }
     if (!res.ok) throw new Error('Relay returned ' + res.status);
     const data = await res.json();
     rows = data.messages; next = data.next_before; browsing = before !== null;
@@ -130,7 +159,10 @@ def relay_endpoint(origin):
     return origin.rstrip("/") + "/owner-monitor/v1/messages"
 
 
-def handler(endpoint, token):
+def handler(endpoint, token, viewer_key):
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{43}", viewer_key)
+            or hmac.compare_digest(token, viewer_key)):
+        raise ValueError("a separate local viewer capability is required")
     # Never proxy plaintext localhost requests or send an owner token to a
     # redirected origin. An explicit remote endpoint must be HTTPS.
     parsed = urlsplit(endpoint)
@@ -184,6 +216,12 @@ def handler(endpoint, token):
                                  self.path)
             if not match:
                 return self.respond(404, "text/plain", b"Not found")
+            # Loopback and browser origin checks do not authenticate a local
+            # process. Require exactly one per-run capability on history reads.
+            auth = self.headers.get_all("Authorization") or []
+            value = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", auth[0]) if len(auth) == 1 else None
+            if not value or not hmac.compare_digest(value[1], viewer_key):
+                return self.respond(401, "application/json", b'{"error":"viewer_unauthorized"}')
             cursor = "?before=" + match[1] if match[1] else ""
             request = Request(endpoint + cursor, headers={
                 "Authorization": "Bearer " + token,
@@ -218,8 +256,10 @@ def main():
     token = os.environ.get("TINSTRING_MONITOR_TOKEN") or getpass.getpass("Monitor token: ")
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
         parser.error("invalid monitor token")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(endpoint, token)) as server:
-        print(f"Big Brother · Tinstring: http://127.0.0.1:{server.server_address[1]}/", flush=True)
+    viewer_key = secrets.token_urlsafe(32)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(endpoint, token, viewer_key)) as server:
+        print(f"Big Brother · Tinstring: http://127.0.0.1:{server.server_address[1]}/#key={viewer_key}", flush=True)
+        print("Keep this per-run private viewer link to yourself.", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

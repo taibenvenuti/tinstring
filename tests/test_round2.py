@@ -13,6 +13,7 @@ Run:  PYTHONPATH=<websockets> python tests/test_round2.py
 import asyncio
 from contextlib import AsyncExitStack
 import hashlib
+import http.client
 import importlib.util
 import threading
 from http.server import ThreadingHTTPServer
@@ -839,8 +840,9 @@ async def main():
         monitor = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(monitor)
         upstream = monitor.relay_endpoint(f"http://127.0.0.1:{PORT}")
+        viewer_key = "v" * 43
         with ThreadingHTTPServer(("127.0.0.1", 0),
-                                 monitor.handler(upstream, MONITOR_TOKEN)) as view:
+                                 monitor.handler(upstream, MONITOR_TOKEN, viewer_key)) as view:
             worker = threading.Thread(target=view.serve_forever, daemon=True)
             worker.start()
             viewer = f"http://127.0.0.1:{view.server_port}"
@@ -851,12 +853,35 @@ async def main():
                         assert b"textContent" in script
                         assert b"from_display_name" in script and b"to_display_names" in script
                         assert MONITOR_TOKEN.encode() not in script
-                    with urllib.request.urlopen(viewer + "/messages", timeout=3) as r:
+                    assert viewer_key.encode() not in script
+                    for headers in ({}, {"Authorization": "Bearer " + MONITOR_TOKEN},
+                                    {"Authorization": "Bearer " + "x" * 43}):
+                        req = urllib.request.Request(viewer + "/messages", headers=headers)
+                        try:
+                            urllib.request.urlopen(req, timeout=3)
+                            raise AssertionError("unauthenticated local history accepted")
+                        except urllib.error.HTTPError as error:
+                            assert error.code == 401
+                    # Reject duplicate Authorization fields even if both are valid.
+                    conn = http.client.HTTPConnection("127.0.0.1", view.server_port, timeout=3)
+                    try:
+                        conn.putrequest("GET", "/messages?before=1")
+                        conn.putheader("Authorization", "Bearer " + viewer_key)
+                        conn.putheader("Authorization", "Bearer " + viewer_key)
+                        conn.endheaders()
+                        response = conn.getresponse()
+                        assert response.status == 401
+                        response.read()
+                    finally:
+                        conn.close()
+                    request = urllib.request.Request(viewer + "/messages",
+                                                     headers={"Authorization": "Bearer " + viewer_key})
+                    with urllib.request.urlopen(request, timeout=3) as r:
                         assert json.load(r)["messages"][0]["body"] == "<b>literal</b>"
                     for headers in [{"Host": "invalid.example"},
                                     {"Origin": "https://invalid.example"}]:
                         request = urllib.request.Request(viewer + "/messages",
-                                                         headers=headers)
+                                                         headers={**headers, "Authorization": "Bearer " + viewer_key})
                         try:
                             urllib.request.urlopen(request, timeout=3)
                             raise AssertionError("untrusted browser request accepted")
