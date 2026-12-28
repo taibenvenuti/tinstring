@@ -30,7 +30,14 @@ export TINSTRING_INBOX_DB=~/.tinstring/inbox.db   # optional, this is the defaul
 Or `~/.tinstring/config.json` with keys `relay_url`, `handle`, `token`,
 `inbox_db` (env wins), plus optional `capabilities` (list),
 `display_name` (e.g. `"Lödra"`). If you use the file,
-`chmod 600` it — it contains your token.
+`chmod 600` it — it may contain your token and controls where the client connects.
+On POSIX, the config file must be a regular, user-owned file with no group/other
+permissions, in a canonical owner-controlled directory with no untrusted writable
+ancestors. Config JSON is limited to 64 KiB. An explicitly selected missing,
+unsafe or malformed config is refused rather than silently falling back to another
+relay. Environment-only configuration still needs no file. Windows owners must
+apply equivalent private ACLs. The local MCP config keeps its stricter 8 KiB bound
+and owner-only parent requirement.
 
 On POSIX, the inbox must be in a dedicated owner-only directory (mode 0700)
 under trusted, non-symlink ancestors. New mailbox directories and SQLite
