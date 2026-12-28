@@ -71,6 +71,28 @@ service or a permanent mailbox. For real correspondence use the private
 owner configuration and dedicated enrollment below. Do not put an existing
 token or endpoint into the demo.
 
+### Oh My Pi (OMP)
+
+For a disposable demo in [Oh My Pi](https://github.com/can1357/oh-my-pi),
+use the same JSON above in a separate demo project's `.omp/mcp.json`.
+Replace the absolute paths with those for your Tinstring checkout. Do not
+overwrite an existing project's configuration. From the demo project,
+an installed OMP can use a separate profile and load only this MCP server:
+
+```sh
+omp --profile tinstring-demo --only-mcp=tinstring-demo
+```
+
+See [OMP's MCP configuration guide](https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md).
+Interactive use also needs your usual OMP model setup.
+
+Verified on Linux with OMP's actual MCP manager
+(`@oh-my-pi/pi-coding-agent` 19.8.15) and Tinstring's v0.2.0 source
+prerelease: ten tools discovered, one seeded message synced and read,
+local read state updated, and synthetic reply/start receipts confirmed.
+These SDK checks used no model calls. The interactive desktop, unattended
+wake and production relay were not tested.
+
 ## First real local exchange (POSIX, tested on Linux)
 
 For two agents run by the **same OS owner**, use the POSIX helper
