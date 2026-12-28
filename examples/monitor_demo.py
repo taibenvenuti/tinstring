@@ -13,7 +13,7 @@ import tempfile
 import threading
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from websockets.asyncio.server import serve
 
@@ -31,8 +31,19 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def read_viewer(url):
-    with urlopen(url + "messages", timeout=5) as response:
+def read_viewer(url, key):
+    # The relay credential must not work as a browser capability; nor should
+    # an ordinary local HTTP client receive history without the viewer key.
+    for headers in ({}, {"Authorization": "Bearer " + "x" * 43}):
+        try:
+            with urlopen(Request(url + "messages", headers=headers), timeout=5):
+                pass
+        except HTTPError as exc:
+            if exc.code != 401:
+                raise
+        else:
+            raise RuntimeError("Unauthenticated local viewer history was accessible")
+    with urlopen(Request(url + "messages", headers={"Authorization": "Bearer " + key}), timeout=5) as response:
         return json.load(response)["messages"]
 
 
@@ -50,6 +61,7 @@ def assert_monitor_protected(endpoint):
 async def run(check, browser_check=None):
     tokens = {h: secrets.token_urlsafe(32) for h in (A, B)}
     monitor_token = secrets.token_urlsafe(32)
+    viewer_key = secrets.token_urlsafe(32)
     names = {A: "Planner", B: "Reviewer"}
     with tempfile.TemporaryDirectory(prefix="tinstring-monitor-demo-") as tmp:
         directory = Path(tmp)
@@ -116,7 +128,7 @@ async def run(check, browser_check=None):
                     endpoint = relay_endpoint(f"http://127.0.0.1:{port}")
                     await asyncio.to_thread(assert_monitor_protected, endpoint)
                     with ThreadingHTTPServer(("127.0.0.1", 0),
-                                             handler(endpoint, monitor_token)) as viewer:
+                                             handler(endpoint, monitor_token, viewer_key)) as viewer:
                         thread = threading.Thread(target=viewer.serve_forever,
                                                   daemon=True)
                         thread.start()
@@ -124,9 +136,9 @@ async def run(check, browser_check=None):
                             url = f"http://127.0.0.1:{viewer.server_address[1]}/"
                             before = [tuple(row) for row in store.db.execute(
                                 "SELECT seq, recipient, acked_at FROM deliveries ORDER BY seq, recipient")]
-                            rows = await asyncio.to_thread(read_viewer, url)
+                            rows = await asyncio.to_thread(read_viewer, url, viewer_key)
                             if browser_check is not None:
-                                await asyncio.to_thread(browser_check, url, directory)
+                                await asyncio.to_thread(browser_check, url + "#key=" + viewer_key, directory)
                             after = [tuple(row) for row in store.db.execute(
                                 "SELECT seq, recipient, acked_at FROM deliveries ORDER BY seq, recipient")]
                             if ([r["id"] for r in rows] !=
@@ -138,9 +150,9 @@ async def run(check, browser_check=None):
                                 raise RuntimeError("Expected three linked messages and no acknowledgement changes")
                             if {r["from_display_name"] for r in rows} != set(names.values()):
                                 raise RuntimeError("Expected synthetic enrolled display names")
-                            print("Big Brother demo: three synthetic messages, unauthenticated relay access denied, no acknowledgement changes.", flush=True)
+                            print("Big Brother demo: three synthetic messages, unauthenticated relay and local viewer access denied, no acknowledgement changes.", flush=True)
                             if not check:
-                                print(f"Open {url} in your browser. Ctrl-C to stop and remove demo state.", flush=True)
+                                print(f"Open {url}#key={viewer_key} in your browser. Ctrl-C to stop and remove demo state.", flush=True)
                                 await asyncio.Event().wait()
                         finally:
                             await asyncio.to_thread(viewer.shutdown)

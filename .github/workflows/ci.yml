@@ -19,6 +19,9 @@ jobs:
           .venv/bin/python examples/local_demo.py
           .venv/bin/python examples/monitor_demo.py --check
       - run: .venv/bin/python -m pip install -r client/requirements.txt
+      # Hosted Ubuntu runners include Chrome and ChromeDriver. Exercise the
+      # actual browser capability, denial, recovery and same-origin refresh.
+      - run: .venv/bin/python tests/test_monitor_browser.py
       # Synthetic real connections: TLS certificates, redirects and loopback bind.
       - run: .venv/bin/python tests/test_transport.py
       - name: Transport boundary on minimum supported websockets version

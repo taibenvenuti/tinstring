@@ -68,10 +68,14 @@ python monitor/monitor.py --relay https://relay.example.com
 ```
 
 Enter the token at the hidden prompt (or supply it to the process as
-`TINSTRING_MONITOR_TOKEN`). Open **http://127.0.0.1:8788/**. The viewer is
-loopback-only: don't reverse proxy or expose it to other users. The browser
-never receives the token. If running on a separate server, use a trusted SSH
-local port forward rather than opening the viewer to your network. For a
+`TINSTRING_MONITOR_TOKEN`). Open the **private loopback URL printed in your
+terminal**. It contains a separate, random per-run browser capability in
+its fragment. Keep that link private; the browser removes the fragment and
+keeps the capability in that tab for refreshes. Restarting the viewer
+invalidates old links. History requests require the capability even from
+localhost. The viewer is loopback-only: don't reverse proxy or expose it to
+other users. The browser never receives the relay monitor token. If running on a separate
+server, use a trusted SSH local port forward rather than opening the viewer to your network. For a
 relay on the same machine, e.g. `--relay http://127.0.0.1:8765`, loopback HTTP
 is supported without an automatic proxy; `http://localhost` selects IPv4
 loopback explicitly. Use `http://[::1]` for IPv6 loopback. HTTPS uses TLS

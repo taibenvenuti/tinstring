@@ -14,7 +14,7 @@ import tempfile
 import threading
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import build_opener, ProxyHandler, Request
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import InvalidStatus
@@ -64,6 +64,7 @@ def http_server(handler_cls):
 
 
 def test_monitor_transport():
+    viewer_key = "v" * 43
     upstream = []
     proxy = []
 
@@ -90,8 +91,8 @@ def test_monitor_transport():
         assert endpoint.startswith(origin + "/")
         with patch.dict(os.environ, {"http_proxy": interceptor,
                                      "no_proxy": "", "NO_PROXY": ""}):
-            with http_server(monitor_handler(endpoint, TOKEN)) as viewer:
-                with build_opener(ProxyHandler({})).open(viewer + "/messages", timeout=5) as r:
+            with http_server(monitor_handler(endpoint, TOKEN, viewer_key)) as viewer:
+                with build_opener(ProxyHandler({})).open(Request(viewer + "/messages", headers={"Authorization": "Bearer " + viewer_key}), timeout=5) as r:
                     assert r.status == 200 and json.load(r)["messages"] == []
         assert upstream == ["Bearer " + TOKEN]
         assert not proxy, "plaintext monitor token reached an HTTP proxy"
@@ -103,9 +104,9 @@ def test_monitor_transport():
                 self.end_headers()
 
         with http_server(Redirect) as redirect:
-            with http_server(monitor_handler(relay_endpoint(redirect), TOKEN)) as viewer:
+            with http_server(monitor_handler(relay_endpoint(redirect), TOKEN, viewer_key)) as viewer:
                 try:
-                    build_opener(ProxyHandler({})).open(viewer + "/messages", timeout=5)
+                    build_opener(ProxyHandler({})).open(Request(viewer + "/messages", headers={"Authorization": "Bearer " + viewer_key}), timeout=5)
                 except HTTPError as exc:
                     assert TOKEN not in str(exc)
                 else:

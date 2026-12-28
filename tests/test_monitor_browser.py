@@ -84,16 +84,28 @@ def browser_checker():
             print('Browser:', capabilities.get('browserName'), capabilities.get('browserVersion'),
                   'platform:', capabilities.get('platformName'), flush=True)
             prefix = '/session/' + session
-            request(prefix + '/url', 'POST', {'url': url})
-
             def js(script):
                 return request(prefix + '/execute/sync', 'POST', {'script': script, 'args': []})
 
             subjects = "return [...document.querySelectorAll('#messages .subject')].map(e=>e.textContent)"
+            status = "return document.querySelector('#status').textContent"
+            request(prefix + '/url', 'POST', {'url': url.split('#', 1)[0]})
+            eventually(lambda: js(status), lambda value: 'Open the private viewer link' in value)
+            assert js(subjects) == []
+            request(prefix + '/url', 'POST', {'url': url.split('#', 1)[0] + '#key=' + 'x' * 43})
+            eventually(lambda: js(status), lambda value: 'Access denied' in value)
+            assert js(subjects) == []
+            assert js("return location.hash") == ''
+            assert js("return sessionStorage.getItem('tinstringViewerKey')") is None
+            request(prefix + '/url', 'POST', {'url': url})
             eventually(lambda: js(subjects), lambda value: value == EXPECTED)
             assert js("return document.querySelector('h1').textContent") == 'Big Brother'
             assert js("return document.querySelector('#status').textContent").startswith('3 shown / 3')
+            assert js("return location.hash") == ''
             assert js("return document.querySelector('#older').disabled") is True
+            # Refreshes reuse only the tab-local key, never the URL fragment.
+            request(prefix + '/refresh', 'POST', {})
+            eventually(lambda: js(subjects), lambda value: value == EXPECTED)
             labels = js("return [...document.querySelectorAll('#messages .participants')].map(e=>e.textContent)")
             assert labels == ['Planner → Reviewer', 'Reviewer → Planner', 'Planner → Reviewer']
             js("const input=document.querySelector('#filter'); input.value='Review complete'; input.dispatchEvent(new Event('input'))")
