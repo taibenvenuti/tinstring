@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
 import uuid
 
@@ -64,25 +63,10 @@ def _private_mode(path):
 
 
 def require_private_directory(path):
-    """Reject paths another ordinary OS user could replace via an ancestor."""
     try:
-        if not path.is_absolute() or path.resolve(strict=True) != path:
-            raise LocalBoundaryError("canonical private directory required")
-        if os.name == "posix":
-            for ancestor in reversed(path.parents):
-                info = ancestor.lstat()
-                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
-                        or (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                            and not info.st_mode & stat.S_ISVTX)):
-                    raise LocalBoundaryError("untrusted writable directory ancestor")
-            info = path.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077):
-                raise LocalBoundaryError("owner must create a private directory")
-        elif not path.is_dir():
-            raise LocalBoundaryError("owner must create a private directory")
-    except (OSError, RuntimeError):
-        raise LocalBoundaryError("canonical private directory required") from None
+        client.require_private_directory(path)
+    except ValueError as exc:
+        raise LocalBoundaryError(str(exc)) from None
 
 
 def dedicated_path(cfg):

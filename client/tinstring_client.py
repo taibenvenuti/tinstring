@@ -67,6 +67,7 @@ import os
 import secrets
 import sqlite3
 import ssl
+import stat
 import sys
 import inspect
 import ipaddress
@@ -315,6 +316,68 @@ def make_message(cfg, to, channel=None, type_="message", subject="", body="",
     }
 
 
+def require_private_directory(path):
+    """Reject paths another ordinary OS user could replace via an ancestor."""
+    try:
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("canonical private directory required")
+        if os.name == "posix":
+            for ancestor in reversed(path.parents):
+                info = ancestor.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                        or (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                            and not info.st_mode & stat.S_ISVTX)):
+                    raise ValueError("untrusted writable directory ancestor")
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                raise ValueError("owner must create a private directory")
+        elif not path.is_dir():
+            raise ValueError("owner must create a private directory")
+    except (OSError, RuntimeError):
+        raise ValueError("canonical private directory required") from None
+
+
+class InboxStorageError(ValueError):
+    """Fixed owner-action diagnostic for unsafe local mailbox storage."""
+
+
+def private_inbox_path(path, legacy_path=None):
+    """Establish a private POSIX mailbox before SQLite can create any files."""
+    try:
+        # pathlib parents=True gives intermediate directories the default
+        # mode. Create each missing component privately without changing
+        # the caller's process-wide umask.
+        for directory in (*reversed(path.parent.parents), path.parent):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        require_private_directory(path.parent)
+        # Do not silently chmod old paths or follow a link to another file.
+        # The private directory protects old 0644 SQLite artifacts during a
+        # supported migration; fresh databases and sidecars start owner-only.
+        paths = [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"),
+                 Path(str(path) + "-journal")]
+        if legacy_path is not None:
+            paths.append(legacy_path)
+        for item in paths:
+            try:
+                info = item.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1):
+                raise ValueError("mailbox files must be owned regular files without links")
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            # Concurrent initializers under the trusted directory use the
+            # same private SQLite file. The owner is the trust boundary.
+            pass
+        else:
+            os.close(fd)
+    except (OSError, RuntimeError, ValueError):
+        raise InboxStorageError("mailbox requires a private owner-only directory and owned unlinked files; see client/README.md for migration") from None
+
+
 class Inbox:
     """Durable SQLite inbox keyed by (sender, id) — never id alone.
 
@@ -347,6 +410,12 @@ class Inbox:
 
     def __init__(self, path: str, *, import_legacy=True):
         path = Path(path).expanduser()
+        # SQLite's special :memory: name is not a durable mailbox. Never
+        # silently reinterpret it as a persistent file during normalization.
+        if path == Path(":memory:"):
+            raise InboxStorageError("mailbox requires a durable file path, not :memory:")
+        if os.name == "posix":
+            path = path.absolute()
         if path.suffix == ".jsonl":
             self.legacy_path = path
             self.path = path.with_suffix(".db")
@@ -354,7 +423,10 @@ class Inbox:
             self.path = path
             self.legacy_path = path.with_suffix(".jsonl")
         self.db_path = self.path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            private_inbox_path(self.path, self.legacy_path if import_legacy else None)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(str(self.path), timeout=30,
                                    check_same_thread=False,
@@ -860,10 +932,11 @@ async def send_message(cfg, msg: dict) -> dict:
     """Send one message; returns the relay's 'sent' receipt (or 'error')."""
     validate_relay_url(cfg["relay_url"], cfg.get("insecure_local"))
     ws, queued, auth_reply = await _authed_ws(cfg)
-    inbox = Inbox(inbox_path(cfg))
-    if auth_reply.get("snapshot"):
-        inbox.save_snapshot(auth_reply["snapshot"])
+    inbox = None
     try:
+        inbox = Inbox(inbox_path(cfg))
+        if auth_reply.get("snapshot"):
+            inbox.save_snapshot(auth_reply["snapshot"])
         await ws.send(json.dumps({"kind": "send", "message": msg}))
         while True:
             frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
@@ -873,8 +946,11 @@ async def send_message(cfg, msg: dict) -> dict:
                 return frame
             print(json.dumps(frame), flush=True)  # unexpected: show, keep waiting
     finally:
-        await ws.close()
-        inbox.close()
+        try:
+            await ws.close()
+        finally:
+            if inbox is not None:
+                inbox.close()
 
 
 # Response kinds a relay may answer a channel command with. A matching
@@ -891,14 +967,16 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
     ws, queued, auth_reply = await _authed_ws(cfg)
     # A status/audit query must not consume queued mail or change the local inbox.
     read_only = kind in ("thread_status", "channel_budget_audit")
-    inbox = None if read_only else Inbox(inbox_path(cfg))
-    if inbox is not None and auth_reply.get("snapshot"):
-        inbox.save_snapshot(auth_reply["snapshot"])
-    frame = {"kind": kind}
-    if channel is not None:
-        frame["channel"] = channel
-    frame.update(fields)
+    inbox = None
     try:
+        if not read_only:
+            inbox = Inbox(inbox_path(cfg))
+        if inbox is not None and auth_reply.get("snapshot"):
+            inbox.save_snapshot(auth_reply["snapshot"])
+        frame = {"kind": kind}
+        if channel is not None:
+            frame["channel"] = channel
+        frame.update(fields)
         await ws.send(json.dumps(frame))
         while True:
             reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
@@ -922,9 +1000,11 @@ async def channel_command(cfg, kind, channel=None, **fields) -> dict:
                 continue
             return reply  # anything else is the response; hand it back
     finally:
-        await ws.close()
-        if inbox is not None:
-            inbox.close()
+        try:
+            await ws.close()
+        finally:
+            if inbox is not None:
+                inbox.close()
 
 
 async def listen(cfg, once=False, on_message=None,
@@ -1217,4 +1297,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InboxStorageError as exc:
+        sys.exit(str(exc))
