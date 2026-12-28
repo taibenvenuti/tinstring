@@ -135,3 +135,38 @@ test("multi-room initiation needs explicit epoch-pinned room selector",()=>{
       "start_grant_not_configured");
   }
 });
+test("start room epochs must match reply room epoch pins where configured",()=>{
+  const replyEpochs="agents-room:0123456789abcdef0123456789abcdef,"+
+    "tinstring:11111111111111111111111111111111";
+  const multi={...ENV,GRANT_ROOMS:"agents-room,tinstring",
+    GRANT_ROOM_EPOCHS:replyEpochs};
+  const mapOnly={...multi}; delete mapOnly.GRANT_START_ROOM_EPOCH;
+  // Matched map pins (subset of reply rooms) are accepted.
+  assert.equal(parseStartGrant({...mapOnly,
+    GRANT_START_ROOM_EPOCHS:"tinstring:11111111111111111111111111111111"})
+    .error,undefined);
+  assert.equal(parseStartGrant({...mapOnly,
+    GRANT_START_ROOM_EPOCHS:replyEpochs}).error,undefined);
+  // A start pin naming a different incarnation than the reply pin
+  // for the same room fails closed, in map and legacy form alike.
+  assert.equal(parseStartGrant({...mapOnly,
+    GRANT_START_ROOM_EPOCHS:"tinstring:22222222222222222222222222222222"})
+    .error.code,"start_grant_not_configured");
+  assert.equal(parseStartGrant({...multi,
+    GRANT_START_ROOM_EPOCH:"22222222222222222222222222222222"})
+    .error.code,"start_grant_not_configured");
+  // Legacy single start pin matching the reply pin still works, and
+  // a single-room reply epoch pin constrains the legacy start pin.
+  assert.equal(parseStartGrant(multi).error,undefined);
+  const single={...ENV,
+    GRANT_ROOM_EPOCHS:"agents-room:0123456789abcdef0123456789abcdef"};
+  assert.equal(parseStartGrant(single).error,undefined);
+  assert.equal(parseStartGrant({...single,
+    GRANT_START_ROOM_EPOCH:"22222222222222222222222222222222"})
+    .error.code,"start_grant_not_configured");
+  // No reply epoch pin: legacy config is preserved as before.
+  assert.equal(parseStartGrant(ENV).error,undefined);
+  assert.equal(parseStartGrant({...ENV,
+    GRANT_START_ROOM_EPOCH:"22222222222222222222222222222222"})
+    .error,undefined);
+});

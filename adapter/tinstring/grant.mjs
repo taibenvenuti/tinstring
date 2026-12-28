@@ -46,7 +46,16 @@
 //   GRANT_TYPES               comma-separated target message types the
 //                             grant covers (e.g. "message"); required
 //                             when replies are enabled
-//   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working
+//   GRANT_EXPIRES_AT          ISO 8601 instant the grant stops working.
+//                             Judged on the actual clock after the
+//                             awaited target lookup, again before the
+//                             relay send, and carried into the relay
+//                             send expectation so the relay rechecks
+//                             it at the insert boundary. A reply that
+//                             crosses expiry in flight delivers
+//                             nothing; a reservation already marked
+//                             attempted is retained, never released,
+//                             and resumes after renewal.
 //   GRANT_MAX_REPLIES_PER_DAY daily cap (UTC day), default 10;
 //                             "unlimited" disables only the daily cap
 //   GRANT_MAX_BODY_CHARS      reply body cap, default 4000

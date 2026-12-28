@@ -181,8 +181,12 @@ async function replyTool({ reply_to, body }) {
       } : null;
     }
 
-    const verdict = evaluateReply({ config, now, replyTo: reply_to,
-                                    body, target });
+    // Fresh clock after the awaited lookup: expiry is judged when
+    // the reply would actually proceed, not when the call began.
+    // A grant that expired during lookup denies here, before any
+    // ledger claim, so nothing is delivered and no quota is used.
+    const verdict = evaluateReply({ config, now: Date.now(),
+                                    replyTo: reply_to, body, target });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
 
     // Transactional claim: daily cap + duplicate guard, atomically.
@@ -191,7 +195,8 @@ async function replyTool({ reply_to, body }) {
     const ledger = env.REPLY_LEDGER.get(
       env.REPLY_LEDGER.idFromName(config.participant));
     claim = await ledger.claim({ claimKey, replyTo: reply_to, bodyHash,
-                                 maxPerDay: config.maxPerDay, now });
+                                 maxPerDay: config.maxPerDay,
+                                 now: Date.now() });
     if (claim.state === "denied") {
       return await deny(claim.code, claim.claimRetained
         ? `grant allows at most ${config.maxPerDay} replies per day; ` +
@@ -230,15 +235,57 @@ async function replyTool({ reply_to, body }) {
     const reservation = await ledger.markAttempted({ claimKey,
       now: Date.now(),
       envelopeHash: await sha256Hex(JSON.stringify(envelope)) });
+    if (reservation.state === "sent") {
+      // A concurrent identical call completed first; return its
+      // immutable receipt instead of sending again.
+      await audit({ ...base, decision: "allowed",
+                    code: "duplicate_receipt",
+                    sent_key: { from: config.participant,
+                                id: claim.outgoingId },
+                    seq: reservation.receipt?.seq ?? null });
+      return json({
+        sent: true, duplicate: true,
+        key: { from: config.participant, id: claim.outgoingId },
+        seq: reservation.receipt?.seq ?? null,
+        room: target.channel, reply_to,
+        recipients: reservation.receipt?.recipients ?? [],
+        queued_for: reservation.receipt?.queued_for ?? [],
+        replies_today: claim.repliesToday,
+        daily_limit: config.maxPerDay,
+      });
+    }
+    if (reservation.state !== "claimed") {
+      return await deny("outcome_unknown",
+        "reply reservation is no longer claimed; nothing was sent " +
+        "by this call and no replacement may be issued");
+    }
+    // Actual clock at the write boundary, mirroring starts: expiry
+    // may have crossed during the claim or markAttempted awaits.
+    // Never release the reservation here: a concurrent identical
+    // attempt may already have reached the relay, and the retained
+    // attempted claim resumes byte-identical after renewal.
+    if (Date.now() >= config.expiresAt) {
+      if (claim.attempted || reservation.previouslyAttempted) {
+        return await deny("outcome_unknown",
+          "a prior reply may have been accepted; reservation retained");
+      }
+      return await deny("grant_expired",
+        "the standing reply grant expired before sending; " +
+        "reservation retained for an identical retry after renewal");
+    }
     sendAttempted = true;
     // Epoch-pinned reply rooms: the pinned room incarnation travels
     // into the relay send and is checked there, at the insert
     // boundary, against the parent acceptance epoch, the current
-    // room epoch and both memberships. No separate pre-check to race.
+    // room epoch and both memberships. The exact grant expiry
+    // travels the same way and is rechecked at that boundary, so a
+    // send delayed past expiry inserts nothing. No separate
+    // pre-check to race.
     const sendExpect = config.roomEpochs
       ? { ...expect, reply_room: target.channel,
-          reply_room_epoch: config.roomEpochs[target.channel] }
-      : expect;
+          reply_room_epoch: config.roomEpochs[target.channel],
+          reply_grant_expires_at: config.expiresAt }
+      : { ...expect, reply_grant_expires_at: config.expiresAt };
     const sent = await env.RELAY.send(
       config.participant, envelope, sendExpect);
     if (!sent.ok) {
@@ -248,9 +295,19 @@ async function replyTool({ reply_to, body }) {
       // reservation and report outcome_unknown, as starts do.
       if ((claim.attempted || reservation?.previouslyAttempted) &&
           ["room_identity_mismatch", "not_member", "guid_mismatch",
-           "invalid_reply"].includes(sent.error.code)) {
+           "invalid_reply", "grant_expired"].includes(sent.error.code)) {
         return await deny("outcome_unknown",
           "a prior reply may have been accepted; reservation retained");
+      }
+      if (sent.error.code === "grant_expired") {
+        // Expiry crossed while this send was in flight and the relay
+        // inserted nothing for this call. Still never release: a
+        // concurrent identical attempt is uncertain, and the retained
+        // reservation resumes byte-identical after renewal.
+        return await deny("grant_expired",
+          "the standing reply grant expired before the relay " +
+          "accepted the reply; reservation retained for an " +
+          "identical retry after renewal");
       }
       // Definitive relay denial: nothing was accepted, free the slot.
       await ledger.release({ claimKey });

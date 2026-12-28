@@ -12,6 +12,13 @@
 //                            cross-room fallback. Absent or empty means
 //                            unset; a nonempty list with an empty
 //                            segment is malformed and fails closed.
+//                            Where GRANT_ROOM_EPOCHS pins a reply
+//                            epoch for a room, the start epoch for
+//                            that room must equal it: inconsistent
+//                            pins fail closed, so initiation can
+//                            never deliver into a newer incarnation
+//                            than the reply grant covers. Rooms with
+//                            no reply epoch pin keep legacy behaviour.
 //                            Caps and cooldown stay
 //                            shared in the participant-keyed ledger, and
 //                            the request-ID fingerprint binds the
@@ -89,6 +96,18 @@ export function parseStartGrant(env) {
       return bad("configure initiation expiry no later than reply expiry, daily start cap, cooldown, grant ID and room epoch");
     }
     startRooms = { [config.room]: env.GRANT_START_ROOM_EPOCH };
+  }
+  // Reply and start pins for one room must name the same
+  // incarnation. Covers the legacy single start pin too, since it
+  // lands in startRooms above. No reply pin, no constraint.
+  if (config.roomEpochs) {
+    for (const [room, epoch] of Object.entries(startRooms)) {
+      if (Object.hasOwn(config.roomEpochs, room) &&
+          config.roomEpochs[room] !== epoch) {
+        return bad("start room epoch must match the GRANT_ROOM_EPOCHS " +
+          "reply pin for the same room");
+      }
+    }
   }
   const expiresAt = Date.parse(env.GRANT_START_EXPIRES_AT ?? "");
   const grantEpoch = env.GRANT_START_ID;

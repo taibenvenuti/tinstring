@@ -133,7 +133,10 @@ expiry), `GRANT_MAX_STARTS_PER_DAY` (0..1000), and
 `GRANT_START_COOLDOWN_SECONDS` (0..86400). For initiation in more than one
 room, set `GRANT_START_ROOM_EPOCHS` instead to a comma-separated
 `room:epoch` list; every listed room must also be a reply grant room, and
-the caller must then select the room explicitly. There is no default room
+the caller must then select the room explicitly. Where
+`GRANT_ROOM_EPOCHS` pins a reply epoch for a room, the start epoch for
+that room (map or legacy single pin) must equal it; inconsistent pins
+fail closed. Rooms with no reply epoch pin keep legacy behaviour. There is no default room
 and no cross-room fallback, and the daily caps and cooldown stay shared
 across all initiation rooms. Leave starts disabled until the
 owner specifically grants that action. A start contributes to the common

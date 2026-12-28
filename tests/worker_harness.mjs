@@ -246,6 +246,41 @@ function pass(name) { passed++; console.log(`PASS ${name}`); }
   pass("room epoch: recreation fences start pins; restart stable and membership scoped");
 }
 
+// Reply grant expiry carried into the relay send expectation is
+// enforced at the insert boundary for new messages only: an
+// identical retry still recovers the original receipt after expiry,
+// and a malformed expiry fails closed.
+{
+  const env = makeEnv(), db = new DatabaseSync(":memory:");
+  const ctx = mockCtx(db), relay = new TinstringRelay(ctx, env);
+  const a="tai/lodra", b="alex/pepper";
+  await connect(relay,ctx,a); await connect(relay,ctx,b);
+  const parent=message(b,a,"parent");
+  assert.equal((await relay.adapterSend(b,parent)).ok,true);
+  const reply=message(a,b,"reply",{reply_to:{from:b,id:parent.id},thread:parent.thread});
+  const live=await relay.adapterSend(a,reply,{reply_grant_expires_at:Date.now()+60000});
+  assert.equal(live.ok,true,JSON.stringify(live));
+  // Identical retry after expiry: original receipt, no new insert.
+  const dupe=await relay.adapterSend(a,reply,{reply_grant_expires_at:Date.now()-1000});
+  assert.equal(dupe.ok,true,JSON.stringify(dupe));
+  assert.equal(dupe.receipt.duplicate,true);
+  assert.equal(dupe.receipt.seq,live.receipt.seq);
+  // A new reply past expiry inserts nothing.
+  const fresh=message(a,b,"fresh",{reply_to:{from:b,id:parent.id},thread:parent.thread});
+  const denied=await relay.adapterSend(a,fresh,{reply_grant_expires_at:Date.now()-1000});
+  assert.equal(denied.ok,false);
+  assert.equal(denied.error.code,"grant_expired");
+  assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE sender=?").get(a).n,1);
+  // Malformed expiry fails closed rather than being dropped.
+  for (const bad of ["soon",1.5,0,-5,null]) {
+    const r=await relay.adapterSend(a,message(a,b,"bad",{reply_to:{from:b,id:parent.id},thread:parent.thread}),
+      {reply_grant_expires_at:bad});
+    assert.equal(r.ok,false,JSON.stringify(bad));
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM messages WHERE sender=?").get(a).n,1);
+  pass("reply grant expiry: insert boundary denies new mail, duplicate receipt preserved, malformed fails closed");
+}
+
 // ---- legacy upgrade ------------------------------------------------------
 {
   const db = new DatabaseSync(":memory:");
