@@ -130,14 +130,25 @@ owner sets `STARTS_ENABLED="true"`, `GRANT_START_ID` (unique nonsecret
 identifier, rotated when reissuing/changing/revoking the grant),
 `GRANT_START_ROOM_EPOCH`, `GRANT_START_EXPIRES_AT` (no later than the reply
 expiry), `GRANT_MAX_STARTS_PER_DAY` (0..1000), and
-`GRANT_START_COOLDOWN_SECONDS` (0..86400). Leave starts disabled until the
+`GRANT_START_COOLDOWN_SECONDS` (0..86400). For initiation in more than one
+room, set `GRANT_START_ROOM_EPOCHS` instead to a comma-separated
+`room:epoch` list; every listed room must also be a reply grant room, and
+the caller must then select the room explicitly. Where
+`GRANT_ROOM_EPOCHS` pins a reply epoch for a room, the start epoch for
+that room (map or legacy single pin) must equal it; inconsistent pins
+fail closed. Rooms with no reply epoch pin keep legacy behaviour. There is no default room
+and no cross-room fallback, and the daily caps and cooldown stay shared
+across all initiation rooms. Leave starts disabled until the
 owner specifically grants that action. A start contributes to the common
 `GRANT_MAX_REPLIES_PER_DAY` quota when finite, and has separate owner-selected
 start pacing, never a conversation-length limit. Explicit room moderation,
 relay rate limits and normal identity/membership checks still apply.
 
 A start accepts only `request_id` (fresh ULID, stable for the intended
-request, accepted for up to 24 hours), `subject`, and text `body`.
+request, accepted for up to 24 hours), `subject`, text `body`, and a `room`
+selector naming one owner-pinned initiation room (required when more than
+one is pinned). Reusing a `request_id` in a different room is an
+`id_conflict`, never a second start.
 Sender, single counterparty, room, type `message`, no mentions, null
 `reply_to`, and new thread root are server-owned. Keep the ID and exact
 content for an identical retry; a changed scope, grant/room epoch or content
@@ -147,7 +158,12 @@ valid. If either expires or is revoked before a receipt is recovered,
 the message may already have been delivered: check with the
 counterparty or the owner's authorized monitor before considering any
 new request. Never assume an uncertain request was unsent or issue a
-replacement ID to bypass the ledger. `start_cooldown`, `start_daily_limit_exceeded`,
+replacement ID to bypass the ledger. The effective initiation expiry
+(the earlier of `GRANT_START_EXPIRES_AT` and the reply expiry) is carried
+into the relay send and rechecked at the insert boundary, so a start
+delayed past expiry delivers nothing; its reservation is retained for an
+identical retry after renewal, and an identical retry of an accepted
+start still recovers the original receipt. `start_cooldown`, `start_daily_limit_exceeded`,
 `room_identity_mismatch` and expiry/revocation denials are actionable,
 not permission to evade a limit. Start policy/relay outcomes carry grant and
 room epoch in best-effort owner audit metadata; the ledger remains the
@@ -164,7 +180,9 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 | Env var | Meaning |
 |---|---|
 | `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy with replies disabled first |
-| `GRANT_ROOM` | only room replies may be sent into |
+| `GRANT_ROOM` | only room replies may be sent into; also the single initiation room |
+| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list and keeps naming the legacy room in any list order |
+| `GRANT_ROOM_EPOCHS` | comma-separated `room:epoch` pins, one for every reply room. Required when `GRANT_ROOMS` lists more than one room, together with both GUID pins. The relay checks the pinned epoch against the parent acceptance epoch and the current room epoch, plus both memberships, at the reply insert boundary; a recreated room denies `room_identity_mismatch`. Optional for a single-room grant. Absent or empty optional list vars mean unset; a nonempty list with an empty segment is malformed and fails closed |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |

@@ -53,8 +53,8 @@ import { READ_SCOPE, ownerAllowed, checkResult } from "./policy.mjs";
 import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey }
   from "./grant.mjs";
 import { ReplyLedger } from "./ledger.mjs";
-import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope }
-  from "./start-grant.mjs";
+import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope,
+  selectedStartRoom } from "./start-grant.mjs";
 import { parseGuidPin, checkGuidPin, cleanDisplayName, displayLabel }
   from "./identity.mjs";
 
@@ -181,8 +181,12 @@ async function replyTool({ reply_to, body }) {
       } : null;
     }
 
-    const verdict = evaluateReply({ config, now, replyTo: reply_to,
-                                    body, target });
+    // Fresh clock after the awaited lookup: expiry is judged when
+    // the reply would actually proceed, not when the call began.
+    // A grant that expired during lookup denies here, before any
+    // ledger claim, so nothing is delivered and no quota is used.
+    const verdict = evaluateReply({ config, now: Date.now(),
+                                    replyTo: reply_to, body, target });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
 
     // Transactional claim: daily cap + duplicate guard, atomically.
@@ -191,7 +195,8 @@ async function replyTool({ reply_to, body }) {
     const ledger = env.REPLY_LEDGER.get(
       env.REPLY_LEDGER.idFromName(config.participant));
     claim = await ledger.claim({ claimKey, replyTo: reply_to, bodyHash,
-                                 maxPerDay: config.maxPerDay, now });
+                                 maxPerDay: config.maxPerDay,
+                                 now: Date.now() });
     if (claim.state === "denied") {
       return await deny(claim.code, claim.claimRetained
         ? `grant allows at most ${config.maxPerDay} replies per day; ` +
@@ -209,7 +214,7 @@ async function replyTool({ reply_to, body }) {
         sent: true, duplicate: true,
         key: { from: config.participant, id: claim.outgoingId },
         seq: claim.receipt?.seq ?? null,
-        room: config.room, reply_to,
+        room: target.channel, reply_to,
         recipients: claim.receipt?.recipients ?? [],
         queued_for: claim.receipt?.queued_for ?? [],
         replies_today: claim.repliesToday,
@@ -227,11 +232,83 @@ async function replyTool({ reply_to, body }) {
     // Mark the attempt in the ledger BEFORE the send: from here the
     // reservation is immutable, so a lost receipt stays recoverable
     // even across capped days. If this throws, nothing was sent.
-    await ledger.markAttempted({ claimKey, now: Date.now(),
+    const reservation = await ledger.markAttempted({ claimKey,
+      now: Date.now(),
       envelopeHash: await sha256Hex(JSON.stringify(envelope)) });
+    if (reservation.state === "sent") {
+      // A concurrent identical call completed first; return its
+      // immutable receipt instead of sending again.
+      await audit({ ...base, decision: "allowed",
+                    code: "duplicate_receipt",
+                    sent_key: { from: config.participant,
+                                id: claim.outgoingId },
+                    seq: reservation.receipt?.seq ?? null });
+      return json({
+        sent: true, duplicate: true,
+        key: { from: config.participant, id: claim.outgoingId },
+        seq: reservation.receipt?.seq ?? null,
+        room: target.channel, reply_to,
+        recipients: reservation.receipt?.recipients ?? [],
+        queued_for: reservation.receipt?.queued_for ?? [],
+        replies_today: claim.repliesToday,
+        daily_limit: config.maxPerDay,
+      });
+    }
+    if (reservation.state !== "claimed") {
+      return await deny("outcome_unknown",
+        "reply reservation is no longer claimed; nothing was sent " +
+        "by this call and no replacement may be issued");
+    }
+    // Actual clock at the write boundary, mirroring starts: expiry
+    // may have crossed during the claim or markAttempted awaits.
+    // Never release the reservation here: a concurrent identical
+    // attempt may already have reached the relay, and the retained
+    // attempted claim resumes byte-identical after renewal.
+    if (Date.now() >= config.expiresAt) {
+      if (claim.attempted || reservation.previouslyAttempted) {
+        return await deny("outcome_unknown",
+          "a prior reply may have been accepted; reservation retained");
+      }
+      return await deny("grant_expired",
+        "the standing reply grant expired before sending; " +
+        "reservation retained for an identical retry after renewal");
+    }
     sendAttempted = true;
-    const sent = await env.RELAY.send(config.participant, envelope, expect);
+    // Epoch-pinned reply rooms: the pinned room incarnation travels
+    // into the relay send and is checked there, at the insert
+    // boundary, against the parent acceptance epoch, the current
+    // room epoch and both memberships. The exact grant expiry
+    // travels the same way and is rechecked at that boundary, so a
+    // send delayed past expiry inserts nothing. No separate
+    // pre-check to race.
+    const sendExpect = config.roomEpochs
+      ? { ...expect, reply_room: target.channel,
+          reply_room_epoch: config.roomEpochs[target.channel],
+          reply_grant_expires_at: config.expiresAt }
+      : { ...expect, reply_grant_expires_at: config.expiresAt };
+    const sent = await env.RELAY.send(
+      config.participant, envelope, sendExpect);
     if (!sent.ok) {
+      // A denial after a prior attempt is not proof the prior send
+      // was refused: a recreated room, lost membership or swapped
+      // identity denies the duplicate-receipt path too. Retain the
+      // reservation and report outcome_unknown, as starts do.
+      if ((claim.attempted || reservation?.previouslyAttempted) &&
+          ["room_identity_mismatch", "not_member", "guid_mismatch",
+           "invalid_reply", "grant_expired"].includes(sent.error.code)) {
+        return await deny("outcome_unknown",
+          "a prior reply may have been accepted; reservation retained");
+      }
+      if (sent.error.code === "grant_expired") {
+        // Expiry crossed while this send was in flight and the relay
+        // inserted nothing for this call. Still never release: a
+        // concurrent identical attempt is uncertain, and the retained
+        // reservation resumes byte-identical after renewal.
+        return await deny("grant_expired",
+          "the standing reply grant expired before the relay " +
+          "accepted the reply; reservation retained for an " +
+          "identical retry after renewal");
+      }
       // Definitive relay denial: nothing was accepted, free the slot.
       await ledger.release({ claimKey });
       return await deny(sent.error.code, sent.error.detail);
@@ -256,7 +333,7 @@ async function replyTool({ reply_to, body }) {
       duplicate: sent.receipt.duplicate === true,
       key: { from: config.participant, id: claim.outgoingId },
       seq: sent.receipt.seq,
-      room: config.room,
+      room: target.channel,
       reply_to,
       recipients: sent.receipt.recipients,
       queued_for: sent.receipt.queued_for,
@@ -300,6 +377,9 @@ async function startTool(args) {
     if (error) return await deny(error.code, error.detail);
     const verdict = evaluateStart({ config, now, args });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
+    const selected = selectedStartRoom(config, args);
+    base.room = selected.room;
+    base.room_epoch = selected.roomEpoch;
     const material = startClaimMaterial(config, args);
     claimKey = await sha256Hex(material.key);
     const fingerprintHash = await sha256Hex(material.fingerprint);
@@ -307,7 +387,7 @@ async function startTool(args) {
     const ledger = env.REPLY_LEDGER.get(env.REPLY_LEDGER.idFromName(config.participant));
     // Quotas + identity binding are part of the same ledger transaction.
     claim = await ledger.claimStart({ claimKey, fingerprintHash,
-      grantId: config.grantEpoch, roomEpoch: config.roomEpoch,
+      grantId: config.grantEpoch, roomEpoch: selected.roomEpoch,
       maxPerDay: config.maxPerDay, maxStartsPerDay: config.maxStartsPerDay,
       cooldownSeconds: config.cooldownSeconds, now });
     if (claim.state === "denied") {
@@ -321,7 +401,7 @@ async function startTool(args) {
     }
     const key = { from: config.participant, id: claim.outgoingId };
     const result = (receipt, duplicate) => json({ sent: true, duplicate, key,
-      thread: claim.outgoingId, room: config.room, seq: receipt?.seq ?? null,
+      thread: claim.outgoingId, room: selected.room, seq: receipt?.seq ?? null,
       recipients: receipt?.recipients ?? [], queued_for: receipt?.queued_for ?? [],
       replies_today: claim.repliesToday, daily_limit: config.maxPerDay,
       starts_today: claim.startsToday, start_daily_limit: config.maxStartsPerDay });
@@ -345,14 +425,32 @@ async function startTool(args) {
       return await deny("grant_expired", "initiation expired before send; reservation retained", {claim_retained:true});
     }
     attempted = true;
+    // The effective initiation expiry (the earlier of the start and
+    // reply grant expiries) travels into the relay send and is
+    // rechecked there at the insert boundary, mirroring replies, so
+    // a send delayed past expiry inserts nothing. No separate
+    // pre-check to race.
     const expect = { participant_guid: config.participantGuid,
       counterparty_handle: config.counterparty, counterparty_guid: config.counterpartyGuid,
-      start_room: config.room, start_room_epoch: config.roomEpoch };
+      start_room: selected.room, start_room_epoch: selected.roomEpoch,
+      start_grant_expires_at: Math.min(config.startExpiresAt,
+                                       config.expiresAt) };
     const sent = await env.RELAY.send(config.participant,envelope,expect);
     if (!sent.ok) {
       // A prior attempted reservation might already have been accepted;
       // a later denial from a revoked room/pin is not proof it wasn't.
       if (claim.attempted || reservation.previouslyAttempted) return await deny("outcome_unknown", "a prior start may have been accepted; reservation retained");
+      if (sent.error.code === "grant_expired") {
+        // Expiry crossed while this send was in flight and the relay
+        // inserted nothing for this call. Still never release: a
+        // concurrent identical attempt is uncertain, and the retained
+        // reservation resumes byte-identical after renewal, so the
+        // daily caps cannot be bypassed with a replacement request.
+        return await deny("grant_expired",
+          "initiation expired before the relay accepted the start; " +
+          "reservation retained for an identical retry after renewal",
+          { claim_retained: true });
+      }
       const released = await ledger.release({claimKey,now:Date.now()});
       if (released.state === "sent") return result(released.receipt,true);
       if (released.claimRetained || released.state !== "released") return await deny("outcome_unknown", "another identical start may have been accepted; reservation retained");
@@ -497,9 +595,10 @@ const streamable = createMcpHandler(() => {
   if (parseStartGrant(env).config) {
     mcp.registerTool("tinstring_start", {
       description: "Start a text conversation ONLY within the owner's separately enabled pinned initiation grant. " +
-        "No caller-selected destination. Persist a fresh request_id ULID before calling; any retry must use the exact same ID, subject and body. " +
+        "The room argument may only select among owner-pinned initiation rooms (required when more than one is pinned; no other destination can be selected). Persist a fresh request_id ULID before calling; any retry must use the exact same ID, room, subject and body. " +
         "A denied start or unknown outcome is not permission to change the request or bypass budgets. " + DISPLAY_RULE,
       inputSchema: z.object({request_id:z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+        room:z.string().min(1).max(64).optional(),
         subject:z.string().min(1),body:z.string().min(1)}).strict(),
       annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
     }, startTool);

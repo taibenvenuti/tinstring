@@ -1940,7 +1940,8 @@ export class TinstringRelay extends DurableObjectBase {
       }
     }
 
-    const loopPinError = this.adapterPinError(handle, expect, envelope);
+    const loopPinError = this.adapterPinError(handle, expect, envelope,
+      { enforceGrantExpiry: true });
     if (loopPinError) return { error: loopPinError };
     if (identity === "agent") {
       const senderGuid = this.participants().get(handle)?.guid ??
@@ -1961,7 +1962,8 @@ export class TinstringRelay extends DurableObjectBase {
     // GUID pins re-checked at the write boundary (no awaits between
     // here and the insert): an identity swapped since any earlier
     // check cannot get a message accepted under the pinned grant.
-    const pinError = this.adapterPinError(handle, expect, envelope);
+    const pinError = this.adapterPinError(handle, expect, envelope,
+      { enforceGrantExpiry: true });
     if (pinError) return { error: pinError };
 
     authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
@@ -2302,17 +2304,71 @@ export class TinstringRelay extends DurableObjectBase {
       out.start_room = expect.start_room;
       out.start_room_epoch = expect.start_room_epoch;
     }
+    // An epoch-pinned reply must pin the room incarnation the parent
+    // was accepted in, plus both participants. Legacy reply callers
+    // omit these fields. Start and reply pins never combine.
+    if (expect.reply_room !== undefined || expect.reply_room_epoch !== undefined) {
+      if (out.start_room_epoch ||
+          typeof expect.reply_room !== "string" || !CHANNEL_RE.test(expect.reply_room) ||
+          typeof expect.reply_room_epoch !== "string" || !/^[a-f0-9]{32}$/.test(expect.reply_room_epoch) ||
+          !out.participant_guid || !out.counterparty_guid || !out.counterparty_handle) return { error: true };
+      out.reply_room = expect.reply_room;
+      out.reply_room_epoch = expect.reply_room_epoch;
+    }
+    // Exact reply grant expiry (epoch milliseconds) carried by the
+    // adapter. Malformed values fail closed like malformed pins.
+    // Enforced only at the insert boundary for a new message (see
+    // adapterPinError), never against duplicate-receipt recovery.
+    if (expect.reply_grant_expires_at !== undefined) {
+      if (out.start_room_epoch ||
+          !Number.isSafeInteger(expect.reply_grant_expires_at) ||
+          expect.reply_grant_expires_at <= 0) return { error: true };
+      out.reply_grant_expires_at = expect.reply_grant_expires_at;
+    }
+    // Exact effective initiation expiry (epoch milliseconds, the
+    // earlier of the start and reply grant expiries) carried by the
+    // adapter. A pinned start must carry it: an omitted or malformed
+    // value fails closed like a malformed pin, so initiation can
+    // never silently drop the insert-boundary expiry check. Start
+    // and reply expectations never combine.
+    if (expect.start_grant_expires_at !== undefined ||
+        out.start_room_epoch) {
+      if (!out.start_room_epoch || out.reply_room_epoch ||
+          !Number.isSafeInteger(expect.start_grant_expires_at) ||
+          expect.start_grant_expires_at <= 0) return { error: true };
+      out.start_grant_expires_at = expect.start_grant_expires_at;
+    }
     return out;
   }
 
   // Pin check for an operation by `handle`. `envelope` (send only)
   // scopes the counterparty pin to messages actually addressed to
   // the pinned counterparty. Returns an error object or null.
-  adapterPinError(handle, expect, envelope = null) {
+  adapterPinError(handle, expect, envelope = null,
+                  { enforceGrantExpiry = false } = {}) {
     const exp = this.adapterExpect(expect);
     if (exp.error) {
       return { code: "guid_mismatch",
                detail: "malformed GUID pin in adapter expectation" };
+    }
+    // Grant expiry at the write boundary, for replies and starts
+    // alike. Callers pass enforceGrantExpiry only once a new insert
+    // is certain to be attempted (after the duplicate-receipt
+    // check), so an identical retry can still recover the original
+    // receipt after expiry while no new message is ever inserted
+    // past it.
+    if (enforceGrantExpiry && envelope) {
+      if (exp.reply_grant_expires_at &&
+          Date.now() >= exp.reply_grant_expires_at) {
+        return { code: "grant_expired",
+                 detail: "reply grant expired before relay acceptance" };
+      }
+      if (exp.start_grant_expires_at &&
+          Date.now() >= exp.start_grant_expires_at) {
+        return { code: "grant_expired",
+                 detail: "initiation grant expired before relay " +
+                   "acceptance" };
+      }
     }
     if (exp.participant_guid) {
       const enrolled = this.adapterEnrolled(handle);
@@ -2337,6 +2393,43 @@ export class TinstringRelay extends DurableObjectBase {
       if (!this.memberRole(exp.start_room, handle) ||
           !this.memberRole(exp.start_room, exp.counterparty_handle)) {
         return {code:"not_member",detail:"both pinned participants must be current room members"};
+      }
+    }
+    if (exp.reply_room_epoch && envelope) {
+      if (envelope.channel !== exp.reply_room || this.roomEpoch(exp.reply_room) !== exp.reply_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"room incarnation does not match the reply grant"};
+      }
+      const key = envelope.reply_to;
+      if (!Array.isArray(envelope.to) || envelope.to.length !== 1 ||
+          envelope.to[0] !== exp.counterparty_handle ||
+          !isObject(key) || key.from !== exp.counterparty_handle ||
+          typeof key.id !== "string" || !ULID_RE.test(key.id) ||
+          envelope.type !== "message" ||
+          envelope.requires_human_approval !== false ||
+          (envelope.mentions != null && (!Array.isArray(envelope.mentions) || envelope.mentions.length))) {
+        return {code:"invalid_reply",detail:"reply envelope is outside the pinned grant scope"};
+      }
+      if (!this.memberRole(exp.reply_room, handle) ||
+          !this.memberRole(exp.reply_room, exp.counterparty_handle)) {
+        return {code:"not_member",detail:"both pinned participants must be current room members"};
+      }
+      const parent = this.sql.exec(
+        "SELECT seq, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?",
+        exp.counterparty_handle, key.id).toArray()[0];
+      if (!parent || parent.channel !== exp.reply_room ||
+          parent.thread !== envelope.thread) {
+        return {code:"invalid_reply",detail:"no eligible verified delivered parent"};
+      }
+      // Epoch before delivery/identity detail: a parent from a prior
+      // incarnation may also have lost its delivery row on leave,
+      // and the actionable denial is the incarnation mismatch.
+      if (this.acceptedRoomEpoch(parent.seq) !== exp.reply_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"parent was accepted in a different room incarnation"};
+      }
+      if (Number(parent.sender_guid_verified) !== 1 ||
+          parent.sender_guid !== exp.counterparty_guid ||
+          !this.acceptedRecipient(parent.seq, handle, exp.participant_guid)) {
+        return {code:"invalid_reply",detail:"no eligible verified delivered parent"};
       }
     }
     if (exp.counterparty_guid) {

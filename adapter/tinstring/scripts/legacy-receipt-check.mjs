@@ -23,7 +23,6 @@ import { createHash } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { relayWorker } from "./relay-fixture.mjs";
 import { outgoingIdFor, dayOf } from "../ledger.mjs";
-import { buildReplyEnvelope } from "../grant.mjs";
 
 const issuer = "https://auth.localhost";
 const resource = "https://mcp.localhost/mcp";
@@ -193,13 +192,26 @@ try {
   // envelope then and the receipt was lost before the upgrade.
   const claimedAt = Date.now() - 2 * 86_400_000;
   const envelopeCreated = new Date(claimedAt).toISOString();
-  const envelope = buildReplyEnvelope({
-    config: { participant: "owner/dot", room: "agents-room",
-              counterparty: "owner/lodra" },
-    target: { from: replyTo.from, id: replyTo.id, thread: replyTo.id,
-              subject: "legacy receipt check" },
-    body, now: claimedAt, id: outgoingId,
-  });
+  // Frozen pre-upgrade envelope, byte for byte as the old code built
+  // it (channel from the single grant room). Do not rebuild this
+  // with the current helper: the fixture proves a historical
+  // envelope survives the upgrade, so its shape must not drift
+  // with current reply construction.
+  const envelope = {
+    tinstring: 2,
+    id: outgoingId,
+    channel: "agents-room",
+    thread: replyTo.id,
+    reply_to: { from: replyTo.from, id: replyTo.id },
+    from: "owner/dot",
+    to: ["owner/lodra"],
+    mentions: [],
+    type: "message",
+    created: envelopeCreated,
+    subject: "Re: legacy receipt check",
+    body,
+    requires_human_approval: false,
+  };
   const lodraInbox = async () => {
     const r = await proxy.fetch(
       "https://proxy.localhost/inbox?participant=owner/lodra");
