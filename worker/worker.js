@@ -2372,14 +2372,19 @@ export class TinstringRelay extends DurableObjectBase {
         "SELECT seq, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?",
         exp.counterparty_handle, key.id).toArray()[0];
       if (!parent || parent.channel !== exp.reply_room ||
-          parent.thread !== envelope.thread ||
-          Number(parent.sender_guid_verified) !== 1 ||
+          parent.thread !== envelope.thread) {
+        return {code:"invalid_reply",detail:"no eligible verified delivered parent"};
+      }
+      // Epoch before delivery/identity detail: a parent from a prior
+      // incarnation may also have lost its delivery row on leave,
+      // and the actionable denial is the incarnation mismatch.
+      if (this.acceptedRoomEpoch(parent.seq) !== exp.reply_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"parent was accepted in a different room incarnation"};
+      }
+      if (Number(parent.sender_guid_verified) !== 1 ||
           parent.sender_guid !== exp.counterparty_guid ||
           !this.acceptedRecipient(parent.seq, handle, exp.participant_guid)) {
         return {code:"invalid_reply",detail:"no eligible verified delivered parent"};
-      }
-      if (this.acceptedRoomEpoch(parent.seq) !== exp.reply_room_epoch) {
-        return {code:"room_identity_mismatch",detail:"parent was accepted in a different room incarnation"};
       }
     }
     if (exp.counterparty_guid) {
