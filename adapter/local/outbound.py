@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from local_sync import (LocalBoundaryError, ULID, binding, bind_db,
+from local_sync import (LocalBoundaryError, ULID, CHANNEL, binding, bind_db,
                         dedicated_path, _connect_existing, _check_binding,
                         _scoped_key, valid_handle, client)
 
@@ -36,6 +36,7 @@ DENIAL_CODES = frozenset({
     "mcp_operation_denied", "mcp_bad_parent", "mcp_quota_exhausted",
     "mcp_pin_mismatch", "mcp_replay_identity", "id_conflict", "rate_limited",
     "loop_detected", "from_mismatch", "frame_too_large",
+    "mcp_room_mismatch", "not_member", "thread_closed", "turn_budget_exhausted",
 })
 
 
@@ -60,10 +61,16 @@ def outbound_config(cfg):
     if "outbound" not in cfg:
         return None
     grant = cfg["outbound"]
-    if (not isinstance(grant, dict) or set(grant) != {"peer", "peer_guid", "reply", "start"}
+    fields = {"peer", "peer_guid", "reply", "start"}
+    if (not isinstance(grant, dict) or set(grant) not in (fields, fields | {"room", "room_epoch"})
             or not valid_handle(grant["peer"]) or grant["peer"] == cfg["handle"]
             or type(grant["reply"]) is not bool or type(grant["start"]) is not bool):
         raise LocalBoundaryError("invalid explicit outbound configuration")
+    if "room" in grant and (not isinstance(grant["room"], str) or not CHANNEL.fullmatch(grant["room"])
+                            or not isinstance(grant["room_epoch"], str)
+                            or len(grant["room_epoch"]) != 32
+                            or any(c not in "0123456789abcdef" for c in grant["room_epoch"])):
+        raise LocalBoundaryError("invalid pinned room incarnation")
     return {**grant, "peer_guid": canonical_guid(grant["peer_guid"])}
 
 
@@ -71,8 +78,11 @@ def pins_for(cfg):
     grant = outbound_config(cfg)
     if grant is None:
         raise LocalBoundaryError("outbound not configured")
-    return {"participant_guid": canonical_guid(cfg["expected_guid"]),
+    pins = {"participant_guid": canonical_guid(cfg["expected_guid"]),
             "peer": grant["peer"], "peer_guid": grant["peer_guid"]}
+    if "room" in grant:
+        pins.update(room=grant["room"], room_epoch=grant["room_epoch"])
+    return pins
 
 
 def request_key(request_id):
@@ -183,15 +193,15 @@ def prepare(cfg, request_id, operation, subject, body, key=None):
             if (not isinstance(parent, dict) or parent.get("from_guid_verified") is not True
                     or parent.get("from_guid") != grant["peer_guid"]
                     or parent.get("from") != sender or parent.get("id") != parent_id
-                    or parent.get("channel") is not None or parent.get("to") != [cfg["handle"]]
+                    or parent.get("channel") != grant.get("room") or parent.get("to") != [cfg["handle"]]
                     or parent.get("type") != "message" or parent.get("requires_human_approval") is not False
                     or not isinstance(parent.get("thread"), str) or ULID.fullmatch(parent["thread"]) is None):
-                raise LocalBoundaryError("verified direct reply parent required")
+                raise LocalBoundaryError("verified scoped reply parent required")
             thread = parent["thread"]
         args = {"operation": operation, "subject": subject, "body": body,
                 "thread": thread, "reply_to": parent_key, "pins": pins}
         digest = hashlib.sha256(canonical(args).encode()).hexdigest()
-        env = {"tinstring": 2, "id": request_id, "channel": None,
+        env = {"tinstring": 2, "id": request_id, "channel": grant.get("room"),
                "thread": thread, "reply_to": parent_key, "from": cfg["handle"],
                "to": [grant["peer"]], "mentions": [], "type": "message",
                "created": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
@@ -307,10 +317,11 @@ async def exchange(cfg, request_id, *, lookup=False):
         async with asyncio.timeout(NETWORK_DEADLINE):
             ws, _queued, auth = await client._authed_ws(cfg)
             marker = auth.get("mcp_outbound")
+            expected_version = 2 if "room" in pins_for(cfg) else 1
             if (auth.get("handle") != cfg["handle"] or auth.get("guid") != pins_for(cfg)["participant_guid"]
                     or auth.get("identity_type") != "agent" or not isinstance(marker, dict)
                     or set(marker) != {"version", "restricted"} or type(marker["version"]) is not int
-                    or marker["version"] != 1 or marker["restricted"] is not True):
+                    or marker["version"] != expected_version or marker["restricted"] is not True):
                 state, reason = ("outcome_unknown" if lookup else "prepared"), "restricted_relay_authority_unavailable"
             else:
                 if not lease_current(cfg, row):

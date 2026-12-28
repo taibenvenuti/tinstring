@@ -53,6 +53,7 @@ jobs:
           .venv-local-mcp/bin/python tests/test_local_mcp_outbound.py
           .venv-local-mcp/bin/python tests/test_local_mcp_demo.py
           .venv-local-mcp/bin/python tests/test_local_mcp_bootstrap.py
+          .venv-local-mcp/bin/python tests/test_local_mcp_room.py
 
   worker:
     runs-on: ubuntu-latest
@@ -79,3 +80,11 @@ jobs:
       # installed with npm ci from the committed package-lock.json.
       - run: cd adapter && npm test
       - run: node tests/worker_direct_runtime.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Real Worker room scope and SDK stdio acceptance
+        run: |
+          python3.12 -m venv .venv-local-mcp
+          .venv-local-mcp/bin/python -m pip install -r adapter/local/requirements.txt
+          TINSTRING_TEST_PYTHON="$PWD/.venv-local-mcp/bin/python" node tests/worker_room_runtime.mjs

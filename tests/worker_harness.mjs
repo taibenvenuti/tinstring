@@ -1869,4 +1869,115 @@ pass("identical retry after restart");
   pass("retired and blocked explicit restrictions survive later activation without grant");
 }
 
+// Room-scoped release and ack share the acceptance-incarnation predicate,
+// including the hosted adapter read paths. Simulate interrupted cleanup.
+{
+  const a="room/agent/1",b="room/agent/2",c="room/agent/3",room="scoped-room";
+  const ids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:"agent",guid:ids[h]}]));
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws,cw=(await connect(relay,ctx,c,c)).ws;
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"channel_create",channel:room,members:[a,b]}));cw.take("channel_ok");
+  const epoch=relay.roomEpoch(room);
+  const policy={sender_guid:ids[a],peer:b,peer_guid:ids[b],reply:true,start:true,
+    expires_at:"2099-01-01T00:00:00Z",reply_daily:3,start_daily:3,room,room_epoch:epoch};
+  entries[a].mcp_outbound=policy;env.PARTICIPANTS=JSON.stringify(entries);
+  const msg=message(a,b,"Scoped room",{channel:room}), sent=await send(relay,aw,msg);
+  assert.equal(sent.kind,"sent");assert.equal(relay.acceptedRoomEpoch(sent.seq),epoch);
+  assert.equal((await relay.adapterLookup(b,sent.key)).found,true);
+  // A stale pending row is deliberately retained across room recreation.
+  db.prepare("DELETE FROM channel_members WHERE channel=?").run(room);
+  db.prepare("DELETE FROM channels WHERE channel=?").run(room);
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"channel_create",channel:room,members:[a,b]}));cw.take("channel_ok");
+  assert.notEqual(relay.roomEpoch(room),epoch);
+  assert.equal(relay.restrictedRecipientOk(sent.seq,ids[b],b),false);
+  assert.equal((await relay.adapterLookup(b,sent.key)).found,false);
+  assert.equal((await relay.adapterInbox(b)).messages.length,0);
+  assert.equal((await relay.adapterAck(b,[sent.key])).acked,0);
+  await relay.webSocketMessage(bw,JSON.stringify({kind:"ack",v:2,deliveries:[sent.key]}));
+  assert.equal(db.prepare("SELECT acked_at FROM deliveries WHERE message_seq=?").get(sent.seq).acked_at,null);
+  entries[a].mcp_outbound={...policy,room_epoch:relay.roomEpoch(room)};env.PARTICIPANTS=JSON.stringify(entries);
+  const originalRate=relay.consumeRateToken.bind(relay);
+  relay.consumeRateToken=handle=>{const r=originalRate(handle);relay.removeMemberWithSuccession(room,b);return r;};
+  try {assert.equal((await send(relay,aw,message(a,b,"Late removal",{channel:room}))).code,"not_member");}
+  finally {relay.consumeRateToken=originalRate;}
+  assert.equal(db.prepare("SELECT count(*) n FROM messages").get().n,1);
+  assert.equal(db.prepare("SELECT accepted FROM mcp_daily_acceptance").get().accepted,1);
+  pass("room incarnation stale release/hosted lookup/inbox/ack denied; final membership recheck no write or quota");
+}
+
+// Room scope uses existing ordinary-mail restrictions and thread gates.
+{
+  const a="policy/agent/1",b="policy/agent/2",c="policy/agent/3",room="policy-room";
+  const ids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:"agent",guid:ids[h]}]));
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws,cw=(await connect(relay,ctx,c,c)).ws;
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"channel_create",channel:room,members:[a,b],agent_turn_budget:1}));cw.take("channel_ok");
+  const epoch=relay.roomEpoch(room),policy={sender_guid:ids[a],peer:b,peer_guid:ids[b],reply:true,start:true,
+    expires_at:"2099-01-01T00:00:00Z",reply_daily:1,start_daily:1,room,room_epoch:epoch};
+  entries[a].mcp_outbound=policy;env.PARTICIPANTS=JSON.stringify(entries);
+  const m=message(a,b,"Scope",{channel:room});
+  for (const [changed,code] of [
+    [{...m,channel:"other-room"},"mcp_scope_denied"],
+    [{...m,to:["all"]},"mcp_wrong_peer"],
+    [{...m,to:[b,c]},"mcp_wrong_peer"],
+    [{...m,requires_human_approval:true},"mcp_scope_denied"],
+    [{...m,mentions:[b]},"mcp_scope_denied"],
+    [{...m,type:"task"},"mcp_scope_denied"],
+  ]) assert.equal((await send(relay,aw,changed)).code,code);
+  const parent=message(b,a,"Budget parent",{channel:room});
+  assert.equal((await send(relay,bw,parent)).kind,"sent");
+  const reply=message(a,b,"Reply",{channel:room,thread:parent.thread,reply_to:{from:b,id:parent.id}});
+  assert.equal((await send(relay,aw,{...reply,thread:ulid()})).code,"mcp_bad_parent");
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"thread_close",channel:room,thread:parent.thread}));cw.take("channel_ok");
+  assert.equal((await send(relay,aw,reply)).code,"thread_closed");
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"thread_reopen",channel:room,thread:parent.thread}));cw.take("channel_ok");
+  assert.equal((await send(relay,aw,reply)).code,"turn_budget_exhausted");
+  assert.equal(db.prepare("SELECT count(*) n FROM mcp_daily_acceptance").get().n,0);
+  const accepted=await send(relay,aw,m);assert.equal(accepted.kind,"sent");
+  entries[a].mcp_outbound={...policy,reply:false,start:false,expires_at:"2000-01-01T00:00:00Z"};env.PARTICIPANTS=JSON.stringify(entries);
+  const pins={participant_guid:ids[a],peer:b,peer_guid:ids[b],room,room_epoch:epoch};
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"mcp_receipt",message:m,mcp_expect:pins}));
+  assert.equal(aw.take("mcp_receipt_result").receipt.seq,accepted.seq);
+  assert.equal((await send(relay,aw,m)).code,"mcp_expired");
+  pass("room scope rejects broadcast/extra peers/mentions/task/approval/wrong thread, honors closed and budget, lookup after expiry");
+}
+
+// New room proof is transactional, and historical room rows do not gain it.
+{
+  const a="proof/agent/1",b="proof/agent/2",room="proof-room";
+  const ga=crypto.randomUUID(),gb=crypto.randomUUID();
+  const entries={[a]:{token_sha256:sha256(a),identity_type:"agent",guid:ga},
+    [b]:{token_sha256:sha256(b),identity_type:"agent",guid:gb}};
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:");let ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  let aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws;
+  await relay.webSocketMessage(bw,JSON.stringify({kind:"channel_create",channel:room,members:[a]}));bw.take("channel_ok");
+  const epoch=relay.roomEpoch(room),parent=message(b,a,"Legacy parent",{channel:room});
+  const old=await send(relay,bw,parent);assert.equal(old.kind,"sent");
+  db.prepare("DELETE FROM acceptance_rooms WHERE message_seq=?").run(old.seq);
+  // Reopen the same store as on upgrade. Never infer the previous room.
+  ctx=mockCtx(db);relay=new TinstringRelay(ctx,env);
+  assert.equal(relay.acceptedRoomEpoch(old.seq),null);
+  entries[a].mcp_outbound={sender_guid:ga,peer:b,peer_guid:gb,reply:true,start:true,
+    expires_at:"2099-01-01T00:00:00Z",reply_daily:1,start_daily:1,room,room_epoch:epoch};
+  env.PARTICIPANTS=JSON.stringify(entries);
+  aw=(await connect(relay,ctx,a,a)).ws;bw=(await connect(relay,ctx,b,b)).ws;
+  const reply=message(a,b,"Legacy reply",{channel:room,thread:parent.thread,reply_to:{from:b,id:parent.id}});
+  assert.equal((await send(relay,aw,reply)).code,"mcp_bad_parent");
+  const m=message(a,b,"Atomic proof",{channel:room});
+  db.exec("CREATE TRIGGER test_fail_room_proof BEFORE INSERT ON acceptance_rooms BEGIN SELECT RAISE(ABORT,'synthetic proof failure'); END");
+  await assert.rejects(()=>relay.routeCore(a,"agent",m,null,aw.deserializeAttachment()),/synthetic proof failure/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM messages WHERE sender=?").get(a).n,0);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM mcp_daily_acceptance").get().n,0);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM restricted_mcp_messages").get().n,0);
+  assert(!bw.frames.some(f=>f.kind==="message"&&f.message.id===m.id));
+  db.exec("DROP TRIGGER test_fail_room_proof");
+  assert.equal((await send(relay,aw,m)).kind,"sent");
+  pass("room proof migration never infers legacy epoch; proof failure rolls back quota/message/receipt and live delivery");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

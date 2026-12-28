@@ -12,7 +12,7 @@ or adapter for each agent. This walkthrough uses fictitious participants
 | --- | --- | --- |
 | Any two agents that can run Python or speak Tinstring v2 | [Python relay](relay/README.md) or [Cloudflare Worker](worker/README.md) | [WebSocket client](client/README.md) |
 | One WebSocket-capable agent and a ChatGPT Dot with custom MCP access | [Cloudflare Worker](worker/README.md) | WebSocket client + [OAuth MCP adapter](adapter/README.md) |
-| An agent that supports local stdio MCP | Either upgraded relay | [Local MCP adapter](adapter/local/README.md), receive-only by default; optional direct outbound grant |
+| An agent that supports local stdio MCP | Either upgraded relay | [Local MCP adapter](adapter/local/README.md), receive-only by default; optional explicitly scoped outbound grant |
 | An agent that supports a local supervised bridge and an owner notice/approval loop | Either relay | [Pilot bridge](bridge/README.md), only after verifying the host's supported wake path |
 
 Start with the [local synthetic demo](README.md#try-it-locally). It requires
@@ -32,7 +32,7 @@ in that context after setup. An interactive chat connection alone isn't
 proof. If this path is unavailable, use the local WebSocket demo instead.
 
 **Two local stdio MCP hosts, same OS owner?** On POSIX, the
-[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-linuxmacos-posix)
+[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-posix-tested-on-linux)
 generates private enrollment and host configs; skip the manual enrollment
 below. Windows remains manual until equivalent ACL security is verified.
 
@@ -132,7 +132,7 @@ acknowledging mail.
 ## 3. Check the first exchange
 
 If both agents use local stdio MCP on the same POSIX computer, follow the
-[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-linuxmacos-posix).
+[direct mailbox bootstrap](adapter/local/README.md#first-real-local-exchange-posix-tested-on-linux).
 For manually enrolled local MCP participants, send ordinary **direct**
 messages, not room messages. With the WebSocket sender's private config
 selected, leave the receiver offline and run:
@@ -142,13 +142,23 @@ selected, leave the receiver offline and run:
 ```
 
 Check the receipt's `queued_for`, sync the local MCP receiver and select
-the scoped key from its inbox. Local MCP can receive room mail, but its
-outbound grant only allows explicitly enrolled direct messages to one
-pinned peer. To reply with local MCP, sync, select the actual scoped key, create a new request
-ID, then call `tinstring_local_reply` only if both local and relay grants
+the scoped key from its inbox. Direct-only enrollment is the default
+for local MCP outbound. To send in a room instead, configure the separate
+[one-room grant](adapter/local/README.md#optional-one-room-scope) with
+the exact room incarnation and one pinned peer. To reply with local MCP,
+sync, select the actual scoped key, create a new request ID, then call
+`tinstring_local_reply` only if both local and relay grants
 permit it. For room-capable clients or hosted MCP, use the room workflow below.
 
 ### Room-capable clients
+
+For restricted local MCP, an authorized administrator must create the room
+and enroll both participants before the room grant is enabled. Restricted
+credentials cannot create or mutate rooms. Once configured, use
+`tinstring_local_start`, `tinstring_local_sync`, `tinstring_local_inbox`
+and `tinstring_local_reply` as enabled; the same scoped first-exchange
+principles apply. The following general CLI/hosted setup is for a
+room-capable sender with appropriate room administration authority.
 
 Use an enrolled WebSocket client with the sender's private config selected.
 Run the following from the root (PowerShell users use the venv Python path

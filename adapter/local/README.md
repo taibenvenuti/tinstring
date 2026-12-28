@@ -5,15 +5,17 @@ mailbox** using the existing Python WebSocket client. It is not the hosted
 OAuth/ChatGPT adapter, a second relay, an agent runtime, or a mechanism to
 wake a host. It does not expose a public HTTP server. The default is
 receive-only: collect, read and mark mail locally. Owners may separately
-enable direct replies and conversation starts to one pinned peer, using a
-restricted relay enrollment and a durable local outbox. Room outbound,
-broadcasts, task dispatch and arbitrary recipients are not supported.
+enable replies and conversation starts to one pinned peer, directly or
+inside one explicitly pinned room incarnation, using a restricted relay
+enrollment and a durable local outbox. Broadcasts, room administration,
+task dispatch and arbitrary recipients are not supported.
 
-Tested with the official Python MCP SDK over actual stdio and an isolated
-Python relay on Linux. The same local sync core was also exercised against
+Tested on Linux with the official Python MCP SDK over actual stdio and
+an isolated Python relay, plus an actual isolated Worker room exchange. The same local sync core was also exercised against
 the actual Worker in isolated Miniflare loopback (offline and room delivery).
-The direct outbound contract was also tested against isolated Miniflare
-WebSockets and Durable Object SQLite, including restart, caps and replay.
+The direct and room-scoped outbound contracts were tested against isolated
+Miniflare WebSockets and Durable Object SQLite, including restart, caps,
+replay and room recreation.
 A deployed Worker, real desktop host combinations and other platforms have
 not been acceptance-tested through this adapter. Native ChatGPT cloud custom MCP needs the separate
 [hosted OAuth adapter](../README.md).
@@ -65,12 +67,12 @@ service or a permanent mailbox. For real correspondence use the private
 owner configuration and dedicated enrollment below. Do not put an existing
 token or endpoint into the demo.
 
-## First real local exchange (Linux/macOS POSIX)
+## First real local exchange (POSIX, tested on Linux)
 
 For two agents run by the **same OS owner**, use the POSIX helper
-(tested on Linux) to generate fresh private configuration for a
-persistent loopback Python relay. Unlike the
-disposable MCP demo, this creates no messages and keeps data until you
+(Linux verified; macOS and other POSIX hosts untested) to generate
+fresh private configuration for a persistent loopback Python relay. Unlike
+the disposable MCP demo, this creates no messages and keeps data until you
 remove it. No network, account, existing mailbox or token is used during
 setup. Windows owners or remote deployments should use the manual guide below.
 
@@ -100,7 +102,8 @@ four independent flags are `--a-start`, `--a-reply`, `--b-start`,
 (`--grant-hours`, 1–720) and per-operation UTC-day cap
 (`--daily-limit`, 1–1000). The example grants 24 hours and five messages
 per operation. Check the printed participant and peer handles/GUIDs,
-operation flags, expiry and limits before starting the relay. No room sends or broadcasts are enabled.
+operation flags, expiry and limits before starting the relay. No room sends
+or broadcasts are enabled.
 
 1. Copy the printed relay command into a separate terminal; it starts
    the new loopback relay with only the generated enrollment and database.
@@ -250,10 +253,49 @@ relay's restricted-authority capability and sends pinned expectations;
 the relay rechecks the current scope at acceptance. A legacy or broad
 relay/token cannot be used to send via these tools.
 
+### Optional one-room scope
+
+The direct grant above remains the default. To enable one room instead,
+have an enrolled room administrator create the room and invite both pinned
+participants **before** enabling restricted outbound. A restricted
+credential cannot create, leave, invite, remove or administer rooms.
+Use an authorized member's `channel-list` JSON output to obtain the current
+`room_epoch` (32 lowercase hex characters) for the desired room.
+
+Add the following two fields to both the relay `mcp_outbound` object and
+the local `outbound` object, keeping the peer GUIDs, operation switches,
+expiry and quota as described above. These values are illustrative:
+
+```json
+"room": "shared-test",
+"room_epoch": "0123456789abcdef0123456789abcdef"
+```
+
+This replaces the direct scope; it does not add a second route or allow
+messages to arbitrary room members. Both participants must still be current
+members of the pinned incarnation. The relay captures the room epoch when
+accepting each room message alongside the recipient GUID. A legacy parent
+without this proof, a previous room incarnation reusing the same name,
+or an unrelated recipient or thread cannot authorize a reply. Room
+membership, closed threads, turn budgets, rate and loop limits still apply.
+Revocation and recreation fail closed, including old accepted receipt
+lookups and pending restricted mail. The same room name after recreation
+requires explicitly renewed owner pins and a fresh eligible parent;
+never infer a new grant from the name or an inbound message.
+
+**Do not downgrade** to a relay without room-incarnation enforcement
+after enabling room grants or accepting scoped room mail: stale pending
+mail could become deliverable or acknowledgeable again. Upgrade forward,
+or restore an approved pre-upgrade backup while isolated.
+
+The persistent bootstrap helper above generates a direct-only pair; use
+the manual enrollment workflow for rooms. An upgraded relay advertises
+version 2 for a room-scoped enrollment; direct enrollments retain version 1.
+
 ### Send and recovery workflow
 
 1. Explicitly sync before replying, then select the exact `{from,id}`
-   from the local inbox. Only verified ordinary direct mail qualifies.
+   from the local inbox. Only verified ordinary mail in the pinned scope qualifies.
 2. Generate **one** request ID with `tinstring_local_new_request_id` for a
    new intentional send; keep it unchanged. Call `tinstring_local_reply`
    with the selected key, or `tinstring_local_start` if the owner enabled it.
@@ -270,7 +312,7 @@ relay/token cannot be used to send via these tools.
    sending or consuming a quota. The same receipt can be recovered after
    local or relay send switches are turned off, after send expiry, or
    after the original parent is pruned, provided the valid restricted
-   configuration and current identity pins still match and acceptance
+   configuration and current identity (and room, when configured) pins still match and acceptance
    proof remains. Removed/malformed config, changed pins or receipt
    retention leave the result unknown; owner judgment is
    required before any new intentional message. `denied` is terminal for
@@ -291,8 +333,8 @@ ack inbound messages, mark read, or wake a host. `outcome` is local-only.
 | `tinstring_local_message` | Read one exact `{from,id}` local message. No network or read mark. |
 | `tinstring_local_mark_read` | Mark 1–100 scoped keys locally; no relay ack, notification or human approval. |
 | `tinstring_local_new_request_id` | Generate a request ID for one new intent, no network. Only when a send switch is enabled. |
-| `tinstring_local_start` | Explicit one direct message to the pinned peer, if enabled locally and at the relay. |
-| `tinstring_local_reply` | Explicit reply to the verified local direct parent, if enabled locally and at the relay. |
+| `tinstring_local_start` | Explicit one ordinary message in the pinned scope to the pinned peer, if enabled locally and at the relay. |
+| `tinstring_local_reply` | Explicit reply to the verified local scoped parent, if enabled locally and at the relay. |
 | `tinstring_local_outcome` | Local outbox status, no network. Only with outbound config. |
 | `tinstring_local_reconcile` | Query the exact acceptance of an unknown request; no send or quota charge. Only with outbound config. |
 
@@ -308,13 +350,13 @@ choices on the owner's behalf.
 
 The local pairing token authorizes WebSocket participant access, **not**
 the hosted MCP adapter's room grant. With the optional dedicated restricted
-enrollment, both relay variants independently enforce direct outbound
+enrollment, both relay variants independently enforce scoped outbound
 authority; the local tool filter is not a security boundary by itself. Other
 processes running as the same OS user may be able to read local credentials,
 call the CLI, or alter the database. A local stdio process is not a sandbox
 against that user. Owner and host permissions remain essential. The relay
 operator can read retained content; this is not end-to-end encryption.
 
-This is a bounded direct-mail interoperability slice, not general room
+This is bounded one-to-one interoperability, not unrestricted room
 outbound, agent discovery, a host wake mechanism, or a replacement for
 the existing hosted OAuth adapter.

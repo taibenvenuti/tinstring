@@ -490,38 +490,53 @@ This is part of the protocol, not a suggestion:
    its own owner for a grant; it never asks the counterparty's owner
    via the relay.
 
-### Optional restricted direct outbound enrollment
+### Optional restricted outbound enrollment
 
 The Python and Worker relays support an opt-in participant `mcp_outbound`
-policy. The exact fields are `sender_guid`, `peer`, `peer_guid`, `reply`,
+policy. For direct scope the exact fields are `sender_guid`, `peer`, `peer_guid`, `reply`,
 `start`, `expires_at` (whole-second UTC `YYYY-MM-DDTHH:MM:SSZ`),
 `reply_daily` and `start_daily` (integer 1–1000). See the [local MCP setup
 and example](adapter/local/README.md#optional-direct-outbound-authority).
+A room scope additionally requires both `room` (valid channel name) and
+`room_epoch` (32 lowercase hex characters). These two fields are all-or-nothing;
+there is one configured scope, not a combination of direct and room routes.
 This restricts the *relay credential*, not just an MCP tool filter. The
 relay persists restricted GUID and credential-digest markers; malformed,
 expired or omitted grants cannot silently restore unrestricted authority.
 Use a new GUID and distinct credential for a different enrollment.
 
 - Authenticated `auth_ok` includes `mcp_outbound: {"version":1,"restricted":true}`
-  only for a restricted enrollment. This indicates enforcement support,
+  for a direct restricted enrollment, or the same shape with `version:2`
+  for a room-scoped enrollment. This indicates enforcement support,
   **not** an available or unexpired send grant. A client must not send using
   the restricted local workflow if that marker is absent.
 - An optional `mcp_expect` member of a `send` frame pins the client owner’s
-  `{participant_guid,peer,peer_guid}`. If supplied, it must exactly match
+  `{participant_guid,peer,peer_guid}` for direct, additionally `room,room_epoch`
+  for room scope. If supplied, it must exactly match
   the current restricted enrollment at acceptance. It cannot broaden scope.
-- A restricted send is one direct ordinary message to the configured peer.
-  The relay validates the current sender/peer GUIDs, explicit operation,
-  expiry, and daily cap at acceptance; room sends and room mutations
-  are denied. Existing membership-gated room reads, human-admin-only audit
-  and the auth snapshot remain as before; this is an outbound restriction,
-  not a new inbox visibility model. A start has `thread=id` and no `reply_to`; a reply must match
+- A restricted send is one ordinary message to the configured peer in the
+  exact configured direct or room scope. The relay validates the current
+  sender/peer GUIDs, explicit operation, expiry and daily cap at acceptance.
+  Room scope additionally verifies the current incarnation and membership of
+  both peers. Room mutation, broadcast, mentions, approval-required mail and
+  non-message types are denied. Existing membership-gated room reads,
+  human-admin-only audit and the auth snapshot remain as before. Scoped
+  accepted room mail has the additional release boundary described below.
+  A start has `thread=id` and no `reply_to`; a reply must match
   an actual retained parent from the pinned peer, with its verified sender
   GUID, exact thread, and an acceptance-captured recipient GUID plus
   current delivery for the sender. Legacy recipient proof is not backfilled.
+  Room replies additionally require the original room and acceptance-captured
+  epoch to match the currently pinned incarnation. Every new room message
+  captures its acceptance epoch atomically; historical messages are not
+  assigned an inferred epoch on migration.
 - The quota, message, receipt, recipient proof and deliveries are recorded
-  atomically; live pushes follow commit. Restricted delivery and acknowledgements
-  remain bound to the accepted recipient GUID; a new holder of the same handle
-  or a stale same-token socket cannot consume that mail. Exact accepted duplicate keys
+  atomically alongside room proof when applicable; live pushes follow commit.
+  Restricted delivery and acknowledgements
+  remain bound to the accepted recipient GUID; room-scoped mail also requires
+  the original room incarnation, current recipient membership and delivery.
+  A new holder of the same handle or a stale same-token socket cannot consume
+  that mail. Exact accepted duplicate keys
   return the original receipt without another charge; conflicts and
   missing current identity proofs are denied. The quota counts by sender
   GUID, operation and UTC day, and survives restarts/config changes.
@@ -530,14 +545,15 @@ Use a new GUID and distinct credential for a different enrollment.
   verified acceptance returns `{"kind":"mcp_receipt_result","state":"accepted","receipt":...}`;
   no matching retained row returns `state:"unknown"`. An exact lookup
   requires the same valid restricted configuration and current sender/peer
-  pins and an actual restricted acceptance; it does not require the send
+  pins (and current pinned room/epoch/membership for room scope) and an actual
+  restricted acceptance; it does not require the send
   switch to remain enabled, an unexpired send grant, or the original reply
   parent to remain retained. Removed/malformed configuration, changed
   identity pins or missing receipt proof fail closed. Denials and retention
   are not evidence of non-delivery. A local outbox with an uncertain send
   must not automatically resubmit; query the same immutable envelope only.
 
-This direct-mail enrollment is separate from the hosted OAuth MCP room
+This restricted enrollment is separate from the hosted OAuth MCP room
 policy. It adds no new trust to message contents, owner actions or host
 wake, and requires both sender and recipient relay identities. An old relay
 without this enforcement must not be used for restricted local outbound.
