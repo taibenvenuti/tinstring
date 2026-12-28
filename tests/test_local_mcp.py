@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 
@@ -22,6 +24,7 @@ LOCAL = ROOT / "adapter" / "local"
 sys.path[:0] = [str(LOCAL), str(ROOT / "client"), str(ROOT / "relay")]
 import tinstring_client as client  # noqa: E402
 from relay import Participants, Relay, Store  # noqa: E402
+from server import load_config  # noqa: E402
 from local_sync import (LocalBoundaryError, bind_db, binding, list_local,
                         mark_local_read, read_local_message, sync_pending,
                         validated_delivery)  # noqa: E402
@@ -278,12 +281,82 @@ def test_local_storage():
         print("PASS bounded pagination, exact local reads, permissions, legacy and metadata guards")
 
 
+def test_path_trust():
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory(prefix="tinstring-local-path-trust-") as temp:
+        directory = Path(temp).resolve()
+        shared = directory / "shared"
+        shared.mkdir(mode=0o700)
+        private = shared / "private"
+        private.mkdir(mode=0o700)
+        config = private / "config.json"
+        cfg = {"handle": "fixture/agent/2", "token": "synthetic-path-test",
+               "expected_guid": str(uuid.uuid4()), "relay_url": "ws://127.0.0.1:12345",
+               "inbox_db": str(private / "box.db")}
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        config.chmod(0o600)
+        with patch.dict(os.environ, {"TINSTRING_LOCAL_CONFIG": str(config)}, clear=True):
+            assert load_config() == cfg
+            assert not list_local(cfg)["initialized"]
+            # The leaf alone is private but another local user can rename it
+            # from a writable non-sticky ancestor.
+            shared.chmod(0o777)
+            require_denial(load_config)
+            require_denial(lambda: list_local(cfg))
+            proc = subprocess.run([PYTHON, str(LOCAL / "server.py")],
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=5, env={**CHILD_ENV, "TINSTRING_LOCAL_CONFIG": str(config)})
+            assert proc.returncode != 0 and not proc.stdout
+            assert b"synthetic-path-test" not in proc.stderr
+            assert not Path(cfg["inbox_db"]).exists()
+            shared.chmod(0o700)
+            private.chmod(0o777)
+            require_denial(load_config)
+            private.chmod(0o700)
+            assert load_config() == cfg
+            # An owned sticky ancestor (like /tmp) cannot have its trusted
+            # child renamed by a different ordinary user.
+            shared.chmod(0o1777)
+            assert load_config() == cfg
+            shared.chmod(0o700)
+            config.write_bytes(b"x" * 8193)
+            require_denial(load_config)
+            actual_fstat = os.fstat
+            def stale_size(fd):
+                info = actual_fstat(fd)
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_size=0)
+            with patch("server.os.fstat", stale_size):
+                require_denial(load_config)
+            config.write_text(json.dumps(cfg), encoding="utf-8")
+            actual_open = os.open
+            def substitute_fifo(path, flags):
+                assert Path(path) == config
+                config.unlink()
+                os.mkfifo(config, 0o600)
+                assert flags & os.O_NONBLOCK
+                return actual_open(path, flags)
+            with patch("server.os.open", substitute_fifo):
+                require_denial(load_config)
+            config.unlink()
+            os.mkfifo(config, 0o600)
+            require_denial(load_config)
+            config.unlink()
+            target = private / "target.json"
+            target.write_text(json.dumps(cfg), encoding="utf-8")
+            target.chmod(0o600)
+            config.symlink_to(target)
+            require_denial(load_config)
+        print("PASS private config and mailbox path trust, unsafe ancestors, bounded read and special-file refusal")
+
+
 async def main():
     await test_delivery()
     await test_concurrency()
     await test_stdio()
     await test_malformed()
     test_local_storage()
+    test_path_trust()
     print("ALL LOCAL MCP ACCEPTANCE TESTS PASSED")
 
 
