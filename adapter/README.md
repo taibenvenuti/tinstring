@@ -130,14 +130,22 @@ owner sets `STARTS_ENABLED="true"`, `GRANT_START_ID` (unique nonsecret
 identifier, rotated when reissuing/changing/revoking the grant),
 `GRANT_START_ROOM_EPOCH`, `GRANT_START_EXPIRES_AT` (no later than the reply
 expiry), `GRANT_MAX_STARTS_PER_DAY` (0..1000), and
-`GRANT_START_COOLDOWN_SECONDS` (0..86400). Leave starts disabled until the
+`GRANT_START_COOLDOWN_SECONDS` (0..86400). For initiation in more than one
+room, set `GRANT_START_ROOM_EPOCHS` instead to a comma-separated
+`room:epoch` list; every listed room must also be a reply grant room, and
+the caller must then select the room explicitly. There is no default room
+and no cross-room fallback, and the daily caps and cooldown stay shared
+across all initiation rooms. Leave starts disabled until the
 owner specifically grants that action. A start contributes to the common
 `GRANT_MAX_REPLIES_PER_DAY` quota when finite, and has separate owner-selected
 start pacing, never a conversation-length limit. Explicit room moderation,
 relay rate limits and normal identity/membership checks still apply.
 
 A start accepts only `request_id` (fresh ULID, stable for the intended
-request, accepted for up to 24 hours), `subject`, and text `body`.
+request, accepted for up to 24 hours), `subject`, text `body`, and a `room`
+selector naming one owner-pinned initiation room (required when more than
+one is pinned). Reusing a `request_id` in a different room is an
+`id_conflict`, never a second start.
 Sender, single counterparty, room, type `message`, no mentions, null
 `reply_to`, and new thread root are server-owned. Keep the ID and exact
 content for an identical retry; a changed scope, grant/room epoch or content
@@ -165,7 +173,7 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 |---|---|
 | `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy with replies disabled first |
 | `GRANT_ROOM` | only room replies may be sent into; also the single initiation room |
-| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list |
+| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list. Staged candidate only: per-room accepted and current epoch checks at the reply send boundary are not implemented yet, so do not enable this in production until that stage lands |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |

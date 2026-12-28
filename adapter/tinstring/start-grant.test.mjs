@@ -49,9 +49,11 @@ test("same initiator request id, changed text or scope means different fingerpri
   const a=startClaimMaterial(config,args);
   for(const b of [startClaimMaterial(config,{...args,body:"changed"}),
     startClaimMaterial(config,{...args,subject:"changed"}),
-    startClaimMaterial({...config,room:"changed"},args),
+    startClaimMaterial({...config,startRooms:{changed:config.roomEpoch}},
+      {...args,room:"changed"}),
     startClaimMaterial({...config,grantEpoch:"new-grant"},args),
-    startClaimMaterial({...config,roomEpoch:"11111111111111111111111111111111"},args)]){
+    startClaimMaterial({...config,
+      startRooms:{"agents-room":"11111111111111111111111111111111"}},args)]){
     assert.equal(b.key,a.key);assert.notEqual(b.fingerprint,a.fingerprint);
   }
   const id=ulid(NOW),created=new Date(NOW).toISOString();
@@ -66,4 +68,47 @@ test("multi-room replies do not widen single-room initiation",()=>{
   assert.equal(parseStartGrant(multi).config.room,"agents-room");
   const noRoom={...multi}; delete noRoom.GRANT_ROOM;
   assert.equal(parseStartGrant(noRoom).error.code,"start_grant_not_configured");
+  // A room selector outside the sole pinned room denies.
+  const {config:single}=parseStartGrant(multi);
+  assert.equal(evaluateStart({config:single,now:NOW,
+    args:{...args,room:"tinstring"}}).code,"wrong_room");
+  assert.equal(evaluateStart({config:single,now:NOW,
+    args:{...args,room:"agents-room"}}).allow,true);
+});
+test("multi-room initiation needs explicit epoch-pinned room selector",()=>{
+  const env={...ENV,GRANT_ROOMS:"agents-room, tinstring, axiolint",
+    GRANT_START_ROOM_EPOCHS:
+      "agents-room:0123456789abcdef0123456789abcdef," +
+      "tinstring:11111111111111111111111111111111"};
+  const {config:multi,error}=parseStartGrant(env);
+  assert.equal(error,undefined);
+  assert.equal(multi.roomEpoch,null);
+  // No selector, unknown room and reply-only room all deny: no fallback.
+  for(const room of [undefined,"other-room","axiolint",null,42]){
+    const a=room===undefined?args:{...args,room};
+    assert.equal(evaluateStart({config:multi,now:NOW,args:a}).code,
+      "wrong_room");
+  }
+  const tin={...args,room:"tinstring"};
+  assert.equal(evaluateStart({config:multi,now:NOW,args:tin}).allow,true);
+  const envelope=buildStartEnvelope({config:multi,args:tin,
+    outgoingId:ulid(NOW),envelopeCreated:new Date(NOW).toISOString()});
+  assert.equal(envelope.channel,"tinstring");
+  // Same request ID in another room: same ledger key, different
+  // fingerprint, so the ledger reports an ID conflict.
+  const a=startClaimMaterial(multi,tin);
+  const b=startClaimMaterial(multi,{...args,room:"agents-room"});
+  assert.equal(b.key,a.key);
+  assert.notEqual(b.fingerprint,a.fingerprint);
+  // Config fails closed: room outside reply grant, duplicate room,
+  // malformed epoch, legacy epoch disagreeing with the map.
+  for(const epochs of [
+      "other-room:11111111111111111111111111111111",
+      "tinstring:11111111111111111111111111111111,tinstring:22222222222222222222222222222222",
+      "tinstring:not-an-epoch",
+      "tinstring:11111111111111111111111111111111"]) {
+    assert.equal(parseStartGrant({...env,
+      GRANT_START_ROOM_EPOCHS:epochs}).error.code,
+      "start_grant_not_configured");
+  }
 });

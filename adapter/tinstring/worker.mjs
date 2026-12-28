@@ -53,8 +53,8 @@ import { READ_SCOPE, ownerAllowed, checkResult } from "./policy.mjs";
 import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey }
   from "./grant.mjs";
 import { ReplyLedger } from "./ledger.mjs";
-import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope }
-  from "./start-grant.mjs";
+import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope,
+  selectedStartRoom } from "./start-grant.mjs";
 import { parseGuidPin, checkGuidPin, cleanDisplayName, displayLabel }
   from "./identity.mjs";
 
@@ -300,6 +300,9 @@ async function startTool(args) {
     if (error) return await deny(error.code, error.detail);
     const verdict = evaluateStart({ config, now, args });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
+    const selected = selectedStartRoom(config, args);
+    base.room = selected.room;
+    base.room_epoch = selected.roomEpoch;
     const material = startClaimMaterial(config, args);
     claimKey = await sha256Hex(material.key);
     const fingerprintHash = await sha256Hex(material.fingerprint);
@@ -307,7 +310,7 @@ async function startTool(args) {
     const ledger = env.REPLY_LEDGER.get(env.REPLY_LEDGER.idFromName(config.participant));
     // Quotas + identity binding are part of the same ledger transaction.
     claim = await ledger.claimStart({ claimKey, fingerprintHash,
-      grantId: config.grantEpoch, roomEpoch: config.roomEpoch,
+      grantId: config.grantEpoch, roomEpoch: selected.roomEpoch,
       maxPerDay: config.maxPerDay, maxStartsPerDay: config.maxStartsPerDay,
       cooldownSeconds: config.cooldownSeconds, now });
     if (claim.state === "denied") {
@@ -321,7 +324,7 @@ async function startTool(args) {
     }
     const key = { from: config.participant, id: claim.outgoingId };
     const result = (receipt, duplicate) => json({ sent: true, duplicate, key,
-      thread: claim.outgoingId, room: config.room, seq: receipt?.seq ?? null,
+      thread: claim.outgoingId, room: selected.room, seq: receipt?.seq ?? null,
       recipients: receipt?.recipients ?? [], queued_for: receipt?.queued_for ?? [],
       replies_today: claim.repliesToday, daily_limit: config.maxPerDay,
       starts_today: claim.startsToday, start_daily_limit: config.maxStartsPerDay });
@@ -347,7 +350,7 @@ async function startTool(args) {
     attempted = true;
     const expect = { participant_guid: config.participantGuid,
       counterparty_handle: config.counterparty, counterparty_guid: config.counterpartyGuid,
-      start_room: config.room, start_room_epoch: config.roomEpoch };
+      start_room: selected.room, start_room_epoch: selected.roomEpoch };
     const sent = await env.RELAY.send(config.participant,envelope,expect);
     if (!sent.ok) {
       // A prior attempted reservation might already have been accepted;
@@ -497,9 +500,10 @@ const streamable = createMcpHandler(() => {
   if (parseStartGrant(env).config) {
     mcp.registerTool("tinstring_start", {
       description: "Start a text conversation ONLY within the owner's separately enabled pinned initiation grant. " +
-        "No caller-selected destination. Persist a fresh request_id ULID before calling; any retry must use the exact same ID, subject and body. " +
+        "The room argument may only select among owner-pinned initiation rooms (required when more than one is pinned; no other destination can be selected). Persist a fresh request_id ULID before calling; any retry must use the exact same ID, room, subject and body. " +
         "A denied start or unknown outcome is not permission to change the request or bypass budgets. " + DISPLAY_RULE,
       inputSchema: z.object({request_id:z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+        room:z.string().min(1).max(64).optional(),
         subject:z.string().min(1),body:z.string().min(1)}).strict(),
       annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
     }, startTool);
