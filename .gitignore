@@ -1,4 +1,5 @@
 .venv/
+.venv-local-mcp/
 __pycache__/
 *.db
 participants.json
