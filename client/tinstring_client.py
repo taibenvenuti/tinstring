@@ -189,17 +189,17 @@ def load_config() -> dict:
     cfg = {}
     configured = _env("CONFIG")
     if configured:
-        path = Path(configured)
+        path = Path(configured).expanduser().absolute()
     else:
         path = Path.home() / ".tinstring" / "config.json"
-        if not path.exists():
+        if not (path.exists() or path.is_symlink()):
             # Legacy config dir (formerly m2m): read it until the
             # operator moves it to ~/.tinstring/.
             legacy = Path.home() / ".m2m" / "config.json"
-            if legacy.exists():
+            if legacy.exists() or legacy.is_symlink():
                 path = legacy
-    if path.exists():
-        cfg = json.loads(path.read_text())
+    if configured or path.exists() or path.is_symlink():
+        cfg = read_owner_config(path, limit=65536, owner_only_parent=False)
     for key in ("relay_url", "handle", "token", "inbox", "inbox_db", "display_name"):
         env = _env(key.upper())
         if env:
@@ -316,7 +316,7 @@ def make_message(cfg, to, channel=None, type_="message", subject="", body="",
     }
 
 
-def require_private_directory(path):
+def require_private_directory(path, *, owner_only=True):
     """Reject paths another ordinary OS user could replace via an ancestor."""
     try:
         if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -329,13 +329,49 @@ def require_private_directory(path):
                             and not info.st_mode & stat.S_ISVTX)):
                     raise ValueError("untrusted writable directory ancestor")
             info = path.lstat()
+            mask = 0o077 if owner_only else (stat.S_IWGRP | stat.S_IWOTH)
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077):
-                raise ValueError("owner must create a private directory")
+                    or info.st_mode & mask):
+                raise ValueError("owner must create a private directory" if owner_only
+                                 else "config parent must be controlled by its owner")
         elif not path.is_dir():
             raise ValueError("owner must create a private directory")
     except (OSError, RuntimeError):
         raise ValueError("canonical private directory required") from None
+
+
+class ConfigFileError(ValueError):
+    """Fixed, non-sensitive diagnostic for local configuration refusal."""
+
+
+def read_owner_config(path, limit, *, owner_only_parent=True):
+    """Read an explicitly selected owner-controlled JSON object, bounded on the opened file."""
+    try:
+        require_private_directory(path.parent, owner_only=owner_only_parent)
+        if path.is_symlink() or not path.is_file():
+            raise ConfigFileError("private regular config file required")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if os.name == "posix":
+            # Do not follow a replaced path or block opening a substituted FIFO.
+            flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (os.name == "posix" and
+                    (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+                raise ConfigFileError("private regular config file required")
+            if info.st_size > limit:
+                raise ConfigFileError("config exceeds size limit")
+            raw = file.read(limit + 1)
+            if len(raw) > limit:
+                raise ConfigFileError("config exceeds size limit")
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ConfigFileError("config must be a JSON object")
+        return value
+    except ConfigFileError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigFileError("invalid or unsafe config file; use a private regular file in a trusted directory") from None
 
 
 class InboxStorageError(ValueError):
@@ -1084,7 +1120,6 @@ def _csv(value):
 
 
 def main():
-    cfg = load_config()
     p = argparse.ArgumentParser(prog="tinstring", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1167,6 +1202,7 @@ def main():
     ba.add_argument("--insecure-local", action="store_true")
 
     args = p.parse_args()
+    cfg = load_config()
     if getattr(args, "insecure_local", False):
         cfg["insecure_local"] = True
 
@@ -1299,5 +1335,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except InboxStorageError as exc:
+    except (InboxStorageError, ConfigFileError) as exc:
         sys.exit(str(exc))

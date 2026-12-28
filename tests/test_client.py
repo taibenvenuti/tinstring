@@ -160,7 +160,96 @@ def test_private_inbox_storage():
     print("PASS private mailbox creation, legacy migration and unsafe path refusal")
 
 
+def test_config_file_trust():
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory(prefix="tinstring-config-trust-") as temp:
+        home = Path(temp).resolve()
+        shared = home / "shared"
+        shared.mkdir(mode=0o700)
+        leaf = shared / "config"
+        leaf.mkdir(mode=0o755)
+        config = leaf / "settings.json"
+        body = json.dumps({"handle": "test/sender/1", "relay_url": "wss://fixture.invalid"})
+        config.write_text(body, encoding="utf-8")
+        config.chmod(0o600)
+        env = {"HOME": str(home), "TINSTRING_CONFIG": str(config),
+               "TINSTRING_TOKEN": "synthetic-env-token"}
+        def denied():
+            try:
+                tinstring_client.load_config()
+                raise AssertionError("unsafe config accepted")
+            except ValueError as exc:
+                assert "synthetic-env-token" not in str(exc)
+        with patch.dict(os.environ, env, clear=True):
+            cfg = tinstring_client.load_config()
+            assert cfg["relay_url"] == "wss://fixture.invalid" and cfg["token"] == env["TINSTRING_TOKEN"]
+            shared.chmod(0o777)
+            denied()
+            shared.chmod(0o700)
+            leaf.chmod(0o777)
+            denied()
+            leaf.chmod(0o755)
+            for mode in (0o666, 0o644):
+                config.chmod(mode)
+                denied()
+            config.chmod(0o600)
+            config.write_text("x" * 65537, encoding="utf-8")
+            denied()
+            actual_fstat = os.fstat
+            def stale_size(fd):
+                info = actual_fstat(fd)
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_size=0)
+            with patch("tinstring_client.os.fstat", stale_size):
+                denied()
+            config.write_text("[]", encoding="utf-8")
+            denied()
+            config.write_text('{"token":"synthetic-env-token",invalid}', encoding="utf-8")
+            denied()
+            config.write_text(body, encoding="utf-8")
+            actual_open = os.open
+            def substitute_fifo(path, flags):
+                assert Path(path) == config
+                config.unlink()
+                os.mkfifo(config, 0o600)
+                assert flags & os.O_NONBLOCK
+                return actual_open(path, flags)
+            with patch("tinstring_client.os.open", substitute_fifo):
+                denied()
+            proc = subprocess.run([sys.executable, str(ROOT / "client/tinstring_client.py"), "whoami"],
+                                  env=env, capture_output=True, timeout=5, text=True)
+            assert proc.returncode != 0 and not proc.stdout
+            assert "config" in proc.stderr and "Traceback" not in proc.stderr
+            assert env["TINSTRING_TOKEN"] not in proc.stderr
+            help_proc = subprocess.run([sys.executable, str(ROOT / "client/tinstring_client.py"), "--help"],
+                                       env=env, capture_output=True, timeout=5, text=True)
+            assert help_proc.returncode == 0 and "usage:" in help_proc.stdout
+            config.unlink()
+            target = leaf / "target.json"
+            target.write_text(body, encoding="utf-8")
+            target.chmod(0o600)
+            config.symlink_to(target)
+            denied()
+            config.unlink()
+            denied()  # explicitly selected config missing; do not silently fall back
+        with patch.dict(os.environ, {"HOME": str(home), "TINSTRING_HANDLE": "test/sender/1",
+                                    "TINSTRING_TOKEN": "env-only"}, clear=True):
+            assert tinstring_client.load_config()["token"] == "env-only"
+            # Absent new path can use the legacy config, but a present broken
+            # link is not absence and must not silently change the endpoint.
+            (home / ".m2m").mkdir(mode=0o700)
+            legacy = home / ".m2m" / "config.json"
+            legacy.write_text(body, encoding="utf-8")
+            legacy.chmod(0o600)
+            assert tinstring_client.load_config()["relay_url"] == "wss://fixture.invalid"
+            (home / ".tinstring").mkdir(mode=0o700)
+            (home / ".tinstring" / "config.json").symlink_to(home / "missing.json")
+            denied()
+    print("PASS trusted private config, bounded read, nonblocking special-file refusal and env-only fallback")
+
+
 def main():
+    test_config_file_trust()
     test_private_inbox_storage()
     tmp = tempfile.mkdtemp(prefix="tinstring-client-")
     path = str(Path(tmp) / "inbox.db")
@@ -361,6 +450,7 @@ def main():
     (home / ".m2m").mkdir(parents=True)
     (home / ".m2m" / "config.json").write_text(json.dumps(
         {"handle": "legacy/muse/1", "relay_url": "wss://legacy.example"}))
+    (home / ".m2m" / "config.json").chmod(0o600)
     (home / ".m2m" / "inbox.db").write_bytes(b"")
     saved = {k: os.environ.get(k) for k in
              ("HOME", "TINSTRING_CONFIG", "M2M_CONFIG", "TINSTRING_HANDLE",
