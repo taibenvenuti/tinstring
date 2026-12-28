@@ -39,19 +39,50 @@ def browser_checker():
     }}
     opener = build_opener(ProxyHandler({}))
 
+    def version_of(argv):
+        try:
+            done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            return (done.stdout or done.stderr).strip().splitlines()[0][:200]
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            return 'unknown'
+
+    # Print exact versions before any session exists, so a startup failure
+    # log still identifies the Chrome and ChromeDriver pairing.
+    print('ChromeDriver:', version_of([binary, '--version']), flush=True)
+    chrome = next((shutil.which(name) for name in
+                   ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
+                   if shutil.which(name)), None)
+    print('Chrome:', version_of([chrome, '--version']) if chrome else 'not on PATH', flush=True)
+
     def check(url, directory):
+        started = time.monotonic()
+
+        def stage(name):
+            print(f'browser stage: {name} at {time.monotonic() - started:.1f}s', flush=True)
+
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
         endpoint = f'http://127.0.0.1:{port}'
+        # Keep driver output in the disposable directory instead of DEVNULL:
+        # on a startup failure its tail is the only evidence of why.
+        log_path = Path(directory) / 'chromedriver.log'
+        log_file = open(log_path, 'wb')
         driver = subprocess.Popen([binary, f'--port={port}', '--allowed-ips=127.0.0.1'],
-                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  env=env, stdout=log_file, stderr=subprocess.STDOUT)
         session = None
 
-        def request(path, method='GET', payload=None):
+        def driver_log_tail():
+            try:
+                log_file.flush()
+                return log_path.read_bytes()[-4000:].decode('utf-8', 'replace')
+            except OSError:
+                return '(driver log unreadable)'
+
+        def request(path, method='GET', payload=None, timeout=10):
             data = json.dumps(payload).encode() if payload is not None else None
             with opener.open(Request(endpoint + path, data=data, method=method,
-                                     headers={'Content-Type': 'application/json'}), timeout=10) as res:
+                                     headers={'Content-Type': 'application/json'}), timeout=timeout) as res:
                 return json.load(res)['value']
 
         def eventually(fn, predicate, timeout=15):
@@ -66,19 +97,38 @@ def browser_checker():
         try:
             def ready():
                 if driver.poll() is not None:
-                    raise RuntimeError('ChromeDriver exited before startup')
+                    raise RuntimeError('ChromeDriver exited before startup; log tail:\n'
+                                       + driver_log_tail())
                 try:
-                    return request('/status')
+                    # Short per-poll timeout so one hung reply cannot eat
+                    # most of the readiness deadline.
+                    return request('/status', timeout=2)
                 except OSError:
                     return {}
+            stage('waiting for ChromeDriver /status')
             eventually(ready, lambda value: value.get('ready') is True)
-            result = request('/session', 'POST', {'capabilities': {'alwaysMatch': {
-                'browserName': 'chrome', 'goog:chromeOptions': {'args': [
-                    '--headless=new', '--disable-background-networking', '--no-first-run',
-                    '--no-default-browser-check', '--no-proxy-server',
-                    '--user-data-dir=' + str(directory / 'browser-profile'),
-                ]},
-            }}})
+            stage('creating Chrome session')
+            try:
+                # Session creation launches Chrome; on a cold hosted runner
+                # that legitimately takes longer than an ordinary request.
+                # Bounded separately at 60s. Viewer assertions below keep
+                # their original timeouts.
+                result = request('/session', 'POST', {'capabilities': {'alwaysMatch': {
+                    'browserName': 'chrome', 'goog:chromeOptions': {'args': [
+                        '--headless=new', '--disable-background-networking', '--no-first-run',
+                        '--no-default-browser-check', '--no-proxy-server',
+                        # Hosted runners give Chrome a small /dev/shm; without
+                        # this the browser can hang or die during startup.
+                        '--disable-dev-shm-usage', '--disable-gpu',
+                        '--user-data-dir=' + str(directory / 'browser-profile'),
+                    ]},
+                }}}, timeout=60)
+            except OSError as exc:
+                raise RuntimeError(
+                    f'Chrome session creation failed after '
+                    f'{time.monotonic() - started:.1f}s: {exc!r}; '
+                    f'ChromeDriver log tail:\n' + driver_log_tail()) from exc
+            stage('Chrome session created')
             session = result['sessionId']
             capabilities = result.get('capabilities', {})
             print('Browser:', capabilities.get('browserName'), capabilities.get('browserVersion'),
@@ -128,6 +178,7 @@ def browser_checker():
             except subprocess.TimeoutExpired:
                 driver.kill()
                 driver.wait(timeout=10)
+            log_file.close()
 
     return check
 
