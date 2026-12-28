@@ -15,6 +15,17 @@
 //                             code replies_disabled. Deploy read-only
 //                             first, enable only after bootstrap.
 //   GRANT_ROOM                only room replies may be sent into
+//   GRANT_ROOMS               optional comma-separated room list for
+//                             replies (bounded, max 16). When set it
+//                             replaces GRANT_ROOM for replies; if both
+//                             are set GRANT_ROOM must be in the list.
+//                             Every room shares the same counterparty,
+//                             GUID pins, types, expiry and daily cap.
+//                             The cap is a total across all rooms, not
+//                             per room, so listing more rooms never
+//                             multiplies the quota. Unknown rooms deny
+//                             wrong_room. Initiation (start-grant.mjs)
+//                             stays single-room on GRANT_ROOM.
 //   GRANT_COUNTERPARTY        only handle replies may answer
 //   GRANT_TYPES               comma-separated target message types the
 //                             grant covers (e.g. "message"); required
@@ -86,6 +97,10 @@ export function parseGrantConfig(env) {
     return { config: { participant, repliesEnabled: false, ...guidPins } };
   }
   const room = env?.GRANT_ROOM;
+  const roomsRaw = env?.GRANT_ROOMS;
+  const rooms = typeof roomsRaw === "string" && roomsRaw.trim() !== ""
+    ? roomsRaw.split(",").map((r) => r.trim()).filter(Boolean)
+    : null;
   const counterparty = env?.GRANT_COUNTERPARTY;
   const expiresAt = Date.parse(env?.GRANT_EXPIRES_AT ?? "");
   const configuredCap = env?.GRANT_MAX_REPLIES_PER_DAY;
@@ -97,9 +112,22 @@ export function parseGrantConfig(env) {
     ? DEFAULT_MAX_BODY_CHARS
     : Number(env.GRANT_MAX_BODY_CHARS);
   const bad = bad0;
-  if (typeof room !== "string" || !CHANNEL_RE.test(room)) {
+  if (rooms !== null &&
+      (rooms.length === 0 || rooms.length > 16 ||
+       new Set(rooms).size !== rooms.length ||
+       !rooms.every((r) => CHANNEL_RE.test(r)))) {
+    return bad("GRANT_ROOMS must list 1..16 distinct valid rooms");
+  }
+  if (rooms === null &&
+      (typeof room !== "string" || !CHANNEL_RE.test(room))) {
     return bad("GRANT_ROOM is not configured");
   }
+  if (rooms !== null && room !== undefined && room !== "" &&
+      !rooms.includes(room)) {
+    return bad("GRANT_ROOM must be included in GRANT_ROOMS when both " +
+      "are set");
+  }
+  const grantRooms = rooms ?? [room];
   if (typeof counterparty !== "string" ||
       !HANDLE_RE.test(counterparty) || counterparty === participant) {
     return bad("GRANT_COUNTERPARTY is not configured");
@@ -122,7 +150,8 @@ export function parseGrantConfig(env) {
     return bad("GRANT_TYPES must list known message types, " +
       'e.g. "message"');
   }
-  return { config: { participant, repliesEnabled: true, room,
+  return { config: { participant, repliesEnabled: true,
+                     room: grantRooms[0], rooms: grantRooms,
                      counterparty, types, expiresAt,
                      maxPerDay, maxBodyChars, ...guidPins } };
 }
@@ -182,9 +211,10 @@ export function evaluateReply({ config, now, replyTo, body, target }) {
       "captured at acceptance; inferred identity cannot satisfy " +
       "the pinned counterparty GUID for an unattended reply");
   }
-  if (target.channel !== config.room) {
+  const rooms = config.rooms ?? [config.room];
+  if (!rooms.includes(target.channel)) {
     return deny("wrong_room",
-      `grant only covers replies in room ${config.room}`);
+      `grant only covers replies in room(s): ${rooms.join(", ")}`);
   }
   if (target.requires_human_approval !== false) {
     // true, or missing/not-a-boolean from an older relay: fail closed.
@@ -223,7 +253,9 @@ export function buildReplyEnvelope({ config, target, body,
   return {
     tinstring: 2,
     id: id ?? ulid(now),
-    channel: config.room,
+    // evaluateReply has already checked target.channel is granted;
+    // the reply stays in the room the target arrived in.
+    channel: target.channel,
     thread: target.thread,
     reply_to: { from: target.from, id: target.id ?? target.key.id },
     from: config.participant,

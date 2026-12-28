@@ -61,3 +61,9 @@ test("same initiator request id, changed text or scope means different fingerpri
   assert.equal(envelope.type,"message");assert.deepEqual(envelope.mentions,[]);
   assert.deepEqual(envelope,buildStartEnvelope({config,args,outgoingId:id,envelopeCreated:created}));
 });
+test("multi-room replies do not widen single-room initiation",()=>{
+  const multi={...ENV,GRANT_ROOMS:"agents-room, tinstring, axiolint"};
+  assert.equal(parseStartGrant(multi).config.room,"agents-room");
+  const noRoom={...multi}; delete noRoom.GRANT_ROOM;
+  assert.equal(parseStartGrant(noRoom).error.code,"start_grant_not_configured");
+});

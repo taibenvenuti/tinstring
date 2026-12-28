@@ -164,7 +164,8 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 | Env var | Meaning |
 |---|---|
 | `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy with replies disabled first |
-| `GRANT_ROOM` | only room replies may be sent into |
+| `GRANT_ROOM` | only room replies may be sent into; also the single initiation room |
+| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |

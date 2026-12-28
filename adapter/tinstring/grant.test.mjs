@@ -234,3 +234,52 @@ test("inferred sender guid matching pin denies unverified", () => {
     target: { ...TARGET, from_guid: "guid-lodra",
               from_guid_verified: false } }), { allow: true });
 });
+
+test("multi-room grant: listed rooms allow, unknown room denies", () => {
+  const { config: multi } = parseGrantConfig({ ...ENV,
+    GRANT_ROOMS: "agents-room, tinstring, axiolint, glotterfly" });
+  assert.deepEqual(multi.rooms,
+    ["agents-room", "tinstring", "axiolint", "glotterfly"]);
+  assert.equal(multi.room, "agents-room");
+  // Same counterparty, types, expiry and total daily cap as single-room.
+  assert.equal(multi.counterparty, config.counterparty);
+  assert.deepEqual(multi.types, config.types);
+  assert.equal(multi.expiresAt, config.expiresAt);
+  assert.equal(multi.maxPerDay, config.maxPerDay);
+  for (const channel of multi.rooms) {
+    assert.deepEqual(attempt({ config: multi,
+      target: { ...TARGET, channel } }), { allow: true });
+    const env = buildReplyEnvelope({ config: multi,
+      target: { ...TARGET, channel }, body: "hi", now: NOW });
+    assert.equal(env.channel, channel);
+  }
+  assert.equal(attempt({ config: multi,
+    target: { ...TARGET, channel: "other-room" } }).code, "wrong_room");
+  assert.equal(attempt({ config: multi,
+    target: { ...TARGET, channel: null } }).code, "wrong_room");
+  // Expiry still applies in every room.
+  assert.equal(attempt({ config: multi, now: multi.expiresAt,
+    target: { ...TARGET, channel: "axiolint" } }).code, "grant_expired");
+});
+
+test("multi-room grant config fails closed", () => {
+  for (const env of [
+      { ...ENV, GRANT_ROOMS: "tinstring, tinstring" },
+      { ...ENV, GRANT_ROOMS: "tinstring, Bad Room" },
+      { ...ENV, GRANT_ROOMS: ",," },
+      { ...ENV, GRANT_ROOMS: Array.from({ length: 17 },
+          (_, i) => "room-" + i).join(",") },
+      // GRANT_ROOM set but not in the list: ambiguous, fail closed.
+      { ...ENV, GRANT_ROOMS: "tinstring, axiolint" }]) {
+    const { config: c, error } = parseGrantConfig(env);
+    assert.equal(c, undefined);
+    assert.equal(error.code, "grant_not_configured");
+  }
+  // GRANT_ROOMS alone, without GRANT_ROOM, is a valid reply grant.
+  const noRoom = { ...ENV, GRANT_ROOMS: "tinstring, axiolint" };
+  delete noRoom.GRANT_ROOM;
+  const { config: c, error } = parseGrantConfig(noRoom);
+  assert.equal(error, undefined);
+  assert.deepEqual(c.rooms, ["tinstring", "axiolint"]);
+  assert.equal(c.room, "tinstring");
+});

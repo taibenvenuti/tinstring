@@ -24,8 +24,11 @@ export function parseStartGrant(env) {
   }
   const { config, error } = parseGrantConfig(env);
   const bad = detail => ({ error: { code: "start_grant_not_configured", detail } });
+  // Initiation stays single-room: GRANT_ROOM must name that room
+  // explicitly, even when GRANT_ROOMS widens replies to more rooms.
   if (error || !config?.repliesEnabled || !config.participantGuid ||
-      !config.counterpartyGuid || !config.types.includes("message")) {
+      !config.counterpartyGuid || !config.types.includes("message") ||
+      env.GRANT_ROOM !== config.room) {
     return bad("initiation requires a valid enabled message reply grant and both GUID pins");
   }
   const expiresAt = Date.parse(env.GRANT_START_EXPIRES_AT ?? "");
