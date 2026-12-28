@@ -192,7 +192,11 @@ try {
   const freshParent = await parent("tinstring", "after recreation");
   assert.equal((await reply(freshParent, "fresh reply")).value.error.code,
     "room_identity_mismatch");
-  assert.equal((await inbox()).length, 2);
+  // Neither denied reply was delivered. The old-incarnation tinstring
+  // reply also leaves the adapter inbox once the room is recreated,
+  // so only the agents-room reply is visible here.
+  assert.deepEqual((await inbox()).map((m) => m.message.body),
+    ["reply in agents-room"]);
 
   // Owner re-pins the new incarnation: fresh parent replies, the
   // old-incarnation parent still denies on its acceptance epoch.
