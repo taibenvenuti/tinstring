@@ -15,6 +15,8 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -39,7 +41,127 @@ def msg(sender, mid=None, subject="hi"):
     return m
 
 
+def test_private_inbox_storage():
+    try:
+        with Inbox(":memory:"):
+            raise AssertionError("non-durable inbox accepted")
+    except tinstring_client.InboxStorageError:
+        pass
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory(prefix="tinstring-inbox-privacy-") as temp:
+        home = Path(temp).resolve()
+        home.chmod(0o755)  # ordinary traversable home, not already private
+        old_mask = os.umask(0o022)
+        try:
+            path = home / ".tinstring" / "inbox.db"
+            with Inbox(str(path)) as box:
+                assert box.append(msg("test/sender", subject="private synthetic fixture"))
+                assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+                for item in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+                    assert stat.S_IMODE(item.stat().st_mode) == 0o600
+            # A fully permissive umask cannot make recursively created
+            # intermediate mailbox directories or files public either.
+            os.umask(0o000)
+            nested = home / "new" / "nested" / "box.db"
+            with Inbox(str(nested)):
+                for item in (nested.parent.parent, nested.parent):
+                    assert stat.S_IMODE(item.stat().st_mode) == 0o700
+                assert stat.S_IMODE(nested.stat().st_mode) == 0o600
+            os.umask(0o022)
+            # Existing legacy mode in a private directory remains usable.
+            path.chmod(0o644)
+            with Inbox(str(path)) as box:
+                assert box.messages()[0]["subject"] == "private synthetic fixture"
+            # No implicit chmod of an existing directory or arbitrary DB.
+            path.parent.chmod(0o755)
+            try:
+                with Inbox(str(path)):
+                    raise AssertionError("unsafe existing inbox opened")
+            except ValueError:
+                pass
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
+            assert stat.S_IMODE(path.stat().st_mode) == 0o644
+            env = {"HOME": str(home), "TINSTRING_INBOX_DB": str(path)}
+            proc = subprocess.run([sys.executable, str(ROOT / "client/tinstring_client.py"), "inbox"],
+                                  env=env, capture_output=True, timeout=5, text=True)
+            assert proc.returncode != 0 and not proc.stdout
+            assert "private owner-only directory" in proc.stderr and "Traceback" not in proc.stderr
+
+            # An already authenticated session must close without sending or
+            # acknowledging anything when its local mailbox is refused.
+            async def no_write_on_unsafe_mailbox():
+                class FakeWS:
+                    closed = False
+                    async def send(self, *_):
+                        raise AssertionError("unsafe mailbox allowed a network write")
+                    async def close(self):
+                        self.closed = True
+                cfg = {"relay_url": "ws://127.0.0.1:12345", "inbox_db": str(path)}
+                for operation in (lambda: tinstring_client.send_message(cfg, {}),
+                                  lambda: tinstring_client.channel_command(cfg, "channel_list")):
+                    ws = FakeWS()
+                    async def authenticate(_):
+                        return ws, 0, {}
+                    with patch.object(tinstring_client, "_authed_ws", authenticate):
+                        try:
+                            await operation()
+                            raise AssertionError("unsafe mailbox operation accepted")
+                        except tinstring_client.InboxStorageError:
+                            pass
+                    assert ws.closed
+            asyncio.run(no_write_on_unsafe_mailbox())
+            path.parent.chmod(0o700)
+            with Inbox(str(path)) as box:
+                assert len(box.messages()) == 1
+            # A private leaf under an untrusted, renameable ancestor is unsafe.
+            shared = home / "shared"
+            shared.mkdir(mode=0o700)
+            leaf = shared / "leaf"
+            leaf.mkdir(mode=0o700)
+            shared.chmod(0o777)
+            try:
+                with Inbox(str(leaf / "box.db")):
+                    raise AssertionError("unsafe ancestor accepted")
+            except ValueError:
+                pass
+            assert not (leaf / "box.db").exists()
+            # A symlink or hard link must not redirect storage to another file.
+            linked = path.parent / "linked.db"
+            linked.symlink_to(path)
+            try:
+                with Inbox(str(linked)):
+                    raise AssertionError("symlink inbox accepted")
+            except ValueError:
+                pass
+            linked.unlink()
+            os.link(path, linked)
+            try:
+                with Inbox(str(linked)):
+                    raise AssertionError("hard-linked inbox accepted")
+            except ValueError:
+                pass
+            linked.unlink()
+            # SQLite sidecars and imported legacy mail cannot be symlinks.
+            outside = home / "outside.txt"
+            outside.write_text("synthetic unrelated file", encoding="utf-8")
+            for sidecar in (Path(str(path) + "-wal"), Path(str(path) + "-shm"),
+                            Path(str(path) + "-journal"), path.with_suffix(".jsonl")):
+                sidecar.symlink_to(outside)
+                try:
+                    with Inbox(str(path)):
+                        raise AssertionError("linked mailbox artifact accepted")
+                except ValueError:
+                    pass
+                sidecar.unlink()
+                assert outside.read_text(encoding="utf-8") == "synthetic unrelated file"
+        finally:
+            os.umask(old_mask)
+    print("PASS private mailbox creation, legacy migration and unsafe path refusal")
+
+
 def main():
+    test_private_inbox_storage()
     tmp = tempfile.mkdtemp(prefix="tinstring-client-")
     path = str(Path(tmp) / "inbox.db")
 

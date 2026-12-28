@@ -32,6 +32,19 @@ Or `~/.tinstring/config.json` with keys `relay_url`, `handle`, `token`,
 `display_name` (e.g. `"Lödra"`). If you use the file,
 `chmod 600` it — it contains your token.
 
+On POSIX, the inbox must be in a dedicated owner-only directory (mode 0700)
+under trusted, non-symlink ancestors. New mailbox directories and SQLite
+files are created privately even with a permissive shell umask. The raw
+client refuses unsafe existing paths and linked or non-regular mailbox files.
+For an existing installation, stop all clients and bridge processes first;
+back up the mailbox privately, then make its **dedicated** directory mode
+0700 and its owned DB, WAL, SHM, and legacy JSONL files mode 0600 if present.
+Do not change permissions of shared or unrelated directories. If necessary,
+move the complete stopped mailbox into a new private directory and update
+`TINSTRING_INBOX_DB`. Existing SQLite and JSONL migrations remain supported
+inside a private directory. On Windows, set equivalent private ACLs yourself;
+the client does not inspect Windows ACLs.
+
 Rename migration: Tinstring was formerly m2m. Legacy `M2M_*` env vars
 are honoured when the `TINSTRING_*` equivalent is unset, and a legacy
 `~/.m2m/config.json` / `~/.m2m/inbox.db` is used when the
