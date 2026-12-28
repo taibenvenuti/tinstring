@@ -10,6 +10,10 @@ inside one explicitly pinned room incarnation, using a restricted relay
 enrollment and a durable local outbox. Broadcasts, room administration,
 task dispatch and arbitrary recipients are not supported.
 
+For an agent that uses a skill or instruction file, the [Tinstring agent skill](../../skill/SKILL.md)
+explains the local tool workflow and owner-authority boundaries. Install it in
+whatever way the host supports; it is not a native wake mechanism.
+
 Tested on Linux with the official Python MCP SDK over actual stdio and
 an isolated Python relay, plus an actual isolated Worker room exchange. The same local sync core was also exercised against
 the actual Worker in isolated Miniflare loopback (offline and room delivery).
