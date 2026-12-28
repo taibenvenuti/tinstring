@@ -1,6 +1,7 @@
 """Optional local stdio MCP server. Explicit owner configuration only."""
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,7 +12,7 @@ from mcp.types import ToolAnnotations
 from outbound import outbound_config, submit, outcome, exchange
 from local_sync import (binding, dedicated_path, sync_pending, list_local,
                         read_local_message, mark_local_read, LocalBoundaryError,
-                        _private_mode, client)
+                        require_private_directory, client)
 
 
 class ScopedKey(BaseModel):
@@ -26,14 +27,28 @@ def load_config():
     if not value:
         raise LocalBoundaryError("TINSTRING_LOCAL_CONFIG is required")
     path = Path(value).expanduser()
-    if (not path.is_absolute() or not path.is_file() or path.is_symlink()
-            or path.parent.resolve() != path.parent or not _private_mode(path)):
+    require_private_directory(path.parent)
+    if path.is_symlink() or not path.is_file():
         raise LocalBoundaryError("private explicit config file required")
     try:
-        # Avoid unbounded config reads; only five base fields and one optional grant.
-        if path.stat().st_size > 8192:
-            raise LocalBoundaryError("local config exceeds size limit")
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        # On POSIX validate the opened file, not just its pathname. Nonblocking
+        # open prevents a substituted FIFO from hanging startup. Windows ACLs
+        # remain the owner's responsibility.
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if os.name == "posix":
+            flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (os.name == "posix" and
+                    (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+                raise LocalBoundaryError("private explicit config file required")
+            # Bound actual bytes read, including a file that grows after fstat.
+            if info.st_size > 8192:
+                raise LocalBoundaryError("local config exceeds size limit")
+            raw = file.read(8193)
+            if len(raw) > 8192:
+                raise LocalBoundaryError("local config exceeds size limit")
+            cfg = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeError):
         raise LocalBoundaryError("invalid explicit local MCP configuration") from None
     required = {"handle", "token", "relay_url", "expected_guid", "inbox_db"}

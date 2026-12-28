@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import uuid
 
@@ -62,15 +63,35 @@ def _private_mode(path):
     return True
 
 
+def require_private_directory(path):
+    """Reject paths another ordinary OS user could replace via an ancestor."""
+    try:
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise LocalBoundaryError("canonical private directory required")
+        if os.name == "posix":
+            for ancestor in reversed(path.parents):
+                info = ancestor.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                        or (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                            and not info.st_mode & stat.S_ISVTX)):
+                    raise LocalBoundaryError("untrusted writable directory ancestor")
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                raise LocalBoundaryError("owner must create a private directory")
+        elif not path.is_dir():
+            raise LocalBoundaryError("owner must create a private directory")
+    except (OSError, RuntimeError):
+        raise LocalBoundaryError("canonical private directory required") from None
+
+
 def dedicated_path(cfg):
     path = Path(cfg["inbox_db"]).expanduser()
-    if (not path.is_absolute() or path.suffix != ".db" or path.is_symlink()
-            or path.parent.resolve() != path.parent):
+    if not path.is_absolute() or path.suffix != ".db" or path.is_symlink():
         raise LocalBoundaryError("dedicated absolute DB path required")
+    require_private_directory(path.parent)
     if path.with_suffix(".jsonl").exists():
         raise LocalBoundaryError("legacy inbox not supported by local MCP")
-    if not path.parent.is_dir() or not _private_mode(path.parent):
-        raise LocalBoundaryError("owner must create a private mailbox directory")
     return path
 
 

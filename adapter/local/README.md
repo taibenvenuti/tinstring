@@ -166,7 +166,10 @@ section below for revocation/expiry and the manual setup for remote use.
    ```
 
 3. Create a **new owner-only directory** (POSIX mode 0700) for this
-   participant and an explicit private JSON config (mode 0600). On Windows,
+   participant and an explicit private JSON config (mode 0600). On POSIX,
+   keep both the config and mailbox under owner-only directories with no
+   symlink components or untrusted writable ancestors (an owned sticky
+   system temp ancestor is allowed). On Windows,
    the owner must apply equivalent ACLs; this implementation does not
    inspect Windows ACLs. Never put real tokens into Git, chat, shell
    arguments, screenshots, logs or an agent's prompt. Use the actual relay
