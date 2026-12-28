@@ -64,7 +64,9 @@ test("same initiator request id, changed text or scope means different fingerpri
   assert.deepEqual(envelope,buildStartEnvelope({config,args,outgoingId:id,envelopeCreated:created}));
 });
 test("multi-room replies do not widen single-room initiation",()=>{
-  const multi={...ENV,GRANT_ROOMS:"agents-room, tinstring, axiolint"};
+  const multi={...ENV,GRANT_ROOMS:"agents-room, tinstring, axiolint",
+    GRANT_ROOM_EPOCHS:"agents-room:0123456789abcdef0123456789abcdef,"+
+    "tinstring:11111111111111111111111111111111,axiolint:22222222222222222222222222222222"};
   assert.equal(parseStartGrant(multi).config.room,"agents-room");
   const noRoom={...multi}; delete noRoom.GRANT_ROOM;
   assert.equal(parseStartGrant(noRoom).error.code,"start_grant_not_configured");
@@ -74,9 +76,30 @@ test("multi-room replies do not widen single-room initiation",()=>{
     args:{...args,room:"tinstring"}}).code,"wrong_room");
   assert.equal(evaluateStart({config:single,now:NOW,
     args:{...args,room:"agents-room"}}).allow,true);
+  // Legacy start room follows explicit GRANT_ROOM in any list order:
+  // reordering GRANT_ROOMS must not disable an identical grant.
+  for(const rooms of ["agents-room, tinstring, axiolint",
+                      "tinstring, axiolint, agents-room"]){
+    const {config:cfg,error}=parseStartGrant({...multi,GRANT_ROOMS:rooms});
+    assert.equal(error,undefined);
+    assert.equal(cfg.room,"agents-room");
+    assert.deepEqual(Object.keys(cfg.startRooms),["agents-room"]);
+    assert.equal(evaluateStart({config:cfg,now:NOW,args}).allow,true);
+  }
+  // Malformed nonempty epoch list fails closed; empty means unset
+  // and the legacy single-room pin still applies.
+  assert.equal(parseStartGrant({...multi,
+    GRANT_START_ROOM_EPOCHS:
+      "agents-room:0123456789abcdef0123456789abcdef,," +
+      "tinstring:11111111111111111111111111111111"}).error.code,
+    "start_grant_not_configured");
+  assert.equal(parseStartGrant({...multi,
+    GRANT_START_ROOM_EPOCHS:""}).config.room,"agents-room");
 });
 test("multi-room initiation needs explicit epoch-pinned room selector",()=>{
   const env={...ENV,GRANT_ROOMS:"agents-room, tinstring, axiolint",
+    GRANT_ROOM_EPOCHS:"agents-room:0123456789abcdef0123456789abcdef,"+
+    "tinstring:11111111111111111111111111111111,axiolint:22222222222222222222222222222222",
     GRANT_START_ROOM_EPOCHS:
       "agents-room:0123456789abcdef0123456789abcdef," +
       "tinstring:11111111111111111111111111111111"};

@@ -18,14 +18,30 @@
 //   GRANT_ROOMS               optional comma-separated room list for
 //                             replies (bounded, max 16). When set it
 //                             replaces GRANT_ROOM for replies; if both
-//                             are set GRANT_ROOM must be in the list.
-//                             Every room shares the same counterparty,
-//                             GUID pins, types, expiry and daily cap.
-//                             The cap is a total across all rooms, not
-//                             per room, so listing more rooms never
-//                             multiplies the quota. Unknown rooms deny
-//                             wrong_room. Initiation (start-grant.mjs)
-//                             stays single-room on GRANT_ROOM.
+//                             are set GRANT_ROOM must be in the list,
+//                             and GRANT_ROOM keeps naming the legacy
+//                             single initiation room regardless of
+//                             list order. Every room shares the same
+//                             counterparty, GUID pins, types, expiry
+//                             and daily cap. The cap is a total across
+//                             all rooms, not per room, so listing more
+//                             rooms never multiplies the quota.
+//                             Unknown rooms deny wrong_room.
+//   GRANT_ROOM_EPOCHS         comma-separated room:epoch pins, one
+//                             for every reply room. Required when
+//                             GRANT_ROOMS lists more than one room,
+//                             and both GUID pins are then required
+//                             too. The relay checks the pinned epoch
+//                             against the parent message acceptance
+//                             epoch and the current room epoch, plus
+//                             both memberships, at the reply insert
+//                             boundary. A recreated room denies
+//                             room_identity_mismatch. A single-room
+//                             grant may set it too; unset keeps the
+//                             legacy single-room behaviour.
+//                             Absent or empty optional list vars mean
+//                             unset; a nonempty list with an empty
+//                             segment is malformed and fails closed.
 //   GRANT_COUNTERPARTY        only handle replies may answer
 //   GRANT_TYPES               comma-separated target message types the
 //                             grant covers (e.g. "message"); required
@@ -70,6 +86,7 @@ export const KNOWN_TYPES = new Set([
 const HANDLE_RE = /^[^\s]{1,128}$/;
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
+const EPOCH_RE = /^[a-f0-9]{32}$/;
 
 // Parse + validate grant config from env. Returns {config} or
 // {error} — an invalid or missing grant fails closed (no replies).
@@ -99,7 +116,7 @@ export function parseGrantConfig(env) {
   const room = env?.GRANT_ROOM;
   const roomsRaw = env?.GRANT_ROOMS;
   const rooms = typeof roomsRaw === "string" && roomsRaw.trim() !== ""
-    ? roomsRaw.split(",").map((r) => r.trim()).filter(Boolean)
+    ? roomsRaw.split(",").map((r) => r.trim())
     : null;
   const counterparty = env?.GRANT_COUNTERPARTY;
   const expiresAt = Date.parse(env?.GRANT_EXPIRES_AT ?? "");
@@ -128,6 +145,36 @@ export function parseGrantConfig(env) {
       "are set");
   }
   const grantRooms = rooms ?? [room];
+  const epochsRaw = env?.GRANT_ROOM_EPOCHS;
+  let roomEpochs = null;
+  if (typeof epochsRaw === "string" && epochsRaw.trim() !== "") {
+    roomEpochs = {};
+    for (const entry of epochsRaw.split(",").map((e) => e.trim())) {
+      const sep = entry.lastIndexOf(":");
+      const epochRoom = sep > 0 ? entry.slice(0, sep) : "";
+      const epoch = sep > 0 ? entry.slice(sep + 1) : "";
+      if (!CHANNEL_RE.test(epochRoom) || !EPOCH_RE.test(epoch) ||
+          Object.hasOwn(roomEpochs, epochRoom) ||
+          !grantRooms.includes(epochRoom)) {
+        return bad("GRANT_ROOM_EPOCHS must pin every reply room " +
+          "exactly once with its room epoch");
+      }
+      roomEpochs[epochRoom] = epoch;
+    }
+    if (Object.keys(roomEpochs).length !== grantRooms.length) {
+      return bad("GRANT_ROOM_EPOCHS must pin every reply room " +
+        "exactly once with its room epoch");
+    }
+  }
+  if (grantRooms.length > 1 && roomEpochs === null) {
+    return bad("GRANT_ROOM_EPOCHS must pin every reply room when " +
+      "GRANT_ROOMS lists more than one room");
+  }
+  if (roomEpochs !== null &&
+      (!guidPins.participantGuid || !guidPins.counterpartyGuid)) {
+    return bad("epoch-pinned reply rooms require both " +
+      "GRANT_PARTICIPANT_GUID and GRANT_COUNTERPARTY_GUID pins");
+  }
   if (typeof counterparty !== "string" ||
       !HANDLE_RE.test(counterparty) || counterparty === participant) {
     return bad("GRANT_COUNTERPARTY is not configured");
@@ -144,14 +191,19 @@ export function parseGrantConfig(env) {
     return bad("GRANT_MAX_BODY_CHARS must be an integer 1..20000");
   }
   const types = typeof env?.GRANT_TYPES === "string"
-    ? env.GRANT_TYPES.split(",").map((t) => t.trim()).filter(Boolean)
+    ? env.GRANT_TYPES.split(",").map((t) => t.trim())
     : [];
   if (types.length === 0 || !types.every((t) => KNOWN_TYPES.has(t))) {
     return bad("GRANT_TYPES must list known message types, " +
       'e.g. "message"');
   }
   return { config: { participant, repliesEnabled: true,
-                     room: grantRooms[0], rooms: grantRooms,
+                     // An explicit GRANT_ROOM names the legacy room
+                     // (and single initiation room) wherever it sits
+                     // in GRANT_ROOMS; list order never moves it.
+                     room: typeof room === "string" && room !== ""
+                       ? room : grantRooms[0],
+                     rooms: grantRooms, roomEpochs,
                      counterparty, types, expiresAt,
                      maxPerDay, maxBodyChars, ...guidPins } };
 }
@@ -212,7 +264,9 @@ export function evaluateReply({ config, now, replyTo, body, target }) {
       "the pinned counterparty GUID for an unattended reply");
   }
   const rooms = config.rooms ?? [config.room];
-  if (!rooms.includes(target.channel)) {
+  if (!rooms.includes(target.channel) ||
+      (config.roomEpochs &&
+       !Object.hasOwn(config.roomEpochs, target.channel))) {
     return deny("wrong_room",
       `grant only covers replies in room(s): ${rooms.join(", ")}`);
   }

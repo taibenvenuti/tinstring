@@ -227,11 +227,31 @@ async function replyTool({ reply_to, body }) {
     // Mark the attempt in the ledger BEFORE the send: from here the
     // reservation is immutable, so a lost receipt stays recoverable
     // even across capped days. If this throws, nothing was sent.
-    await ledger.markAttempted({ claimKey, now: Date.now(),
+    const reservation = await ledger.markAttempted({ claimKey,
+      now: Date.now(),
       envelopeHash: await sha256Hex(JSON.stringify(envelope)) });
     sendAttempted = true;
-    const sent = await env.RELAY.send(config.participant, envelope, expect);
+    // Epoch-pinned reply rooms: the pinned room incarnation travels
+    // into the relay send and is checked there, at the insert
+    // boundary, against the parent acceptance epoch, the current
+    // room epoch and both memberships. No separate pre-check to race.
+    const sendExpect = config.roomEpochs
+      ? { ...expect, reply_room: target.channel,
+          reply_room_epoch: config.roomEpochs[target.channel] }
+      : expect;
+    const sent = await env.RELAY.send(
+      config.participant, envelope, sendExpect);
     if (!sent.ok) {
+      // A denial after a prior attempt is not proof the prior send
+      // was refused: a recreated room, lost membership or swapped
+      // identity denies the duplicate-receipt path too. Retain the
+      // reservation and report outcome_unknown, as starts do.
+      if ((claim.attempted || reservation?.previouslyAttempted) &&
+          ["room_identity_mismatch", "not_member", "guid_mismatch",
+           "invalid_reply"].includes(sent.error.code)) {
+        return await deny("outcome_unknown",
+          "a prior reply may have been accepted; reservation retained");
+      }
       // Definitive relay denial: nothing was accepted, free the slot.
       await ledger.release({ claimKey });
       return await deny(sent.error.code, sent.error.detail);

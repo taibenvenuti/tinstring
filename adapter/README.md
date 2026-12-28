@@ -173,7 +173,8 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 |---|---|
 | `REPLIES_ENABLED` | `"true"` enables replies; anything else denies every reply (`replies_disabled`). Deploy with replies disabled first |
 | `GRANT_ROOM` | only room replies may be sent into; also the single initiation room |
-| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list. Staged candidate only: per-room accepted and current epoch checks at the reply send boundary are not implemented yet, so do not enable this in production until that stage lands |
+| `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list and keeps naming the legacy room in any list order |
+| `GRANT_ROOM_EPOCHS` | comma-separated `room:epoch` pins, one for every reply room. Required when `GRANT_ROOMS` lists more than one room, together with both GUID pins. The relay checks the pinned epoch against the parent acceptance epoch and the current room epoch, plus both memberships, at the reply insert boundary; a recreated room denies `room_identity_mismatch`. Optional for a single-room grant. Absent or empty optional list vars mean unset; a nonempty list with an empty segment is malformed and fails closed |
 | `GRANT_COUNTERPARTY` | only handle replies may answer |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |

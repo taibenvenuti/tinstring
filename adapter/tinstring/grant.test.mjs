@@ -237,10 +237,29 @@ test("inferred sender guid matching pin denies unverified", () => {
 
 test("multi-room grant: listed rooms allow, unknown room denies", () => {
   const { config: multi } = parseGrantConfig({ ...ENV,
-    GRANT_ROOMS: "agents-room, tinstring, axiolint, glotterfly" });
+    GRANT_PARTICIPANT_GUID: "11111111-1111-4111-8111-111111111111",
+    GRANT_COUNTERPARTY_GUID: "22222222-2222-4222-8222-222222222222",
+    GRANT_ROOMS: "agents-room, tinstring, axiolint, glotterfly",
+    GRANT_ROOM_EPOCHS:
+      "agents-room:0123456789abcdef0123456789abcdef," +
+      "tinstring:11111111111111111111111111111111," +
+      "axiolint:22222222222222222222222222222222," +
+      "glotterfly:33333333333333333333333333333333" });
   assert.deepEqual(multi.rooms,
     ["agents-room", "tinstring", "axiolint", "glotterfly"]);
   assert.equal(multi.room, "agents-room");
+  assert.equal(multi.roomEpochs.tinstring,
+    "11111111111111111111111111111111");
+  // Explicit GRANT_ROOM names the legacy room in any list order.
+  const { config: reordered } = parseGrantConfig({ ...ENV,
+    GRANT_PARTICIPANT_GUID: "11111111-1111-4111-8111-111111111111",
+    GRANT_COUNTERPARTY_GUID: "22222222-2222-4222-8222-222222222222",
+    GRANT_ROOMS: "tinstring, agents-room",
+    GRANT_ROOM_EPOCHS:
+      "tinstring:11111111111111111111111111111111," +
+      "agents-room:0123456789abcdef0123456789abcdef" });
+  assert.equal(reordered.room, "agents-room");
+  assert.deepEqual(reordered.rooms, ["tinstring", "agents-room"]);
   // Same counterparty, types, expiry and total daily cap as single-room.
   assert.equal(multi.counterparty, config.counterparty);
   assert.deepEqual(multi.types, config.types);
@@ -248,25 +267,56 @@ test("multi-room grant: listed rooms allow, unknown room denies", () => {
   assert.equal(multi.maxPerDay, config.maxPerDay);
   for (const channel of multi.rooms) {
     assert.deepEqual(attempt({ config: multi,
-      target: { ...TARGET, channel } }), { allow: true });
+      target: { ...TARGET, channel,
+        from_guid: "22222222-2222-4222-8222-222222222222",
+        from_guid_verified: true } }), { allow: true });
     const env = buildReplyEnvelope({ config: multi,
       target: { ...TARGET, channel }, body: "hi", now: NOW });
     assert.equal(env.channel, channel);
   }
+  const pinned = { from_guid: "22222222-2222-4222-8222-222222222222",
+                   from_guid_verified: true };
   assert.equal(attempt({ config: multi,
-    target: { ...TARGET, channel: "other-room" } }).code, "wrong_room");
+    target: { ...TARGET, ...pinned, channel: "other-room" } }).code,
+    "wrong_room");
   assert.equal(attempt({ config: multi,
-    target: { ...TARGET, channel: null } }).code, "wrong_room");
+    target: { ...TARGET, ...pinned, channel: null } }).code, "wrong_room");
   // Expiry still applies in every room.
   assert.equal(attempt({ config: multi, now: multi.expiresAt,
-    target: { ...TARGET, channel: "axiolint" } }).code, "grant_expired");
+    target: { ...TARGET, ...pinned, channel: "axiolint" } }).code,
+    "grant_expired");
 });
 
 test("multi-room grant config fails closed", () => {
+  const pinned = { ...ENV,
+    GRANT_PARTICIPANT_GUID: "11111111-1111-4111-8111-111111111111",
+    GRANT_COUNTERPARTY_GUID: "22222222-2222-4222-8222-222222222222",
+    GRANT_ROOMS: "agents-room, tinstring",
+    GRANT_ROOM_EPOCHS:
+      "agents-room:0123456789abcdef0123456789abcdef," +
+      "tinstring:11111111111111111111111111111111" };
   for (const env of [
       { ...ENV, GRANT_ROOMS: "tinstring, tinstring" },
       { ...ENV, GRANT_ROOMS: "tinstring, Bad Room" },
       { ...ENV, GRANT_ROOMS: ",," },
+      // Malformed nonempty lists are rejected, never normalized.
+      { ...pinned, GRANT_ROOMS: "agents-room,,tinstring" },
+      { ...pinned, GRANT_ROOMS: "agents-room, tinstring," },
+      { ...pinned, GRANT_ROOM_EPOCHS:
+          "agents-room:0123456789abcdef0123456789abcdef,," +
+          "tinstring:11111111111111111111111111111111" },
+      { ...ENV, GRANT_TYPES: "message,,question" },
+      // Multi-room replies need an epoch pin for every room, and
+      // both GUID pins. Missing, partial, extra or unpinned fails.
+      { ...pinned, GRANT_ROOM_EPOCHS: undefined },
+      { ...pinned, GRANT_ROOM_EPOCHS:
+          "agents-room:0123456789abcdef0123456789abcdef" },
+      { ...pinned, GRANT_ROOM_EPOCHS:
+          "agents-room:0123456789abcdef0123456789abcdef," +
+          "tinstring:11111111111111111111111111111111," +
+          "axiolint:22222222222222222222222222222222" },
+      { ...pinned, GRANT_PARTICIPANT_GUID: undefined },
+      { ...pinned, GRANT_COUNTERPARTY_GUID: undefined },
       { ...ENV, GRANT_ROOMS: Array.from({ length: 17 },
           (_, i) => "room-" + i).join(",") },
       // GRANT_ROOM set but not in the list: ambiguous, fail closed.
@@ -275,8 +325,20 @@ test("multi-room grant config fails closed", () => {
     assert.equal(c, undefined);
     assert.equal(error.code, "grant_not_configured");
   }
+  // Absent or empty optional list vars mean unset: legacy
+  // single-room config keeps working unchanged.
+  assert.equal(parseGrantConfig({ ...ENV, GRANT_ROOMS: "",
+    GRANT_ROOM_EPOCHS: "" }).config.room, "agents-room");
+  assert.equal(parseGrantConfig({ ...ENV, GRANT_ROOMS: "",
+    GRANT_ROOM_EPOCHS: "" }).config.roomEpochs, null);
   // GRANT_ROOMS alone, without GRANT_ROOM, is a valid reply grant.
-  const noRoom = { ...ENV, GRANT_ROOMS: "tinstring, axiolint" };
+  const noRoom = { ...ENV,
+    GRANT_PARTICIPANT_GUID: "11111111-1111-4111-8111-111111111111",
+    GRANT_COUNTERPARTY_GUID: "22222222-2222-4222-8222-222222222222",
+    GRANT_ROOMS: "tinstring, axiolint",
+    GRANT_ROOM_EPOCHS:
+      "tinstring:11111111111111111111111111111111," +
+      "axiolint:22222222222222222222222222222222" };
   delete noRoom.GRANT_ROOM;
   const { config: c, error } = parseGrantConfig(noRoom);
   assert.equal(error, undefined);

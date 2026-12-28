@@ -9,7 +9,10 @@
 //                            When more than one start room is pinned the
 //                            caller must select one explicitly with the
 //                            room argument; there is no default and no
-//                            cross-room fallback. Caps and cooldown stay
+//                            cross-room fallback. Absent or empty means
+//                            unset; a nonempty list with an empty
+//                            segment is malformed and fails closed.
+//                            Caps and cooldown stay
 //                            shared in the participant-keyed ledger, and
 //                            the request-ID fingerprint binds the
 //                            selected room and epoch, so reusing a
@@ -36,7 +39,7 @@ function parseStartRooms(env, config) {
   const raw = env.GRANT_START_ROOM_EPOCHS;
   if (typeof raw !== "string" || raw.trim() === "") return null;
   const startRooms = {};
-  for (const entry of raw.split(",").map((e) => e.trim()).filter(Boolean)) {
+  for (const entry of raw.split(",").map((e) => e.trim())) {
     const sep = entry.lastIndexOf(":");
     const room = sep > 0 ? entry.slice(0, sep) : "";
     const epoch = sep > 0 ? entry.slice(sep + 1) : "";

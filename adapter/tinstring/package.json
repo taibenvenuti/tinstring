@@ -9,10 +9,11 @@
     "check:issuer": "wrangler deploy --dry-run --config wrangler.auth.toml --outdir .wrangler-auth-bundle",
     "test:issuer": "node scripts/issuer-check.mjs && node scripts/issuer-check.mjs --bootstrap && node scripts/issuer-check.mjs --legacy-client",
     "test:receipt": "node scripts/reply-receipt-check.mjs && node scripts/reply-receipt-check.mjs --unlimited && node scripts/reply-receipt-check.mjs --loop",
-    "test:all": "npm test && npm run check:worker && npm run test:worker && npm run check:issuer && npm run test:issuer && npm run test:receipt && npm run test:start && npm run test:legacy",
+    "test:all": "npm test && npm run check:worker && npm run test:worker && npm run check:issuer && npm run test:issuer && npm run test:receipt && npm run test:start && npm run test:multi-room && npm run test:legacy",
     "deploy:auth": "wrangler deploy --config wrangler.auth.toml",
     "deploy:mcp": "wrangler deploy",
     "test:start": "node scripts/start-check.mjs",
+    "test:multi-room": "node scripts/multi-room-reply-check.mjs",
     "test:legacy": "node scripts/legacy-receipt-check.mjs"
   },
   "dependencies": {

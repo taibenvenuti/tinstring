@@ -2302,6 +2302,17 @@ export class TinstringRelay extends DurableObjectBase {
       out.start_room = expect.start_room;
       out.start_room_epoch = expect.start_room_epoch;
     }
+    // An epoch-pinned reply must pin the room incarnation the parent
+    // was accepted in, plus both participants. Legacy reply callers
+    // omit these fields. Start and reply pins never combine.
+    if (expect.reply_room !== undefined || expect.reply_room_epoch !== undefined) {
+      if (out.start_room_epoch ||
+          typeof expect.reply_room !== "string" || !CHANNEL_RE.test(expect.reply_room) ||
+          typeof expect.reply_room_epoch !== "string" || !/^[a-f0-9]{32}$/.test(expect.reply_room_epoch) ||
+          !out.participant_guid || !out.counterparty_guid || !out.counterparty_handle) return { error: true };
+      out.reply_room = expect.reply_room;
+      out.reply_room_epoch = expect.reply_room_epoch;
+    }
     return out;
   }
 
@@ -2337,6 +2348,38 @@ export class TinstringRelay extends DurableObjectBase {
       if (!this.memberRole(exp.start_room, handle) ||
           !this.memberRole(exp.start_room, exp.counterparty_handle)) {
         return {code:"not_member",detail:"both pinned participants must be current room members"};
+      }
+    }
+    if (exp.reply_room_epoch && envelope) {
+      if (envelope.channel !== exp.reply_room || this.roomEpoch(exp.reply_room) !== exp.reply_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"room incarnation does not match the reply grant"};
+      }
+      const key = envelope.reply_to;
+      if (!Array.isArray(envelope.to) || envelope.to.length !== 1 ||
+          envelope.to[0] !== exp.counterparty_handle ||
+          !isObject(key) || key.from !== exp.counterparty_handle ||
+          typeof key.id !== "string" || !ULID_RE.test(key.id) ||
+          envelope.type !== "message" ||
+          envelope.requires_human_approval !== false ||
+          (envelope.mentions != null && (!Array.isArray(envelope.mentions) || envelope.mentions.length))) {
+        return {code:"invalid_reply",detail:"reply envelope is outside the pinned grant scope"};
+      }
+      if (!this.memberRole(exp.reply_room, handle) ||
+          !this.memberRole(exp.reply_room, exp.counterparty_handle)) {
+        return {code:"not_member",detail:"both pinned participants must be current room members"};
+      }
+      const parent = this.sql.exec(
+        "SELECT seq, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?",
+        exp.counterparty_handle, key.id).toArray()[0];
+      if (!parent || parent.channel !== exp.reply_room ||
+          parent.thread !== envelope.thread ||
+          Number(parent.sender_guid_verified) !== 1 ||
+          parent.sender_guid !== exp.counterparty_guid ||
+          !this.acceptedRecipient(parent.seq, handle, exp.participant_guid)) {
+        return {code:"invalid_reply",detail:"no eligible verified delivered parent"};
+      }
+      if (this.acceptedRoomEpoch(parent.seq) !== exp.reply_room_epoch) {
+        return {code:"room_identity_mismatch",detail:"parent was accepted in a different room incarnation"};
       }
     }
     if (exp.counterparty_guid) {
