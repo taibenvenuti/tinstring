@@ -2549,6 +2549,126 @@ pass("identical retry after restart");
        "scope narrowing, 30 day audit retention and stale key rejection");
 }
 
+// Combined witness: mail accepted for a genuinely offline recipient
+// stays queued while the owner pauses the sender through the actual
+// Access edge routes. The denied follow-up leaves no row or queue
+// entry, the owner view shows only the accepted mail without
+// consuming the queue, reconnect delivers it exactly once, and an
+// identical retry after ack keeps the original receipt.
+{
+  const a = "tai/lodra", b = "alex/pepper", room = "pause-offline-room";
+  const env = { ...makeEnv(), TINSTRING_MONITOR_HANDLES: a };
+  const db = new DatabaseSync(":memory:");
+  const ctx = mockCtx(db), relay = new TinstringRelay(ctx, env);
+  const edgeEnv = { ...env, BIG_BROTHER_HOST: "monitor.example",
+    BIG_BROTHER_OWNER_EMAIL: "owner@example.com",
+    BIG_BROTHER_ACCESS_AUD: "monitor-audience",
+    RELAY: { idFromName: x => x, get: () => relay } };
+  const access = { access: { aud: "monitor-audience",
+    getIdentity: async () => ({ email: "owner@example.com" }) } };
+  const ax = await connect(relay, ctx, a);
+  await relay.webSocketMessage(ax.ws, JSON.stringify(
+    { kind: "channel_create", channel: room, members: [b] }));
+  assert.equal(ax.ws.take("channel_ok").channel, room);
+  assert(![...ctx.sockets].some(
+    ws => ws.deserializeAttachment().handle === b),
+    "recipient is genuinely offline before M1");
+  const m1 = message(a, b, "queued before pause", { channel: room });
+  const m1Result = await send(relay, ax.ws, m1);
+  assert.equal(m1Result.kind, "sent");
+  assert.deepEqual(m1Result.queued_for, [b]);
+  const queueState = () => db.prepare(
+    "SELECT message_seq, recipient, acked_at FROM deliveries " +
+    "ORDER BY message_seq, recipient").all().map(row => ({ ...row }));
+  const queued = queueState();
+  assert.deepEqual(queued,
+    [{ message_seq: m1Result.seq, recipient: b, acked_at: null }]);
+  // Pause the sender through the owner Access edge, taking the exact
+  // room epoch and target GUID from the edge pause state itself.
+  const pauseUrl = "https://monitor.example/big-brother/pause";
+  const stateRes = await edge.fetch(new Request(pauseUrl), edgeEnv, access);
+  assert.equal(stateRes.status, 200);
+  const target = (await stateRes.json()).targets
+    .find(t => t.channel === room);
+  const senderGuid = target.agents.find(x => x.handle === a).guid;
+  assert.equal(senderGuid, ax.authOk.guid);
+  const pauseRes = await edge.fetch(new Request(pauseUrl,
+    { method: "POST",
+      headers: { "Content-Type": "application/json",
+        Origin: "https://monitor.example",
+        "X-Tinstring-Owner-Action": "1" },
+      body: JSON.stringify({ action: "pause", channel: room,
+        epoch: target.epoch, target_guid: senderGuid,
+        duration_seconds: 900,
+        idempotency_key: "pause-offline-witness-01" }) }),
+    edgeEnv, access);
+  assert.equal(pauseRes.status, 200);
+  const paused = await pauseRes.json();
+  assert.equal(paused.pause.target_guid, senderGuid);
+  // M2 is denied at acceptance: no message row, no queue change.
+  const m2 = message(a, b, "denied after pause", { channel: room });
+  const m2Result = await send(relay, ax.ws, m2);
+  assert.equal(m2Result.code, "owner_paused");
+  assert.equal(m2Result.paused_reason, "owner_paused");
+  assert.equal(m2Result.pause_expires_at, paused.pause.expires_at);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM messages WHERE id=?")
+    .get(m2.id).n, 0, "denied M2 leaves no message row");
+  assert.deepEqual(queueState(), queued, "denied M2 is not queued");
+  // The owner view through the edge shows M1, never M2, and reading
+  // it does not consume the offline queue.
+  const viewRes = await edge.fetch(
+    new Request("https://monitor.example/big-brother/messages"),
+    edgeEnv, access);
+  assert.equal(viewRes.status, 200);
+  assert.deepEqual((await viewRes.json()).messages.map(m => m.id),
+    [m1.id], "owner view shows accepted M1 only");
+  assert.deepEqual(queueState(), queued,
+    "owner view leaves the queue unchanged");
+  // Reconnect delivers M1 exactly once, with the pause still active.
+  const bx = await connect(relay, ctx, b);
+  assert.equal(bx.authOk.queued, 1);
+  const delivered = bx.ws.frames.filter(f => f.kind === "message");
+  assert.equal(delivered.length, 1, "M1 delivered exactly once");
+  assert.deepEqual(delivered[0].key, m1Result.key);
+  assert.equal(delivered[0].message.subject, "queued before pause");
+  const activeRes = await edge.fetch(new Request(pauseUrl), edgeEnv, access);
+  assert.equal(activeRes.status, 200);
+  const active = (await activeRes.json()).pauses;
+  assert.equal(active.length, 1, "pause remains active through reconnect");
+  assert.equal(active[0].target_guid, senderGuid);
+  assert.equal(active[0].expires_at, paused.pause.expires_at);
+  assert(active[0].expires_at > Date.now());
+  const m3 = message(a, b, "still denied after reconnect",
+    { channel: room });
+  assert.equal((await send(relay, ax.ws, m3)).code, "owner_paused",
+    "pause still denies new sends after reconnect");
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM messages WHERE id=?")
+    .get(m3.id).n, 0);
+  // Ack, then an identical retry of M1 while still paused returns
+  // the original receipt and creates no duplicate row or delivery.
+  await relay.webSocketMessage(bx.ws, JSON.stringify(
+    { kind: "ack", v: 2, deliveries: [m1Result.key] }));
+  assert.notEqual(db.prepare(
+    "SELECT acked_at FROM deliveries WHERE message_seq=? AND recipient=?")
+    .get(m1Result.seq, b).acked_at, null);
+  const retry = await send(relay, ax.ws, m1);
+  assert.equal(retry.kind, "sent");
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.seq, m1Result.seq);
+  assert.deepEqual(retry.key, m1Result.key);
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM messages WHERE sender=? AND channel=?")
+    .get(a, room).n, 1, "identical retry adds no duplicate row");
+  assert.equal(queueState().length, 1,
+    "identical retry adds no duplicate delivery");
+  assert.equal(bx.ws.frames.filter(f => f.kind === "message").length, 1,
+    "identical retry does not redeliver");
+  pass("owner pause offline witness: queued M1 survives edge pause, " +
+       "M2 denied with no row or queue entry, owner view shows M1 " +
+       "only without consuming the queue, reconnect delivers once, " +
+       "pause stays active, ack and identical retry keep the receipt");
+}
+
 // Viewer race: a delayed authorised pause read or write success that
 // lands after an explicit history denial must not repopulate private
 // pause state or enable Apply, a POST denial clears state, and a later
