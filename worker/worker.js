@@ -516,6 +516,7 @@ export class TinstringRelay extends DurableObjectBase {
     this._identityRows = new Map();  // registry cache: handle -> row
     this._configNonEmpty = false;
     this._participantsSyncFailed = false;
+    this._invitePoliciesRaw = Symbol();
     try {
       this.initSchema();
     } catch (e) {
@@ -524,6 +525,8 @@ export class TinstringRelay extends DurableObjectBase {
       console.error("Tinstring schema init failed", e);
       try { this.createCoreTables(); } catch { /* surfaced on first use */ }
     }
+    // Pin configured names even before the first invitation attempt.
+    this.loadInvitePolicies();
     // Seed the identity registry / apply renames on init (idempotent;
     // also re-applied whenever PARTICIPANTS/IDENTITY_RENAMES change).
     try { this.participants(); } catch (e) {
@@ -598,6 +601,7 @@ export class TinstringRelay extends DurableObjectBase {
         message_seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
         epoch TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS managed_room_invites (channel TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS channels (
         channel TEXT PRIMARY KEY,
         created_by TEXT NOT NULL,
@@ -1020,6 +1024,49 @@ export class TinstringRelay extends DurableObjectBase {
 
   roomEpoch(channel) {
     return this.sql.exec("SELECT epoch FROM room_epochs WHERE channel=?", channel).toArray()[0]?.epoch ?? null;
+  }
+
+  loadInvitePolicies() {
+    const raw = this.env?.ROOM_INVITATIONS;
+    if (raw === this._invitePoliciesRaw) return this._invitePolicies;
+    let policies;
+    try {
+      policies = raw === undefined ? {} : (typeof raw === "string" ? JSON.parse(raw) : null);
+    } catch { policies = null; }
+    if (isObject(policies)) {
+      // Retain managed names even if a policy is malformed or later removed.
+      this.ctx.storage.transactionSync(() => {
+        for (const name of Object.keys(policies)) {
+          if (name.match(CHANNEL_RE)?.[0] === name)
+            this.sql.exec("INSERT OR IGNORE INTO managed_room_invites VALUES (?)", name);
+        }
+      });
+      if (Object.keys(policies).some(name => name.match(CHANNEL_RE)?.[0] !== name))
+        policies = null;
+    } else policies = null;
+    this._invitePoliciesRaw = raw;
+    this._invitePolicies = policies;
+    return policies;
+  }
+
+  inviteAllowed(channel, target = null, actorCurrent = false) {
+    const policies = this.loadInvitePolicies();
+    if (policies === null) return false;
+    if (!Object.hasOwn(policies, channel)) {
+      return !this.sql.exec("SELECT 1 FROM managed_room_invites WHERE channel=?", channel).toArray().length;
+    }
+    // Managed names cannot be created by legacy channel_create.
+    if (target === null || !actorCurrent || this._participantsSyncFailed) return false;
+    const policy = policies[channel], epoch = this.roomEpoch(channel);
+    if (!isObject(policy) || !epoch || policy.room_epoch !== epoch) return false;
+    const fields = Object.keys(policy).sort().join(",");
+    if (policy.mode === "admins") return fields === "mode,room_epoch";
+    if (policy.mode !== "owner_approved" || fields !== "approved_guids,mode,room_epoch" ||
+        !Array.isArray(policy.approved_guids)) return false;
+    const guids = policy.approved_guids.map(g =>
+      typeof g === "string" && g.length === 36 ? normalizeGuid(g) : null);
+    if (guids.includes(null) || new Set(guids).size !== guids.length) return false;
+    return guids.includes(this._participants.get(target)?.guid);
   }
 
   // Effective participants: active entries only (retired tombstones and
@@ -3202,6 +3249,9 @@ export class TinstringRelay extends DurableObjectBase {
         return this.error(ws, "bad_message",
           "agent_turn_budget must be an int 0..1000 or unlimited");
       }
+      if (!this.inviteAllowed(channel)) {
+        return this.error(ws, "invite_denied", "room invitation policy denies creation");
+      }
       this.sql.exec(
         `INSERT INTO channels (channel, created_by, created_at, agent_turn_budget)
          VALUES (?, ?, ?, ?)`,
@@ -3285,6 +3335,11 @@ export class TinstringRelay extends DurableObjectBase {
       if (this.memberRole(channel, target)) {
         return this.channelOk(ws, kind, channel,
           { handle: target, already_member: true });
+      }
+      const actorGuid = this._participants.get(handle)?.guid;
+      const actorCurrent = !!actorGuid && ws.deserializeAttachment()?.guid === actorGuid;
+      if (!this.inviteAllowed(channel, target, actorCurrent)) {
+        return this.error(ws, "invite_denied", "room invitation policy denies addition");
       }
       this.sql.exec(
         `INSERT INTO channel_members (channel, handle, role, joined_at)

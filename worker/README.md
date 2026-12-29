@@ -219,6 +219,11 @@ Room members can read one thread's pause state using
 existing streak; zero blocks new agent sends. Same wire semantics as
 the Python relay; see [SPEC §12.4](../SPEC.md).
 
+Set the operator-only JSON binding `ROOM_INVITATIONS` to opt existing rooms
+into GUID- and epoch-pinned invitations, or explicitly delegate invitations
+to room admins. See [policy and configuration](../SPEC.md#121-channel-membership).
+Never-managed rooms retain legacy membership behavior.
+
 ## 3. Deploy and enroll
 
 Commands in this section run from `worker/`. For a **new** relay, set
