@@ -153,10 +153,8 @@ Neither is addressed by this proof.
 `tests/test_pace_adapter.py` covers the contract end to end against
 `FakeHostScheduler`, including the timeout-after-commit, native-edit
 drift, timezone-expiry, rebound opt-in and overlapping-unknown
-witnesses. These tests are not wired into CI yet: adding the one CI
-invocation needs a workflow-scoped push, so green CI on this branch
-runs the existing suites only and does not execute this proof. Run it
-locally with:
+witnesses. These tests run in the Python CI job alongside the
+existing suites. Run them locally with:
 
 ```sh
 python tests/test_pace_adapter.py
