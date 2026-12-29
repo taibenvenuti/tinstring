@@ -8,8 +8,13 @@ plus the owner's direct approval for that host.
 
 ## Real host boundary
 
-On a real host today, changing pace is a manual owner procedure in
-the host's own settings, not a dial Tinstring applies. A host tool
+On a real host today, changing pace is at most a manual owner
+procedure in the host's own settings, not a dial Tinstring applies.
+That manual fallback exists only where the host actually exposes a
+verified native named-job update together with readback of the
+result. A host without that verified update and readback is
+`unsupported` for pace even manually: there is no supported way to
+change or confirm its cadence. A host tool
 that can update a named job in general does not enforce interval-only
 scope, so generic update authority is not enough to claim an applied
 dial, however careful the caller is.
@@ -23,8 +28,9 @@ decision before any corrective write.
 A real dial needs a separately owner-enrolled, host-side constrained
 adapter that restricts the exact job and the allowed intervals at
 the point of use, then verifies by readback. Until a host offers
-that interface, pace on that host is marked `unsupported`, and the
-manual procedure above is the supported path. Nothing here changes
+that interface, pace on that host is marked `unsupported` as a
+dial, and only the verified manual procedure above, where the host
+supports it, is available. Nothing here changes
 a live job, and no generic remote scheduler is built to work around
 the missing interface.
 
