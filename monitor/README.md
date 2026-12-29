@@ -116,14 +116,23 @@ to the relay Worker:
 
 Visit `https://<viewer-host>/big-brother`. The Worker requires Cloudflare's
 authenticated request context, exact application audience and owner email
-on every page, asset and history request. No monitor bearer token is needed
+on every page, asset and history request, including the web app manifest
+and its icons. On a compatible browser, the signed-in page can be installed from the
+browser menu as a standalone Big Brother app. Installation on an actual
+Android or iOS device, and in a real Access session, is unverified.
+Installation adds no offline copy: there is no service worker and no
+cached history, so the installed app still needs the network and a live
+Access session, and it stays read-only and owner-only. No monitor bearer token is needed
 for the hosted viewer; leave its hash unset unless you also use the local
 viewer. The regular relay hostname cannot serve this dashboard. Do not
 configure Workers Static Assets routing for the hosted viewer: it uses the
 Worker's direct Access context. Check anonymous access to both the page and
 the messages route before using it; confirm the intended owner can sign
 in and anonymous or other identities cannot, including after logout or
-session expiry. To turn the viewer off, remove the
+session expiry. The manifest at `/big-brother/manifest.webmanifest` and
+the icon routes must deny anonymous requests too; do not add a bypass for
+them so install prompts work, because the manifest fetch carries the
+signed-in session. To turn the viewer off, remove the
 custom domain or unset the viewer host; keep its Access policy in place
 until the hostname no longer routes the viewer.
 

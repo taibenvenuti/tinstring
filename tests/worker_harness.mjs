@@ -1702,7 +1702,8 @@ pass("identical retry after restart");
   assert.equal((await edge.fetch(new Request(path.replace("https:", "http:") + "/messages"),
     env, owner)).status, 403);
   assert.equal(reads, 0);
-  for (const suffix of ["", "/messages", "/viewer.js", "/style.css"]) {
+  for (const suffix of ["", "/messages", "/viewer.js", "/style.css",
+      "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"]) {
     const fakeHeaders = { "Cf-Access-Authenticated-User-Email": "owner@example.com",
       "Cf-Access-Jwt-Assertion": "unsigned-fixture" };
     assert.equal((await edge.fetch(new Request(path + suffix,
@@ -1719,7 +1720,42 @@ pass("identical retry after restart");
   assert.equal(reads, 0);
   const html = await edge.fetch(new Request(path), env, owner);
   assert.equal(html.headers.get("Cache-Control"), "no-store");
-  assert.match(await html.text(), /Big Brother/);
+  const htmlText = await html.text();
+  assert.match(htmlText, /Big Brother/);
+  // Installable hosted viewer: the manifest is fetched with the Access
+  // session, and there is no service worker or offline history cache.
+  assert.match(htmlText, /<link rel="manifest" href="\/big-brother\/manifest\.webmanifest" crossorigin="use-credentials">/);
+  assert.doesNotMatch(htmlText, /serviceWorker/);
+  const csp = html.headers.get("Content-Security-Policy");
+  assert.match(csp, /manifest-src 'self'/);
+  assert.match(csp, /img-src 'self'/);
+  const manifestRes = await edge.fetch(
+    new Request(path + "/manifest.webmanifest"), env, owner);
+  assert.equal(manifestRes.headers.get("Cache-Control"), "no-store");
+  assert.match(manifestRes.headers.get("Content-Type"),
+    /^application\/manifest\+json/);
+  const manifest = await manifestRes.json();
+  assert.equal(manifest.name, "Big Brother \u00b7 Tinstring");
+  assert.equal(manifest.short_name, "Big Brother");
+  assert.equal(manifest.id, "/big-brother");
+  assert.equal(manifest.start_url, "/big-brother");
+  assert.equal(manifest.scope, "/big-brother");
+  assert.equal(manifest.display, "standalone");
+  assert.deepEqual(manifest.icons.map(icon => [icon.src, icon.sizes, icon.type]), [
+    ["/big-brother/icon-192.png", "192x192", "image/png"],
+    ["/big-brother/icon-512.png", "512x512", "image/png"],
+  ]);
+  for (const [suffix, size] of [["/icon-192.png", 192], ["/icon-512.png", 512]]) {
+    const icon = await edge.fetch(new Request(path + suffix), env, owner);
+    assert.equal(icon.headers.get("Cache-Control"), "no-store");
+    assert.equal(icon.headers.get("Content-Type"), "image/png");
+    const bytes = new Uint8Array(await icon.arrayBuffer());
+    assert.deepEqual([...bytes.slice(0, 8)],
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "PNG signature");
+    const view = new DataView(bytes.buffer, bytes.byteOffset);
+    assert.equal(view.getUint32(16), size, "PNG width");
+    assert.equal(view.getUint32(20), size, "PNG height");
+  }
   const response = await edge.fetch(new Request(path + "/messages?before=5"),
                                     env, owner);
   assert.deepEqual(await response.json(), { messages: [], next_before: null });

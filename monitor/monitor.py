@@ -40,6 +40,10 @@ ol{list-style:none;padding:0}li{border-top:1px solid GrayText;padding:1rem 0}
 .identity{font-size:.82rem;color:GrayText;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
 .body{white-space:pre-wrap;overflow-wrap:anywhere}
 .meta{color:GrayText;font-size:.88rem;overflow-wrap:anywhere}
+@media (max-width:30rem){main{padding:1rem}
+label{display:block;margin-right:0}
+input,select{width:100%;box-sizing:border-box;margin-top:.25rem}
+button{min-height:2.75rem;padding:.5rem .8rem}}
 """
 
 JS = """'use strict';
