@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">Big Brother, the Tinstring owner viewer</title>
+  <desc id="description">Two copper tin cans joined by a teal string on a dark panel, matching the Tinstring banner.</desc>
+  <defs>
+    <linearGradient id="can" x1="0" x2="1" y1="0" y2="0">
+      <stop stop-color="#9E5E3F"/>
+      <stop offset=".25" stop-color="#DB9F70"/>
+      <stop offset=".57" stop-color="#F1C49A"/>
+      <stop offset="1" stop-color="#AF6C48"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#182C36"/>
+      <stop offset="1" stop-color="#0E202A"/>
+    </linearGradient>
+    <g id="phone">
+      <path d="M-39-55H39V48c0 12-17 21-39 21s-39-9-39-21z" fill="url(#can)" stroke="#F0B98A" stroke-width="1.5"/>
+      <ellipse cx="0" cy="-55" rx="39" ry="14" fill="#E9B58A" stroke="#F6CDAA" stroke-width="2"/>
+      <ellipse cx="0" cy="-55" rx="31" ry="9" fill="#674738" stroke="#AB795B" stroke-width="2"/>
+      <path d="M-38-27C-16-16 16-16 38-27M-38-9C-16 2 16 2 38-9M-38 9C-16 20 16 20 38 9M-38 27C-16 38 16 38 38 27M-38 45C-16 56 16 56 38 45" fill="none" stroke="#81543E" stroke-width="1.6" opacity=".65"/>
+      <path d="M-31-39V44" stroke="#FFDBB8" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+      <ellipse cx="0" cy="48" rx="39" ry="14" fill="none" stroke="#F0B98A" stroke-width="2"/>
+      <circle cx="0" cy="61" r="3" fill="#664537"/>
+    </g>
+    <g id="phone-inverted">
+      <path d="M-39-55H39V48c0 12-17 21-39 21s-39-9-39-21z" fill="url(#can)" stroke="#F0B98A" stroke-width="1.5"/>
+      <ellipse cx="0" cy="-55" rx="39" ry="14" fill="#E9B58A" stroke="#F6CDAA" stroke-width="2"/>
+      <ellipse cx="0" cy="-55" rx="31" ry="9" fill="#674738" stroke="#AB795B" stroke-width="2"/>
+      <path d="M-38-27C-16-16 16-16 38-27M-38-9C-16 2 16 2 38-9M-38 9C-16 20 16 20 38 9M-38 27C-16 38 16 38 38 27M-38 45C-16 56 16 56 38 45" fill="none" stroke="#81543E" stroke-width="1.6" opacity=".65"/>
+      <path d="M-31-39V44" stroke="#FFDBB8" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+      <ellipse cx="0" cy="48" rx="39" ry="14" fill="#D9A47C" stroke="#F0B98A" stroke-width="2"/>
+      <ellipse cx="0" cy="48" rx="31" ry="9" fill="#C3906B" stroke="#DDB087" stroke-width="1.5"/>
+    </g>
+  </defs>
+  <rect width="512" height="512" fill="url(#panel)"/>
+  <!-- Artwork stays inside the maskable safe zone. -->
+  <g transform="translate(256 256) scale(.82) translate(-256 -256)">
+  <use href="#phone-inverted" transform="translate(150 330) rotate(198) scale(1.45)"/>
+  <use href="#phone" transform="translate(362 182) rotate(-18) scale(1.45)"/>
+  <path d="M125 406C150 440 205 430 256 256C307 82 362 72 337 106" stroke="#0A1A22" stroke-width="13" fill="none" stroke-linecap="round"/>
+  <path d="M125 406C150 440 205 430 256 256C307 82 362 72 337 106" stroke="#7BCCC0" stroke-width="7" fill="none" stroke-linecap="round"/>
+  </g>
+</svg>
