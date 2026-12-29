@@ -1746,7 +1746,92 @@ pass("identical retry after restart");
   nodes.filter.value="törla"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="owner/dot/1"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="legacy/muse"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
-  pass("hosted Big Brother: exact host, audience, owner, names and legacy viewer rendering");
+  // A later explicit denial must not leave the previous owner page in
+  // memory or the DOM. Drive the served script through edge.fetch so the
+  // 403 is the real hosted owner check, then prove recovery and that a
+  // transient 503 keeps the last page, marked stale.
+  let identity = "owner@example.com", unavailable = false, monitorReads = 0;
+  const viewerEnv = { ...env, RELAY: { idFromName: x => x, get: () => ({
+    ownerMonitorRead: () => {
+      monitorReads++;
+      if (unavailable) throw new Error("synthetic unavailable");
+      return [200, { messages: [{ from: "owner/muse/1", to: ["owner/dot/1"],
+        channel: "private-room", thread: "thread-1", subject: "synthetic secret",
+        body: "synthetic body", created: "2026-12-29T00:00:00Z" }], next_before: 5 }];
+    },
+  }) } };
+  class ViewerOption {
+    constructor(text, value) { this.textContent = text; this.value = value; }
+  }
+  const viewerNode = () => ({ children: [], value: "", textContent: "",
+    className: "", disabled: false,
+    append(n) { this.children.push(n); },
+    add(n) { this.children.push(n); },
+    replaceChildren(...n) { this.children = n; } });
+  const viewerNodes = Object.fromEntries(
+    ["room", "filter", "messages", "status", "refresh", "older"]
+      .map(id => [id, viewerNode()]));
+  viewerNodes.room.children = [new ViewerOption("All conversations", "")];
+  viewerNodes.older.disabled = true;
+  const pending = [];
+  const viewer = vm.createContext({
+    document: { hidden: false, getElementById: id => viewerNodes[id],
+      createElement: viewerNode },
+    Option: ViewerOption,
+    fetch: url => {
+      const result = edge.fetch(
+        new Request("https://monitor.example" + url), viewerEnv, ctx(identity));
+      pending.push(result);
+      return result;
+    },
+    setInterval: () => 0,
+  });
+  const flushViewer = async () => {
+    await Promise.allSettled(pending.splice(0));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  vm.runInContext(js, viewer);
+  await flushViewer();
+  assert.equal(viewerNodes.messages.children.length, 1);
+  assert.deepEqual(viewerNodes.room.children.map(option => option.value),
+    ["", "#private-room"]);
+  assert.equal(viewerNodes.older.disabled, false);
+  viewerNodes.room.value = "#private-room";
+  viewerNodes.room.onchange();
+  assert.equal(viewerNodes.messages.children.length, 1);
+  identity = "someone-else@example.com";
+  viewerNodes.refresh.onclick();
+  await flushViewer();
+  assert.equal(monitorReads, 1, "denial must not read history again");
+  assert.equal(vm.runInContext("rows.length", viewer), 0);
+  assert.equal(vm.runInContext("next", viewer), null);
+  assert.equal(viewerNodes.messages.children.length, 0);
+  assert.deepEqual(viewerNodes.room.children.map(option => option.value), [""]);
+  assert.equal(viewerNodes.room.value, "");
+  assert.equal(viewerNodes.older.disabled, true);
+  assert.match(viewerNodes.status.textContent, /Access denied/);
+  viewerNodes.filter.value = "synthetic secret";
+  viewerNodes.filter.oninput();
+  assert.equal(viewerNodes.messages.children.length, 0);
+  assert.match(viewerNodes.status.textContent, /Access denied/);
+  identity = "owner@example.com";
+  viewerNodes.refresh.onclick();
+  await flushViewer();
+  assert.equal(viewerNodes.messages.children.length, 1);
+  assert.deepEqual(viewerNodes.room.children.map(option => option.value),
+    ["", "#private-room"]);
+  assert.equal(viewerNodes.older.disabled, false);
+  assert.match(viewerNodes.status.textContent, /1 shown/);
+  unavailable = true;
+  viewerNodes.refresh.onclick();
+  await flushViewer();
+  assert.equal(viewerNodes.messages.children.length, 1,
+    "transient 503 keeps the last loaded page");
+  assert.equal(viewerNodes.older.disabled, false);
+  assert.match(viewerNodes.status.textContent,
+    /Could not refresh: Relay returned 503.*stale/);
+  pass("hosted Big Brother: exact host, audience, owner, names, legacy " +
+       "viewer rendering, denial clearing, recovery and transient stale page");
 }
 
 
