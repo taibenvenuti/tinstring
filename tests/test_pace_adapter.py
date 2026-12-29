@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pace"))
-from pace_adapter import FakeHostScheduler, OptIn, PaceAdapter  # noqa: E402
+from pace_adapter import (  # noqa: E402
+    FakeHostScheduler, HostTimeout, OptIn, PaceAdapter)
 
 NOW = "2026-12-29T14:40:00+02:00"
 GUID = "agent-guid-1"
@@ -84,7 +85,7 @@ class PaceAdapterContract(unittest.TestCase):
 
     def test_interval_outside_owner_set_rejected(self):
         a, host = make()
-        self.assertEqual(a.apply(req(desired=7), NOW)["state"],
+        self.assertEqual(a.apply(req(rid="bad", desired=7), NOW)["state"],
                          "rejected")
         self.assertEqual(host.update_count, 0)
 
@@ -139,12 +140,20 @@ class PaceAdapterContract(unittest.TestCase):
         self.assertIsNone(out["cadence_minutes"])
         self.assertEqual(a.generation, 0)
 
-    def test_readback_mismatch_is_failed(self):
+    def test_readback_mismatch_is_drift_not_false_failure(self):
+        # Readback proves current cadence only. A native edit may
+        # have intervened after a real commit, so mismatch is drift
+        # with unknown history, never a proven noncommit.
         host = FakeHostScheduler(JOB, 5, {5, 15}, readback_interval=5)
         a, host = make(host=host)
         out = a.apply(req(), NOW)
-        self.assertEqual(out["state"], "failed")
+        self.assertEqual(out["state"], "drift")
+        self.assertEqual(out["cadence_minutes"], 5)
+        self.assertIn("whether the update committed is unknown",
+                      out["detail"])
+        self.assertNotIn("new request", out["detail"])
         self.assertEqual(a.generation, 0)
+        self.assertEqual(host.update_count, 1)
 
     def test_timeout_after_commit_reconciled_by_readback(self):
         host = FakeHostScheduler(JOB, 5, {5, 15, 30, 60},
@@ -160,12 +169,19 @@ class PaceAdapterContract(unittest.TestCase):
                          "already_applied")
         self.assertEqual(host.update_count, 1)
 
-    def test_timeout_without_commit_is_failed_no_duplicate(self):
+    def test_timeout_without_commit_is_ambiguous_no_duplicate(self):
+        # The fake committed nothing, but the adapter cannot prove
+        # that from readback: the same readback follows a commit plus
+        # a native edit back. Ambiguous drift, no retry advice.
         host = FakeHostScheduler(JOB, 5, {5, 15, 30, 60},
                                  timeout_without_commit=True)
         a, host = make(host=host)
         out = a.apply(req(), NOW)
-        self.assertEqual(out["state"], "failed")
+        self.assertEqual(out["state"], "drift")
+        self.assertEqual(out["cadence_minutes"], 5)
+        self.assertIn("whether the update committed is unknown",
+                      out["detail"])
+        self.assertNotIn("new request", out["detail"])
         self.assertEqual(host.update_count, 0)
         self.assertEqual(host.interval_minutes, 5)
         self.assertEqual(a.generation, 0)
@@ -231,6 +247,153 @@ class PaceAdapterContract(unittest.TestCase):
         # Applying and polling never fabricate a start.
         a.apply(req(rid="r2", gen=1, desired=30), NOW)
         self.assertEqual(a.status(NOW)["host_starts"], 2)
+
+
+    def test_expired_opt_in_timezone_offset_no_bypass(self):
+        # Expiry 14:00+02:00 is 12:00Z. At 12:40Z it is 40 minutes
+        # expired even though the lexical string sorts earlier.
+        a, host = make(opt_in=OptIn("owner", GUID, JOB, {15},
+                                    "2026-12-29T14:00:00+02:00"))
+        out = a.apply(req(), "2026-12-29T12:40:00+00:00")
+        self.assertEqual(out["state"], "rejected")
+        self.assertEqual(host.update_count, 0)
+        # One minute before the same expiry instant, in UTC, applies.
+        out = a.apply(req(), "2026-12-29T11:59:00+00:00")
+        self.assertEqual(out["state"], "applied")
+        self.assertEqual(host.update_count, 1)
+
+    def test_naive_or_invalid_timestamps_fail_closed(self):
+        a, host = make()
+        for bad_now in ("2026-12-29T14:40:00", "not-a-time", None, 42):
+            self.assertEqual(a.apply(req(), bad_now)["state"],
+                             "rejected")
+        self.assertEqual(host.update_count, 0)
+        for bad_expiry in ("2027-03-22T22:00:00", "garbage"):
+            a, host = make(opt_in=OptIn("owner", GUID, JOB, {15},
+                                        bad_expiry))
+            self.assertEqual(a.apply(req(), NOW)["state"], "rejected")
+            self.assertEqual(host.update_count, 0)
+
+    def test_exact_field_types_required(self):
+        a, host = make()
+        bad = (req(desired=15.0), req(desired=True),
+               req(desired="15"), req(gen=0.0), req(gen=False),
+               req(rid=""), req(rid=123), req(rid=None),
+               req(guid=123))
+        for request in bad:
+            self.assertEqual(a.apply(request, NOW)["state"],
+                             "rejected")
+        self.assertEqual(host.update_count, 0)
+        # The exact-typed request still applies afterwards.
+        self.assertEqual(a.apply(req(), NOW)["state"], "applied")
+
+    def test_opt_in_snapshot_immutable(self):
+        allowed = {5, 15, 30, 60}
+        opt_in = OptIn("owner", GUID, JOB, allowed,
+                       "2027-03-22T22:00:00+02:00")
+        host = FakeHostScheduler(JOB, 5, {5, 15, 30, 60})
+        a = PaceAdapter(host, opt_in)
+        # Mutating the caller's set after construction changes
+        # nothing the adapter acts under.
+        allowed.discard(15)
+        allowed.add(7)
+        self.assertEqual(a.apply(req(rid="bad", desired=7), NOW)["state"],
+                         "rejected")
+        self.assertEqual(a.apply(req(), NOW)["state"], "applied")
+        with self.assertRaises(Exception):
+            opt_in.job_name = "replacement-job"
+
+    def test_unknown_blocks_overlapping_update_until_reconciled(self):
+        host = FakeHostScheduler(JOB, 5, {5, 15, 30, 60},
+                                 timeout_after_commit=True,
+                                 read_failures_after_update=1)
+        a, host = make(host=host)
+        self.assertEqual(a.apply(req(rid="A"), NOW)["state"],
+                         "unknown")
+        # B must not overlap the unresolved A, even at generation 0.
+        out = a.apply(req(rid="B", desired=30), NOW)
+        self.assertEqual(out["state"], "rejected")
+        self.assertIn("unknown request A", out["detail"])
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(host.interval_minutes, 15)
+        # Reconcile A first, then the same B id retries cleanly at
+        # the new generation (the busy rejection was not recorded).
+        self.assertEqual(a.apply(req(rid="A"), NOW)["state"],
+                         "applied")
+        self.assertEqual(a.generation, 1)
+        host.timeout_after_commit = False
+        host.read_failures_after_update = 0
+        out = a.apply(req(rid="B", gen=1, desired=30), NOW)
+        self.assertEqual(out["state"], "applied")
+        self.assertEqual(host.interval_minutes, 30)
+
+    def test_rebound_opt_in_replay_rejected_no_host_call(self):
+        host = FakeHostScheduler(JOB, 5, {5, 15, 30, 60},
+                                 timeout_after_commit=True,
+                                 read_failures_after_update=1)
+        a, host = make(host=host)
+        self.assertEqual(a.apply(req(rid="A"), NOW)["state"],
+                         "unknown")
+        # Same GUID rebound to a different job and allowed set. The
+        # replay must not read the replacement job or report applied
+        # for an interval the new opt-in does not allow.
+        a.opt_in = OptIn("owner", GUID, "replacement-job", {5},
+                         "2027-03-22T22:00:00+02:00")
+        reads = host.read_count
+        out = a.apply(req(rid="A"), NOW)
+        self.assertEqual(out["state"], "rejected")
+        self.assertEqual(host.read_count, reads)
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(a.generation, 0)
+        self.assertIsNone(a.desired_interval)
+
+    def test_commit_native_edit_timeout_is_drift_not_failed(self):
+        class CommitThenOwnerEdit(FakeHostScheduler):
+            def set_interval(self, job_name, interval_minutes):
+                self.update_count += 1
+                self.interval_minutes = interval_minutes
+                self.owner_edit(5)
+                raise HostTimeout('response lost')
+        host = CommitThenOwnerEdit(JOB, 5, {5, 15, 30, 60})
+        a, host = make(host=host)
+        out = a.apply(req(), NOW)
+        self.assertEqual(out["state"], "drift")
+        self.assertEqual(out["cadence_minutes"], 5)
+        self.assertIn("whether the update committed is unknown",
+                      out["detail"])
+        self.assertNotIn("new request", out["detail"])
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(host.owner_edit_count, 1)
+        self.assertEqual(a.generation, 0)
+        # Status keeps reporting the owner's cadence as drift and
+        # polling never overwrites it. Replay sends no second update.
+        for _ in range(2):
+            status = a.status(NOW)
+            self.assertEqual(status["state"], "drift")
+            self.assertEqual(status["cadence_minutes"], 5)
+            self.assertEqual(status["desired_interval_minutes"], 15)
+        self.assertEqual(a.apply(req(), NOW)["state"], "drift")
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(host.interval_minutes, 5)
+
+    def test_expiry_rechecked_at_write_boundary(self):
+        # The clock passes expiry during the initial host read. The
+        # write boundary re-reads the clock and fails closed.
+        clock = ["2026-12-29T13:59:00+02:00"]
+
+        class SlowRead(FakeHostScheduler):
+            def read_job(self, job_name):
+                clock[0] = "2026-12-29T14:01:00+02:00"
+                return super().read_job(job_name)
+
+        host = SlowRead(JOB, 5, {5, 15, 30, 60})
+        a, host = make(host=host, opt_in=OptIn(
+            "owner", GUID, JOB, {5, 15, 30, 60},
+            "2026-12-29T14:00:00+02:00"))
+        out = a.apply(req(), lambda: clock[0])
+        self.assertEqual(out["state"], "rejected")
+        self.assertEqual(out["detail"], "opt-in expired")
+        self.assertEqual(host.update_count, 0)
 
 
 if __name__ == "__main__":

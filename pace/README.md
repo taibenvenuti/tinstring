@@ -29,17 +29,35 @@ record is never authority on its own. The opt-in pins, exactly:
 The adapter accepts one request shape only: request id, agent GUID,
 expected generation, desired interval minutes. Any extra field, such
 as another job name, a command, a cron expression or a prompt, is
-rejected before anything runs. There is no generic job editing. The
+rejected before anything runs. Field types are exact: a nonempty
+string request id and GUID, integer generation and interval (`15.0`,
+`True` and `"15"` are not `15`). There is no generic job editing. The
 adapter cannot create, delete, rename or retarget jobs, and cannot
 widen its own allowed set.
+
+The opt-in is an immutable snapshot: mutating the record or its
+allowed set after construction changes nothing the adapter acts
+under. Every ledger entry is bound to the exact opt-in it was created
+under (owner, GUID, job, allowed set, expiry). Replaying a request
+after the opt-in is rebound to a different job or allowed set is
+rejected before any host call. Expiry is compared as an instant, not
+lexically: offset-aware timestamps only, naive or invalid input fails
+closed, and authority is revalidated at the write boundary with a
+fresh clock read, not only before the initial host read.
 
 ## Apply sequence
 
 1. Validate the opt-in at use, on every call including replays:
    present, unexpired, GUID matches, request shape exact.
-2. A repeated request id with the same parameters returns the
-   recorded outcome with no second host update. The same id with
-   different parameters is a `conflict`, also with no host call.
+2. A repeated request id with the same parameters and the same
+   opt-in binding returns the recorded outcome with no second host
+   update. The same id with different parameters is a `conflict`,
+   also with no host call. While one request is `unknown`, a new
+   request under the same opt-in is rejected as busy and not
+   recorded, so it can be retried with the same id after the unknown
+   request is reconciled. Updates never overlap an unresolved
+   unknown, and an unknown superseded by a newer applied generation
+   is never reconciled over current state.
 3. Generation check: the expected generation must equal the adapter
    generation. A stale request fails closed with no host call.
 4. The desired interval must be in the owner allowed set and in the
@@ -57,13 +75,17 @@ widen its own allowed set.
 Two failure shapes get explicit witnesses in the tests:
 
 - The host commits the update but the response times out. The
-  adapter reconciles by exact named-job readback and reports
-  `applied` only when the readback matches. It never sends a
-  duplicate update and never reports a false failure for a committed
-  change. If the readback shows the old cadence, the outcome is
-  `failed` and a new request id is needed. If the readback itself is
-  unavailable, the outcome is `unknown`; replaying the same request
-  id reconciles by readback only.
+  adapter reconciles by exact named-job readback. A matching readback
+  reports `applied` for the current cadence only: readback does not
+  prove the lost update committed historically, since a native edit
+  could have set the same cadence. A mismatching readback is `drift`,
+  never `failed`: readback proves current state only, so a commit
+  followed by a native owner edit back to the old cadence is
+  indistinguishable from no commit, and the adapter must not declare
+  noncommit or advise a retry that overwrites the owner's cadence.
+  The same applies when an acknowledged update reads back mismatched.
+  If the readback itself is unavailable, the outcome is `unknown`;
+  replaying the same request id reconciles by readback only.
 - The owner edits the cadence natively, outside the adapter.
   `status()` reads the actual host cadence and reports `drift` with
   both values. Polling status never overwrites the native edit, and
@@ -80,15 +102,21 @@ States are never conflated:
   verified current cadence. No host update performed.
 - `unsupported`: the host has no schedule API or cannot run that
   interval. Nothing was attempted, or nothing can be.
-- `failed`: the host call errored, or readback proves the update did
-  not take effect.
+- `failed`: the host explicitly errored before or on the update
+  call. A readback mismatch is never `failed`, because readback
+  cannot prove historical noncommit.
 - `unknown`: the update may have committed and readback is
-  unavailable. Reconcile by replaying the same request id.
+  unavailable. Reconcile by replaying the same request id. New
+  updates under the same opt-in are blocked until then.
 - `conflict`: a request id was reused with different parameters.
-- `rejected`: no opt-in, expired opt-in, GUID mismatch, stale
-  generation, interval outside the owner set, or extra fields.
-  Fails closed, no host call.
-- `drift` and `unset` are status-only states, described above.
+- `rejected`: no opt-in, expired or malformed opt-in, GUID mismatch,
+  stale generation, interval outside the owner set, extra fields,
+  inexact field types, a rebound opt-in on replay, or a new request
+  while another is `unknown`. Fails closed, no host call.
+- `drift`: current host cadence differs from the desired pace, from
+  `status()` or from readback after an update whose historical
+  commit is unprovable. The current cadence is left untouched.
+- `unset` is a status-only state, described above.
 
 ## Host starts
 
@@ -113,8 +141,12 @@ Neither is addressed by this proof.
 ## Proof
 
 `tests/test_pace_adapter.py` covers the contract end to end against
-`FakeHostScheduler`, including the timeout-after-commit and
-native-edit drift witnesses. Run it with:
+`FakeHostScheduler`, including the timeout-after-commit, native-edit
+drift, timezone-expiry, rebound opt-in and overlapping-unknown
+witnesses. These tests are not wired into CI yet: adding the one CI
+invocation needs a workflow-scoped push, so green CI on this branch
+runs the existing suites only and does not execute this proof. Run it
+locally with:
 
 ```sh
 python tests/test_pace_adapter.py
