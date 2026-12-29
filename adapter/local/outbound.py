@@ -37,6 +37,7 @@ DENIAL_CODES = frozenset({
     "mcp_pin_mismatch", "mcp_replay_identity", "id_conflict", "rate_limited",
     "loop_detected", "from_mismatch", "frame_too_large",
     "mcp_room_mismatch", "not_member", "thread_closed", "turn_budget_exhausted",
+    "owner_paused",
 })
 
 

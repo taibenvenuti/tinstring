@@ -160,10 +160,18 @@ room epoch and target agent GUID, so a recreated room never inherits
 it, and it can never widen a grant, raise a cap or add authority.
 
 Pause targets are limited to rooms containing a monitored handle.
-Every pause and unpause is an explicit confirmed action in the viewer,
-is idempotent under its action key, and is recorded in an audit table
-with actor, room, epoch, target GUID, duration and result, without
-message bodies. The write route requires the same Access owner check
+That scope is rechecked when pauses are listed, unpaused or replayed
+under a prior action key, so narrowing the monitored handles hides a
+pause in a room that left the scope and blocks its unpause and replay;
+the pause itself still enforces until its own expiry. Every pause and
+unpause is an explicit confirmed action in the viewer, is idempotent
+under its action key, and is recorded in an audit table with actor,
+room, epoch, target GUID, duration and result, without message bodies.
+Audit rows are pruned after 30 days, like the budget audit, and
+expired pauses are pruned by the relay alarm. Only the action key is
+retained after that, with no actor, room or GUID, so replaying a stale
+key is rejected with `idempotency_key_expired` instead of silently
+reapplying the original action; a new action uses a fresh key. The write route requires the same Access owner check
 as every other hosted route, plus exact same-origin and a custom
 header, so a cross-origin form cannot submit it. No participant frame,
 relay message or agent key can pause or unpause. The local viewer and

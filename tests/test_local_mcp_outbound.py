@@ -283,6 +283,44 @@ async def fence_before_submission():
         assert (await sync_pending(b))['ack_frames_submitted']==0
         print('PASS expired lease during authentication does not submit a send')
 
+async def owner_paused_is_terminal_denial():
+    # The hosted Worker relay rejects a paused agent's room send with
+    # owner_paused before acceptance. That authenticated error is a
+    # definitive denial, not outcome_unknown, and is never retried.
+    from outbound import submit, DENIAL_CODES
+    assert 'owner_paused' in DENIAL_CODES
+    assert 'bad_message' not in DENIAL_CODES
+    async with fixture() as (directory, (a, b)):
+        update(directory, a, grant(a, b))
+        cfg = local(a, b)
+        sent_frames = []
+
+        class PausedSocket:
+            async def send(self, frame):
+                sent_frames.append(json.loads(frame))
+            async def recv(self):
+                return json.dumps({'kind': 'error', 'code': 'owner_paused',
+                                   'paused_reason': 'owner_paused',
+                                   'pause_expires_at': 1893456000000})
+            async def close(self):
+                pass
+
+        async def authed(_cfg):
+            auth = {'handle': a['handle'], 'guid': a['expected_guid'],
+                    'identity_type': 'agent',
+                    'mcp_outbound': {'version': 1, 'restricted': True}}
+            return PausedSocket(), [], auth
+
+        mid = client.new_id()
+        with patch.object(client, '_authed_ws', authed):
+            result = await submit(cfg, mid, 'start', 'Paused', 'Fixture')
+            assert result['state'] == 'denied', result
+            assert result['reason'] == 'owner_paused', result
+            again = await submit(cfg, mid, 'start', 'Paused', 'Fixture')
+            assert again == result, again
+        assert len(sent_frames) == 1, sent_frames
+        print('PASS owner_paused is a terminal denial, one submission, no retry')
+
 async def main():
     await acceptance()
     await broad_preflight()
@@ -293,5 +331,6 @@ async def main():
     await generic_post_commit_error_is_unknown()
     await recovery_after_owner_narrows_and_parent_prunes()
     await fence_before_submission()
+    await owner_paused_is_terminal_denial()
 if __name__ == '__main__':
     asyncio.run(main())
