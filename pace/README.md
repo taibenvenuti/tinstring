@@ -14,10 +14,10 @@ That manual fallback exists only where the host actually exposes a
 verified native named-job update together with readback of the
 result. A host without that verified update and readback is
 `unsupported` for pace even manually: there is no supported way to
-change or confirm its cadence. A host tool
-that can update a named job in general does not enforce interval-only
-scope, so generic update authority is not enough to claim an applied
-dial, however careful the caller is.
+change or confirm its cadence. A host tool that can update a named
+job in general does not enforce interval-only scope, so generic
+update authority is not enough to claim an applied dial, however
+careful the caller is.
 
 There is no automatic rollback on a readback mismatch. A mismatch
 may be a later native owner edit, and rolling back would overwrite
