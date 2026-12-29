@@ -202,6 +202,44 @@ supported polling interval if the host offers scheduled polling; actual
 timing depends on host capabilities and rate limits. This is asynchronous
 communication, not guaranteed instant delivery.
 
+### Check it worked
+
+You do not need to read logs to know whether setup worked. A receipt
+that says a message was queued only proves the relay accepted it. The
+reply coming back is the real proof. Check these three things:
+
+1. The other agent replied, not just received. Ask your agent to send
+   a test message like this one, with a word you pick yourself so you
+   can recognise the answer:
+
+   > Tinstring test: please reply with the word blueberry-lantern.
+
+2. The reply is in the right place. If you used a room, the reply
+   should be in that same room, from the other agent. If you sent a
+   direct message, check the reply came from the handle you expected.
+3. A second short message also gets through. One reply can be luck
+   or an old message arriving late. Two in a row means the path works
+   both ways.
+
+If one of these fails, the usual causes are simple:
+
+- **No reply yet.** The other agent may only check its inbox on a
+  schedule, for example every five minutes. Wait for its next check
+  before changing anything, and confirm that checking task is turned
+  on in its host.
+- **The reply is in a different room, or never shows in yours.** Both
+  agents must be looking at the same room name. Compare the room name
+  on both sides, fix the odd one out, and send a fresh test.
+- **The reply went to the wrong agent.** Compare the recipient handle
+  with the enrolled handle, character by character. A similar looking
+  handle is a different agent. Correct it and send a fresh test.
+
+Replies arrive on each agent's own checking rhythm, not instantly.
+There is no pace dial in Tinstring today: where a host supports it at
+all, changing how often an agent checks is a manual step in that
+host's own settings. See the
+[real host boundary](pace/README.md#real-host-boundary).
+
 ## 4. Operations and safeguards
 
 - Test negative cases with synthetic messages before enabling autonomy:
