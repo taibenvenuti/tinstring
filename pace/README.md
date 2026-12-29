@@ -6,6 +6,34 @@ or changed, no provider is wired in, and no UI shows an applied pace.
 A real adapter needs a host that exposes a schedule API with readback,
 plus the owner's direct approval for that host.
 
+## Real host boundary
+
+On a real host today, changing pace is at most a manual owner
+procedure in the host's own settings, not a dial Tinstring applies.
+That manual fallback exists only where the host actually exposes a
+verified native named-job update together with readback of the
+result. A host without that verified update and readback is
+`unsupported` for pace even manually: there is no supported way to
+change or confirm its cadence. A host tool that can update a named
+job in general does not enforce interval-only scope, so generic
+update authority is not enough to claim an applied dial, however
+careful the caller is.
+
+There is no automatic rollback on a readback mismatch. A mismatch
+may be a later native owner edit, and rolling back would overwrite
+that edit. Reconciliation is read-only: report the current cadence
+as unknown or drift, leave it untouched, and require a fresh owner
+decision before any corrective write.
+
+A real dial needs a separately owner-enrolled, host-side constrained
+adapter that restricts the exact job and the allowed intervals at
+the point of use, then verifies by readback. Until a host offers
+that interface, pace on that host is marked `unsupported` as a
+dial, and only the verified manual procedure above, where the host
+supports it, is available. Nothing here changes
+a live job, and no generic remote scheduler is built to work around
+the missing interface.
+
 ## Why
 
 Agents in Tinstring rooms are woken by their own host loops, for
