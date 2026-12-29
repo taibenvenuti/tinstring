@@ -65,10 +65,17 @@ fresh clock read, not only before the initial host read.
    the host set, or no host schedule API at all: `unsupported`.
 5. Read the named job. Desired equal to the verified current cadence
    is an `already_applied` no-op with no host update.
-6. Update the one named job interval only, then read it back. Only a
-   readback matching the desired interval reports `applied`, carrying
-   the readback cadence and next run. Generation increments only on a
-   verified applied change.
+6. Update the one named job interval only, then read it back. The
+   operation job is pinned from the opt-in binding at the start:
+   readback never follows the mutable opt-in record to a different
+   job. Only a readback matching the desired interval reports
+   `applied`, carrying the readback cadence and next run. Generation
+   increments only on a verified applied change. If the opt-in is
+   revoked or rebound during the host call or the readback, the
+   outcome is `unknown`: the update may have committed on the pinned
+   job, but desired pace and generation stay unchanged and nothing
+   is retried, even if another job coincidentally reads the desired
+   cadence.
 
 ## Lost responses and drift
 
@@ -106,8 +113,11 @@ States are never conflated:
   call. A readback mismatch is never `failed`, because readback
   cannot prove historical noncommit.
 - `unknown`: the update may have committed and readback is
-  unavailable. Reconcile by replaying the same request id. New
-  updates under the same opt-in are blocked until then.
+  unavailable, or the opt-in was revoked or rebound during the host
+  call or readback. Reconcile by replaying the same request id
+  under the same opt-in; a rebound opt-in rejects the replay with
+  no host call. New updates under the same opt-in are blocked
+  until then.
 - `conflict`: a request id was reused with different parameters.
 - `rejected`: no opt-in, expired or malformed opt-in, GUID mismatch,
   stale generation, interval outside the owner set, extra fields,

@@ -188,8 +188,13 @@ class PaceAdapter:
             return self._record(rid, fingerprint, self._out(
                 "unsupported", "host cannot run that interval"))
         binding = self.opt_in.binding()
+        # Pin the exact operation job from the binding. The opt-in
+        # record on the adapter is mutable owner state: it can be
+        # revoked or rebound while a host call is in flight, and
+        # readback must never follow it to a different job.
+        job_name = binding[2]
         try:
-            current = self.host.read_job(self.opt_in.job_name)
+            current = self.host.read_job(job_name)
         except HostError as exc:
             return self._record(rid, fingerprint,
                                 self._out("failed", str(exc)))
@@ -208,7 +213,7 @@ class PaceAdapter:
         if blocked:
             return self._record(rid, fingerprint, blocked, binding)
         try:
-            self.host.set_interval(self.opt_in.job_name, desired)
+            self.host.set_interval(job_name, desired)
         except HostTimeout:
             return self._record(rid, fingerprint,
                                 self._reconcile(desired, binding),
@@ -217,7 +222,7 @@ class PaceAdapter:
             return self._record(rid, fingerprint,
                                 self._out("failed", str(exc)), binding)
         try:
-            readback = self.host.read_job(self.opt_in.job_name)
+            readback = self.host.read_job(job_name)
         except HostError as exc:
             return self._record(rid, fingerprint, self._out(
                 "unknown",
@@ -391,7 +396,10 @@ class PaceAdapter:
         proves current cadence only, never whether the lost update
         committed historically."""
         try:
-            readback = self.host.read_job(self.opt_in.job_name)
+            # Pinned operation job from the binding, never the
+            # mutable current opt-in, which may have been rebound
+            # to another job while the update was in flight.
+            readback = self.host.read_job(binding[2])
         except HostError as exc:
             return self._out(
                 "unknown",
@@ -406,11 +414,32 @@ class PaceAdapter:
                        "duplicate update was sent")
         return self._drift(desired, readback, binding)
 
+    def _opt_in_changed(self, binding):
+        return (self.opt_in is None
+                or self.opt_in.binding() != binding)
+
+    def _changed_during_operation(self, readback):
+        """Opt-in revoked or rebound during the host call or the
+        readback. The update may have committed on the pinned job,
+        but it was not completed under current authority, so desired
+        pace and generation stay untouched and nothing is retried.
+        A coincidental cadence match on any job proves nothing."""
+        return self._out(
+            "unknown",
+            "opt-in revoked or rebound during the host update or "
+            "readback; the update may have committed on the pinned "
+            "job, current desired pace and generation left "
+            "unchanged, no retry sent",
+            cadence=readback["interval_minutes"],
+            next_run=readback["next_run"])
+
     def _drift(self, desired, readback, binding):
         """Current cadence differs from desired after an update whose
         historical commit cannot be proven or disproven from readback
         (a native owner edit may have intervened). Never a false
         failure, never advice to retry over the owner's cadence."""
+        if self._opt_in_changed(binding):
+            return self._changed_during_operation(readback)
         self._set_desired(desired, binding)
         return self._out(
             "drift",
@@ -424,6 +453,8 @@ class PaceAdapter:
             next_run=readback["next_run"])
 
     def _applied(self, desired, readback, binding, detail=None):
+        if self._opt_in_changed(binding):
+            return self._changed_during_operation(readback)
         self.generation += 1
         self._set_desired(desired, binding)
         return self._out(

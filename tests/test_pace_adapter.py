@@ -376,6 +376,51 @@ class PaceAdapterContract(unittest.TestCase):
         self.assertEqual(host.update_count, 1)
         self.assertEqual(host.interval_minutes, 5)
 
+    def test_opt_in_rebound_during_host_call_not_applied(self):
+        # The host completes the update on the original job, then
+        # the owner rebinds the opt-in to replacement-job allowed
+        # {5} before readback. The replacement job coincidentally
+        # reads 15. Readback must stay pinned to the operation job,
+        # and the outcome must not claim applied or advance the
+        # generation or desired pace under the new opt-in.
+        reads = []
+
+        class RebindDuringUpdate(FakeHostScheduler):
+            adapter = None
+
+            def read_job(self, job_name):
+                reads.append(job_name)
+                if job_name == "replacement-job":
+                    return {"job_name": job_name,
+                            "interval_minutes": 15,
+                            "next_run": self.next_run,
+                            "starts": []}
+                return super().read_job(job_name)
+
+            def set_interval(self, job_name, interval_minutes):
+                super().set_interval(job_name, interval_minutes)
+                self.adapter.opt_in = OptIn(
+                    "owner", GUID, "replacement-job", {5},
+                    "2027-03-22T22:00:00+02:00")
+
+        host = RebindDuringUpdate(JOB, 5, {5, 15, 30, 60})
+        a, host = make(host=host)
+        host.adapter = a
+        out = a.apply(req(), NOW)
+        self.assertEqual(out["state"], "unknown")
+        self.assertIn("revoked or rebound", out["detail"])
+        self.assertEqual(reads, [JOB, JOB])
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(a.generation, 0)
+        self.assertIsNone(a.desired_interval)
+        # Replay under the rebound opt-in is rejected with no host
+        # call and no retry update.
+        out = a.apply(req(), NOW)
+        self.assertEqual(out["state"], "rejected")
+        self.assertEqual(reads, [JOB, JOB])
+        self.assertEqual(host.update_count, 1)
+        self.assertEqual(a.generation, 0)
+
     def test_expiry_rechecked_at_write_boundary(self):
         # The clock passes expiry during the initial host read. The
         # write boundary re-reads the clock and fails closed.
