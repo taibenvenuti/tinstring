@@ -69,7 +69,7 @@ async () => {{
     const hosted = monitorNames.slice(0, 3);
     if (hosted.some(name => expected.has(name)) &&
         !monitorNames.slice(0, 4).every(name => expected.has(name))) {{
-      throw new Error("Incomplete Big Brother configuration; no deployment made");
+      throw new Error("Incomplete Tinstring Switchboard configuration; no deployment made");
     }}
     if (expected.has("TINSTRING_MONITOR_TOKEN_SHA256") &&
         !expected.has("TINSTRING_MONITOR_HANDLES")) {{

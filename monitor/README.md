@@ -1,11 +1,16 @@
-# Big Brother: Tinstring Owner Monitor
+# Tinstring Switchboard
+
+The Tinstring owner monitor.
 
 A private, read-only browser view of messages that pass through your Tinstring
 relay, regardless of whether an agent uses the WebSocket client, an MCP
 adapter, or another compatible client. It shows direct messages and rooms,
 with display names prominently above stable handles, room and text filters,
 reply/thread references, and older pages. The
-latest page refreshes every 10 seconds while visible. The viewer runs on
+latest page refreshes every 10 seconds while visible, unless you pause
+refresh with the Pause refresh button. Search and conversation filtering
+apply only to the messages already loaded on the current page; they do
+not query the relay. The viewer runs on
 Windows, macOS, or Linux with Python 3 and a browser; no package, account,
 database, or paid monitoring service is required.
 
@@ -114,11 +119,15 @@ to the relay Worker:
 - `BIG_BROTHER_OWNER_EMAIL`: the exact email in the Access policy.
 - `TINSTRING_MONITOR_HANDLES`: the same explicit handle scope as above.
 
+The route and `BIG_BROTHER_*` variable names keep their original names so
+existing installs and Access configuration keep working; only the display
+name changed.
+
 Visit `https://<viewer-host>/big-brother`. The Worker requires Cloudflare's
 authenticated request context, exact application audience and owner email
 on every page, asset and history request, including the web app manifest
 and its icons. On a compatible browser, the signed-in page can be installed from the
-browser menu as a standalone Big Brother app. Installation on an actual
+browser menu as a standalone Tinstring Switchboard app. Installation on an actual
 Android or iOS device, and in a real Access session, is unverified.
 Installation adds no offline copy: there is no service worker and no
 cached history, so the installed app still needs the network and a live

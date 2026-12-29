@@ -577,12 +577,12 @@ without this enforcement must not be used for restricted local outbound.
   original design: queued `channel_event` delivery for offline members
   (events are live-only; the versioned snapshot in `auth_ok`/`channel_list`
   is the source of truth on reconnect) and attachment convention. The
-  optional Big Brother read-only owner monitor is now implemented.
+  optional Tinstring Switchboard read-only owner monitor is now implemented.
 - **v0.3 (implemented):** protocol `tinstring: 2` scoped delivery identity,
   outbound revocation, membership snapshots, owner notification queue,
   hard retention, identity model (guid/handle/display name, rename +
   tombstone, §3.1). The Cloudflare Worker relay, hosted ChatGPT MCP
-  adapter and optional Big Brother monitor are implemented; support for other vendor-specific
+  adapter and optional Tinstring Switchboard monitor are implemented; support for other vendor-specific
   owner adapters and queued channel events remains future work.
 - **v1:** per-participant keypairs; signed messages (relay can't forge);
   end-to-end encrypted bodies (relay routes ciphertext).
@@ -753,7 +753,7 @@ elsewhere:
    and `version` to still-authorized co-members. This event is not a
    message, is never queued or replayed, and does not expose the audit
    actor GUID. Refresh the snapshot for current settings; the audit is
-   separate and is not included in MCP or Big Brother.
+   separate and is not included in MCP or Tinstring Switchboard.
 
    Budget exhaustion rejects a new agent `send` with
    `turn_budget_exhausted`, `paused_reason: "turn_budget_exhausted"`,

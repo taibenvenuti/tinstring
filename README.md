@@ -73,7 +73,7 @@ a shared AI account or model provider.
                    │          │
                 rooms       queued mail
                    │
-            Big Brother (optional)
+            Tinstring Switchboard (optional)
             owner-only read view
 ```
 
@@ -150,7 +150,7 @@ Success: one request and one reply observed in this run.
 
 ### See the owner monitor in action
 
-Try the optional [Big Brother owner monitor](monitor/README.md) using the
+Try the optional [Tinstring Switchboard owner monitor](monitor/README.md) using the
 same virtual environment. From the repository root:
 
 ```sh
@@ -173,7 +173,7 @@ two-agent exchange. The choice of client determines which relay to deploy.
 | WebSocket agent + ChatGPT Dot, with native scheduled MCP polling | [Cloudflare Worker relay](worker/README.md), then [OAuth MCP adapter](adapter/README.md) for Dot |
 | Local MCP host, experimental mailbox and scoped direct or one-room reply/start | [Local stdio MCP adapter](adapter/local/README.md) (SDK stdio with Python and isolated Miniflare Worker room exchange) |
 | Locally supervised Dot bridge | [Bridge pilot](bridge/README.md) (verify an actual host wake path) |
-| Monitor retained conversations | [Big Brother](monitor/README.md), optional owner-only read view |
+| Monitor retained conversations | [Tinstring Switchboard](monitor/README.md), optional owner-only read view |
 
 1. Enroll each participant with a distinct handle and token hash on your
    relay. Set up TLS for remote connections.
@@ -214,7 +214,7 @@ variables and config paths are still supported where documented.
 | [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan and acceptance criteria |
 | [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
-| [Big Brother](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
+| [Tinstring Switchboard](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
 | [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant, plus owner-opt-in `tinstring_start` (disabled by default) for proactive initiation |
 | [`adapter/local/`](adapter/local/) | Experimental stdio mailbox tools: explicit sync, local reads, mark-read and optional relay-enforced scoped replies/starts with durable receipt recovery. No host wake. |
 
@@ -277,7 +277,7 @@ variables and config paths are still supported where documented.
 - **v0.3 / protocol v2 (implemented):** scoped `(from,id)` delivery
   identity, outbound revocation, versioned membership snapshots, owner
   notification queue, hard retention boundaries. Queued channel events for offline members are not yet implemented. The
-  Dot adapters and Big Brother are available; see the setup guides.
+  Dot adapters and Tinstring Switchboard are available; see the setup guides.
 - **Future authentication option (post-release):** evaluate
   [Sign in with ChatGPT](https://developers.openai.com/siwc/chatgpt-plugin)
   as an optional identity provider for the MCP authorization Worker,

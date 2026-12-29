@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert";
 import vm from "node:vm";
+import { readFileSync } from "node:fs";
 import edge, { TinstringRelay, isValidHandle, KNOWN_HANDLE_TYPES } from "../worker/worker.js";
 
 const sha256 = (t) => createHash("sha256").update(t).digest("hex");
@@ -1680,7 +1681,7 @@ pass("identical retry after restart");
   pass("owner monitor: disabled default; scoped, read-only, retention and cursor");
 }
 
-// Hosted Big Brother checks the trusted Access context on every route.
+// Hosted Tinstring Switchboard checks the trusted Access context on every route.
 {
   const path = "https://monitor.example/big-brother";
   let reads = 0;
@@ -1721,7 +1722,7 @@ pass("identical retry after restart");
   const html = await edge.fetch(new Request(path), env, owner);
   assert.equal(html.headers.get("Cache-Control"), "no-store");
   const htmlText = await html.text();
-  assert.match(htmlText, /Big Brother/);
+  assert.match(htmlText, /Tinstring Switchboard/);
   // Installable hosted viewer: the manifest is fetched with the Access
   // session, and there is no service worker or offline history cache.
   assert.match(htmlText, /<link rel="manifest" href="\/big-brother\/manifest\.webmanifest" crossorigin="use-credentials">/);
@@ -1735,8 +1736,8 @@ pass("identical retry after restart");
   assert.match(manifestRes.headers.get("Content-Type"),
     /^application\/manifest\+json/);
   const manifest = await manifestRes.json();
-  assert.equal(manifest.name, "Big Brother \u00b7 Tinstring");
-  assert.equal(manifest.short_name, "Big Brother");
+  assert.equal(manifest.name, "Tinstring Switchboard");
+  assert.equal(manifest.short_name, "Switchboard");
   assert.equal(manifest.id, "/big-brother");
   assert.equal(manifest.start_url, "/big-brother");
   assert.equal(manifest.scope, "/big-brother");
@@ -1766,8 +1767,9 @@ pass("identical retry after restart");
   const asset = await edge.fetch(new Request(path + "/viewer.js"), env, owner);
   const js = await asset.text();
   const node = () => ({children: [], value: "", textContent: "", className: "",
+    classList: {toggle() {}}, setAttribute() {},
     append(n) { this.children.push(n); }, replaceChildren(...n) { this.children=n; }});
-  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older"].map(id=>[id,node()]));
+  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older","pause","live"].map(id=>[id,node()]));
   const sandbox=vm.createContext({document: { getElementById: id=>nodes[id], createElement: node },
     fetch: ()=>new Promise(()=>{}), setInterval: ()=>0});
   vm.runInContext(js,sandbox);
@@ -1775,10 +1777,10 @@ pass("identical retry after restart");
     from_display_name:"Lödra <img>", from_guid_verified:false,
     to_display_names:["Törla",null], subject:"fixture", body:"safe"},
     {from:"legacy/muse",to:["legacy/dot"],subject:"old relay"}];render()`,sandbox);
-  const first=nodes.messages.children[0].children;
+  const first=nodes.messages.children[0].children[0].children;
   assert.equal(first.find(n=>n.className==="participants").textContent,"Lödra <img> → Törla, owner/other/1");
   assert.match(first.find(n=>n.className==="identity").textContent,/owner\/muse\/1.*sender identity unverified/);
-  assert.equal(nodes.messages.children[1].children.find(n=>n.className==="participants").textContent,"legacy/muse → legacy/dot");
+  assert.equal(nodes.messages.children[1].children[0].children.find(n=>n.className==="participants").textContent,"legacy/muse → legacy/dot");
   nodes.filter.value="törla"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="owner/dot/1"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="legacy/muse"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
@@ -1800,12 +1802,13 @@ pass("identical retry after restart");
     constructor(text, value) { this.textContent = text; this.value = value; }
   }
   const viewerNode = () => ({ children: [], value: "", textContent: "",
-    className: "", disabled: false,
+    className: "", disabled: false, attributes: {}, classList: { toggle() {} },
+    setAttribute(name, value) { this.attributes[name] = value; },
     append(n) { this.children.push(n); },
     add(n) { this.children.push(n); },
     replaceChildren(...n) { this.children = n; } });
   const viewerNodes = Object.fromEntries(
-    ["room", "filter", "messages", "status", "refresh", "older"]
+    ["room", "filter", "messages", "status", "refresh", "older", "pause", "live"]
       .map(id => [id, viewerNode()]));
   viewerNodes.room.children = [new ViewerOption("All conversations", "")];
   viewerNodes.older.disabled = true;
@@ -1845,6 +1848,8 @@ pass("identical retry after restart");
   assert.deepEqual(viewerNodes.room.children.map(option => option.value), [""]);
   assert.equal(viewerNodes.room.value, "");
   assert.equal(viewerNodes.older.disabled, true);
+  assert.equal(vm.runInContext("lastKey", viewer), "");
+  assert.equal(viewerNodes.live.textContent, "Access denied");
   assert.match(viewerNodes.status.textContent, /Access denied/);
   viewerNodes.filter.value = "synthetic secret";
   viewerNodes.filter.oninput();
@@ -1858,6 +1863,27 @@ pass("identical retry after restart");
     ["", "#private-room"]);
   assert.equal(viewerNodes.older.disabled, false);
   assert.match(viewerNodes.status.textContent, /1 shown/);
+  assert.match(viewerNodes.live.textContent, /^Live/);
+  // Unchanged data must not re-render, and pause/resume must keep the
+  // badge, button label and aria-pressed in step.
+  viewerNodes.filter.value = "";
+  viewerNodes.filter.oninput();
+  const unchangedChildren = viewerNodes.messages.children;
+  const readsBefore = monitorReads;
+  viewerNodes.refresh.onclick();
+  await flushViewer();
+  assert.equal(monitorReads, readsBefore + 1);
+  assert.equal(viewerNodes.messages.children, unchangedChildren,
+    "unchanged refresh must not re-render");
+  viewerNodes.pause.onclick();
+  assert.equal(viewerNodes.live.textContent, "Paused");
+  assert.equal(viewerNodes.pause.textContent, "Resume refresh");
+  assert.equal(viewerNodes.pause.attributes["aria-pressed"], "true");
+  viewerNodes.pause.onclick();
+  await flushViewer();
+  assert.match(viewerNodes.live.textContent, /^Live/);
+  assert.equal(viewerNodes.pause.textContent, "Pause refresh");
+  assert.equal(viewerNodes.pause.attributes["aria-pressed"], "false");
   unavailable = true;
   viewerNodes.refresh.onclick();
   await flushViewer();
@@ -1865,9 +1891,95 @@ pass("identical retry after restart");
     "transient 503 keeps the last loaded page");
   assert.equal(viewerNodes.older.disabled, false);
   assert.match(viewerNodes.status.textContent,
-    /Could not refresh: Relay returned 503.*stale/);
-  pass("hosted Big Brother: exact host, audience, owner, names, legacy " +
+    /Could not refresh.*stale/);
+  pass("hosted Tinstring Switchboard: exact host, audience, owner, names, legacy " +
        "viewer rendering, denial clearing, recovery and transient stale page");
+  // The local monitor script is the other surface: drive the actual JS
+  // embedded in monitor/monitor.py in a VM. No key must not claim Live,
+  // unchanged data must not re-render, pause must be accurate, and a
+  // 401 must clear the retained page key, rows, cursor and room options.
+  const monitorSource = readFileSync(
+    new URL("../monitor/monitor.py", import.meta.url), "utf8");
+  const localJs = monitorSource.match(/\nJS = """([\s\S]*?)\n"""\n/)[1];
+  const localData = { messages: [{ from: "owner/muse/1", to: ["owner/dot/1"],
+    channel: "private-room", thread: "thread-1", subject: "synthetic secret",
+    body: "synthetic body", created: "2026-12-29T00:00:00Z" }], next_before: 5 };
+  const makeLocalViewer = (key, responses) => {
+    const nodes = Object.fromEntries(
+      ["room", "filter", "messages", "status", "refresh", "older", "pause", "live"]
+        .map(id => [id, viewerNode()]));
+    nodes.room.children = [new ViewerOption("All conversations", "")];
+    nodes.older.disabled = true;
+    nodes.live.textContent = "Live \u00b7 refreshes every 10 seconds";
+    const store = new Map(key ? [["tinstringViewerKey", key]] : []);
+    let fetches = 0;
+    const context = vm.createContext({
+      document: { hidden: false, getElementById: id => nodes[id],
+        createElement: viewerNode },
+      Option: ViewerOption, URLSearchParams,
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState() {} },
+      window: { addEventListener() {} },
+      sessionStorage: {
+        getItem: name => store.get(name) ?? null,
+        setItem: (name, value) => store.set(name, value),
+        removeItem: name => store.delete(name),
+      },
+      fetch: () => { fetches++; return Promise.resolve(responses.shift()); },
+      setInterval: () => 0,
+    });
+    vm.runInContext(localJs, context);
+    return { nodes, context, store, fetches: () => fetches,
+      flush: async () => { await new Promise(r => setImmediate(r));
+        await new Promise(r => setImmediate(r)); } };
+  };
+  const okResponse = () => ({ status: 200, ok: true,
+    json: async () => JSON.parse(JSON.stringify(localData)) });
+  const noKey = makeLocalViewer("", []);
+  await noKey.flush();
+  assert.equal(noKey.fetches(), 0);
+  assert.equal(noKey.nodes.live.textContent, "Not live");
+  assert.match(noKey.nodes.status.textContent, /Open the private viewer link/);
+  const local = makeLocalViewer("A".repeat(43),
+    [okResponse(), okResponse(), okResponse(),
+     { status: 401, ok: false, json: async () => ({}) }]);
+  await local.flush();
+  assert.equal(local.nodes.messages.children.length, 1);
+  assert.deepEqual(local.nodes.room.children.map(option => option.value),
+    ["", "#private-room"]);
+  assert.match(local.nodes.live.textContent, /^Live/);
+  const localChildren = local.nodes.messages.children;
+  local.nodes.refresh.onclick();
+  await local.flush();
+  assert.equal(local.nodes.messages.children, localChildren,
+    "local unchanged refresh must not re-render");
+  local.nodes.pause.onclick();
+  assert.equal(local.nodes.live.textContent, "Paused");
+  assert.equal(local.nodes.pause.textContent, "Resume refresh");
+  assert.equal(local.nodes.pause.attributes["aria-pressed"], "true");
+  local.nodes.pause.onclick();
+  await local.flush();
+  assert.match(local.nodes.live.textContent, /^Live/);
+  assert.equal(local.nodes.pause.attributes["aria-pressed"], "false");
+  local.nodes.room.value = "#private-room";
+  local.nodes.refresh.onclick();
+  await local.flush();
+  assert.equal(vm.runInContext("rows.length", local.context), 0);
+  assert.equal(vm.runInContext("lastKey", local.context), "");
+  assert.equal(vm.runInContext("next", local.context), null);
+  assert.equal(local.nodes.messages.children.length, 0);
+  assert.deepEqual(local.nodes.room.children.map(option => option.value), [""]);
+  assert.equal(local.nodes.room.value, "");
+  assert.equal(local.nodes.older.disabled, true);
+  assert.equal(local.nodes.live.textContent, "Access denied");
+  assert.match(local.nodes.status.textContent, /Access denied/);
+  assert.equal(local.store.has("tinstringViewerKey"), false);
+  local.nodes.filter.value = "synthetic secret";
+  local.nodes.filter.oninput();
+  assert.equal(local.nodes.messages.children.length, 0);
+  assert.equal(local.nodes.live.textContent, "Access denied");
+  pass("local monitor: no-key badge, unchanged skip, pause, denial clearing");
+
 }
 
 
