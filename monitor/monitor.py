@@ -141,6 +141,7 @@ function render() {
   const status = byId('status');
   status.classList.toggle('error', stale);
   if (!viewerKey) {
+    byId('live').textContent = accessDenied ? 'Access denied' : 'Not live';
     status.textContent = accessDenied ? 'Access denied. Open the current private viewer link.' :
       'Open the private viewer link printed by Tinstring.';
     return;
@@ -163,7 +164,10 @@ async function load(before = null) {
       {cache: 'no-store', headers: {Authorization: 'Bearer ' + viewerKey}});
     if (res.status === 401 || res.status === 403) {
       viewerKey = ''; accessDenied = true; rows = []; next = null;
+      browsing = false; lastKey = ''; stale = false;
       try { sessionStorage.removeItem('tinstringViewerKey'); } catch (_) {}
+      byId('room').replaceChildren(new Option('All conversations', ''));
+      byId('room').value = '';
       byId('older').disabled = true; render();
       return;
     }
