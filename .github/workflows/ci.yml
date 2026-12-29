@@ -45,6 +45,7 @@ jobs:
       # generated-guid rename, sender_guid) — Python relay parity
       # with tests/worker_harness.mjs.
       - run: .venv/bin/python tests/test_identity.py
+      - run: .venv/bin/python tests/test_pace_adapter.py
       # Optional local MCP client path, separate dependency environment.
       - name: Local stdio MCP synthetic acceptance
         run: |
