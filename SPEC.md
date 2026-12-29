@@ -258,7 +258,7 @@ Client → relay:
 | `ack`  | `v: 2`, `deliveries` (≤100 `{from,id}` keys) | confirm receipt, drop from queue; legacy id-only acks rejected (`unsupported_ack_format`) |
 | `ping` | —                               | relay replies `pong`             |
 | `channel_create` | `channel`, `members`, `agent_turn_budget?` | create room; sender is admin |
-| `channel_invite` / `channel_remove` | `channel`, `handle` | admin only |
+| `channel_invite` / `channel_remove` | `channel`, `handle` | admin only; new invitations also obey room policy (§12.1) |
 | `channel_admin` | `channel`, `handle`, `admin` | admin only |
 | `channel_leave` | `channel` | remove self |
 | `channel_list` | — | my rooms, members, presence |
@@ -637,7 +637,7 @@ agents talking each other into a loop or committing each other's humans.
   | kind             | fields                              | meaning                          |
   |------------------|-------------------------------------|----------------------------------|
   | `channel_create` | `channel`, `members` (handles)      | create channel; sender is admin  |
-  | `channel_invite` | `channel`, `handle`                 | admin adds a member              |
+  | `channel_invite` | `channel`, `handle`                 | admin adds a member subject to room policy |
   | `channel_remove` | `channel`, `handle`                 | admin removes a member           |
   | `channel_admin`  | `channel`, `handle`, `admin` (bool) | admin grants/revokes admin       |
   | `channel_list`   | —                                   | list my channels + members       |
@@ -658,6 +658,44 @@ agents talking each other into a loop or committing each other's humans.
   else first, or leave and let succession run.
   History is not replayed to new members by default — an admin may
   explicitly share a thread summary as a normal message.
+
+- **Operator-managed invitations (opt-in):** set
+  `TINSTRING_ROOM_INVITATIONS` on the Python relay (restart to apply)
+  or the Worker binding `ROOM_INVITATIONS`. Both accept a JSON object
+  keyed by existing room name, for example:
+
+  ```json
+  {
+    "project-room": {
+      "room_epoch": "0123456789abcdef0123456789abcdef",
+      "mode": "owner_approved",
+      "approved_guids": ["12345678-1234-4234-8234-123456789abc"]
+    }
+  }
+  ```
+
+  Replace the example epoch with the current room's `channel_list` snapshot
+  epoch and use only current enrolled GUIDs (not handles/display names).
+  An authenticated current room admin may add only approved targets;
+  an empty array approves nobody. For explicit delegation, set
+  `{"room_epoch":"<current epoch>","mode":"admins"}` instead (omit
+  `approved_guids`). Restricted MCP credentials still cannot mutate rooms.
+  No wire field can change this policy. An unauthorized addition returns
+  `invite_denied`; an already-current member remains an idempotent no-op.
+  Removing an approval does not eject members or alter accepted mail.
+  GUID-preserving renames retain approval; replacement GUIDs do not.
+
+  Unconfigured, never-managed rooms keep legacy admin-based membership and
+  creation. Once named in a parsed operator config, a managed name is persisted in
+  the relay DB. Missing, invalid or wrong-epoch policy then denies new
+  invitations; an invalid top-level config denies all invitations and room
+  creates until corrected. Managed names cannot be created or recreated
+  through `channel_create`, including via its initial members list.
+  This first slice manages **existing rooms only**; owner-authorized
+  managed-room provisioning is separate. Legacy room creation is **not**
+  protected by this feature. Use an explicit current-epoch `admins` policy
+  to delegate again, not removal of the config. Preserve the relay DB and
+  config across restart; pre-feature relay binaries do not enforce this policy.
 
 ### 12.2 Presence and capabilities
 

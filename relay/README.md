@@ -73,6 +73,11 @@ m2m) are still honoured when the `TINSTRING_*` equivalent is unset;
 with no `TINSTRING_DB`/`M2M_DB` set, a lone legacy `./m2m-relay.db`
 is still used instead of starting an empty `./tinstring-relay.db`.
 
+Set operator-only `TINSTRING_ROOM_INVITATIONS` to opt existing rooms into
+GUID- and epoch-pinned invitations, or explicitly delegate invitations to
+room admins. Restart to apply. See [policy and configuration](../SPEC.md#121-channel-membership).
+Never-managed rooms retain legacy membership behavior.
+
 ## Deploy
 
 **TLS is mandatory in public.** Tokens and message bodies must not cross

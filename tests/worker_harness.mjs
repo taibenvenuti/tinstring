@@ -2790,4 +2790,133 @@ pass("identical retry after restart");
 }
 
 
+// Operator-only room invitations at the native websocket mutation boundary.
+{
+  const a = "invite/admin", b = "invite/member", c = "invite/outsider",
+    d = "invite/restricted", renamed = "invite/renamed", room = "managed";
+  const entries = Object.fromEntries([a,b,c,d].map(h => [h, {
+    token_sha256: sha256(h), identity_type: "agent", guid: crypto.randomUUID(),
+  }]));
+  entries[d].mcp_outbound = null;
+  const oldGuid = entries[c].guid;
+  const env = {...makeEnv(), PARTICIPANTS: JSON.stringify(entries)};
+  const db = new DatabaseSync(":memory:");
+  let ctx, relay, sockets;
+  async function restart(handles = [a,b,c,d]) {
+    ctx = mockCtx(db); relay = new TinstringRelay(ctx, env);
+    sockets = {};
+    for (const h of handles) sockets[h] = (await connect(relay, ctx, h,
+      h === renamed ? c : h)).ws;
+  }
+  async function req(h, kind, expected = "channel_ok", extra = {}) {
+    await relay.webSocketMessage(sockets[h], JSON.stringify({kind, channel: room, ...extra}));
+    return sockets[h].take(expected);
+  }
+  async function invite(h, target, code = null, extra = {}) {
+    const result = await req(h, "channel_invite", code ? "error" : "channel_ok",
+      {handle: target, ...extra});
+    if (code) assert.equal(result.code, code);
+    return result;
+  }
+  function configure(policy) {
+    if (policy === undefined) delete env.ROOM_INVITATIONS;
+    else env.ROOM_INVITATIONS = typeof policy === "string" ? policy : JSON.stringify(policy);
+  }
+  function memberRows() {
+    return db.prepare("SELECT * FROM channel_members WHERE channel=? ORDER BY handle").all(room);
+  }
+  await restart();
+  await req(a,"channel_create","channel_ok",{members:[b,d]});
+  await req(a,"channel_create","channel_ok",{channel:"legacy",members:[b]});
+  const epoch = relay.roomEpoch(room);
+  const owner = (guids = [], room_epoch = epoch) =>
+    ({[room]: {mode:"owner_approved",room_epoch,approved_guids:guids}});
+  assert.equal((await send(relay,sockets[c],message(c,a,"outside",{channel:room}))).code,
+    "not_member");
+  await send(relay,sockets[a],message(a,b,"before",{channel:room}));
+  sockets[b].take("message");
+
+  configure(owner()); await restart();
+  const before = memberRows(), deliveries = db.prepare("SELECT * FROM deliveries").all();
+  await invite(c,c,"not_member"); await invite(b,c,"not_admin");
+  await invite(a,c,"invite_denied",{mode:"admins",approved_guids:[oldGuid]});
+  assert.deepEqual(memberRows(),before);
+  assert.deepEqual(db.prepare("SELECT * FROM deliveries").all(),deliveries);
+  assert.deepEqual((await req(c,"channel_list","channel_list")).channels,[]);
+  await req(a,"channel_admin","channel_ok",{handle:b,admin:true});
+  await req(a,"channel_admin","channel_ok",{handle:d,admin:true});
+  await invite(b,c,"invite_denied");
+  await invite(d,c,"mcp_scope_denied");
+  await invite(a,c,null,{channel:"legacy"});
+
+  configure(owner([oldGuid])); // changed operator binding, no restart required in harness
+  await invite(b,c);
+  assert((await invite(a,c)).already_member);
+  assert(!sockets[c].has("message"));
+  assert.equal(db.prepare("SELECT count(*) n FROM deliveries WHERE recipient=?").get(c).n,0);
+  await send(relay,sockets[a],message(a,c,"after",{channel:room}));
+  assert.equal(sockets[c].take("message").message.subject,"after");
+
+  configure(owner()); await restart();
+  assert(sockets[c].has("message"));
+  assert((await req(c,"channel_list","channel_list")).channels.some(ch=>ch.channel===room));
+  await req(a,"channel_remove","channel_ok",{handle:c});
+  await invite(a,c,"invite_denied");
+
+  entries[renamed] = entries[c]; delete entries[c];
+  env.PARTICIPANTS = JSON.stringify(entries);
+  configure(owner([oldGuid]));
+  await restart([a,b,renamed,d]);
+  await invite(a,renamed);
+  await req(a,"channel_remove","channel_ok",{handle:renamed});
+  entries[renamed].guid = crypto.randomUUID();
+  env.PARTICIPANTS = JSON.stringify(entries);
+  await invite(a,renamed,"invite_denied");
+
+  const currentGuid = entries[renamed].guid;
+  configure(owner([currentGuid]));
+  await invite(a,renamed);
+  await req(a,"channel_remove","channel_ok",{handle:renamed});
+  for (const bad of [undefined, "{", {[room]:null}, owner([currentGuid],"0".repeat(32)),
+    owner([currentGuid,currentGuid.toUpperCase()]), owner([currentGuid,oldGuid+"\n"]),
+    owner([currentGuid,null]),
+    {[room]:{mode:"admins"}}, {[room]:{mode:"admins",room_epoch:epoch,extra:true}}]) {
+    configure(bad);
+    await restart([a,b,renamed,d]);
+    await invite(a,renamed,"invite_denied");
+  }
+
+  configure({[room]:{mode:"admins",room_epoch:epoch}});
+  await invite(d,renamed,"mcp_scope_denied");
+  await invite(b,renamed);
+  entries[b].guid = crypto.randomUUID();
+  env.PARTICIPANTS = JSON.stringify(entries);
+  await req(a,"channel_remove","channel_ok",{handle:renamed});
+  await invite(b,renamed,"invite_denied");
+  for (const h of [d,b]) await req(a,"channel_remove","channel_ok",{handle:h});
+  await req(a,"channel_leave");
+  assert.equal((await req(a,"channel_create","error",{members:[renamed]})).code,"invite_denied");
+  assert(!relay.channelExists(room));
+  configure(undefined); await restart([a,b,renamed,d]);
+  assert.equal((await req(a,"channel_create","error",{members:[renamed]})).code,"invite_denied");
+  await req(a,"channel_create","channel_ok",{channel:"new-legacy",members:[renamed]});
+  configure({reserved:{mode:"owner_approved",room_epoch:epoch,approved_guids:[]}});
+  await restart([a,b,renamed,d]); // no invitation attempt before removing config
+  configure(undefined); await restart([a,b,renamed,d]);
+  assert.equal((await req(a,"channel_create","error",{channel:"reserved",members:[renamed]})).code,"invite_denied");
+  await req(a,"channel_create","channel_ok",{channel:"unrelated"});
+  configure('{"legacy":NaN}');
+  assert.equal((await req(a,"channel_create","error",{channel:"invalid-global"})).code,"invite_denied");
+  // Model an offline recreation by predecessor code: fresh epoch, no old grant.
+  db.prepare("INSERT INTO channels VALUES (?,?,?,?)").run(room,a,Date.now(),1001);
+  db.prepare("INSERT INTO channel_members VALUES (?,?,?,?)").run(room,a,"admin",Date.now());
+  const currentEpoch = relay.roomEpoch(room);
+  assert.notEqual(currentEpoch,epoch);
+  configure({[room]:{mode:"admins",room_epoch:epoch}});
+  await invite(a,renamed,"invite_denied");
+  configure(owner([currentGuid],currentEpoch));
+  await invite(a,renamed);
+  pass("room invitations: legacy, owner-approved, GUID/epoch, malformed, sticky, delegated");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

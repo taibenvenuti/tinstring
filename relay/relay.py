@@ -449,6 +449,7 @@ CREATE TABLE IF NOT EXISTS acceptance_rooms (
     seq INTEGER PRIMARY KEY REFERENCES messages(seq),
     epoch TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS managed_room_invites (channel TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS channels (
     name TEXT PRIMARY KEY,
     created_by TEXT NOT NULL,
@@ -1503,6 +1504,7 @@ class Relay:
     def __init__(self, participants: Participants, store: Store):
         self.participants = participants
         self.store = store
+        self.invite_policies = self._load_invite_policies()
         self.online = {}        # handle -> {websocket: token_sha256}
         self.meta = {}          # handle -> {capabilities, display_name}
         self.send_locks = {}    # id(ws) -> asyncio.Lock
@@ -1519,6 +1521,56 @@ class Relay:
         blocked, _migrated = self.sync_identity()
         for handle in blocked:  # tombstone-blocked re-enrolment
             self.store.deprovision(handle)
+
+    def _load_invite_policies(self):
+        raw = env_get("ROOM_INVITATIONS")
+        def reject_constant(value):
+            raise ValueError("invalid JSON constant")
+        try:
+            policies = {} if raw is None else json.loads(raw, parse_constant=reject_constant)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(policies, dict):
+            return None
+        # Remember every configured room name, including malformed entries.
+        # Removing the config or recreating a room must not unmanage it.
+        with self.store.db:
+            self.store.db.executemany(
+                "INSERT OR IGNORE INTO managed_room_invites VALUES (?)",
+                [(name,) for name in policies if CHANNEL_RE.fullmatch(name)])
+        if any(not CHANNEL_RE.fullmatch(name) for name in policies):
+            return None
+        return policies
+
+    def _invite_allowed(self, name, target=None, actor_current=False):
+        policies = self.invite_policies
+        if policies is None:
+            return False
+        if name not in policies:
+            return self.store.db.execute(
+                "SELECT 1 FROM managed_room_invites WHERE channel=?", (name,)
+            ).fetchone() is None
+        # Managed names cannot be created via the legacy channel_create path.
+        # Provisioning a new managed incarnation needs separate owner authority.
+        if (target is None or not actor_current or
+                getattr(self.participants, "reload_failed", False)):
+            return False
+        policy = policies[name]
+        epoch = self.store.room_epoch(name)
+        if not isinstance(policy, dict) or not epoch or policy.get("room_epoch") != epoch:
+            return False
+        fields = {"mode", "room_epoch"}
+        if policy.get("mode") == "admins":
+            return set(policy) == fields
+        if policy.get("mode") != "owner_approved" or set(policy) != fields | {"approved_guids"}:
+            return False
+        approved = policy["approved_guids"]
+        if not isinstance(approved, list):
+            return False
+        guids = [normalize_guid(g) if isinstance(g, str) and GUID_RE.fullmatch(g)
+                 else None for g in approved]
+        return (None not in guids and len(guids) == len(set(guids))
+                and self.participants.current[target].get("guid") in guids)
 
     # -- helpers ----------------------------------------------------------
     def identity_type(self, handle):
@@ -2817,14 +2869,16 @@ class Relay:
             self._reload_sync()
             if not self._credential_ok(handle, ws) or self._restricted_mcp(handle):
                 raise Reject("mcp_scope_denied", "restricted credential cannot mutate rooms")
-            reply, events = self._channel_op_locked(handle, kind, frame)
+            guid = self.participants.current[handle].get("guid")
+            actor_current = bool(guid and self.session_identity.get(ws, (None,))[0] == guid)
+            reply, events = self._channel_op_locked(handle, kind, frame, actor_current)
         await self.send_json(ws, reply,
                              guard=self._send_guard(handle, ws))
         for channel, event, target, targets, extra in events:
             await self.channel_event(channel, event, target, handle, targets,
                                      **extra)
 
-    def _channel_op_locked(self, handle, kind, frame):
+    def _channel_op_locked(self, handle, kind, frame, actor_current):
         """Mutate under lock; return (reply_frame, [(event...)]) to send."""
         store, known = self.store, self.participants.current
         ok = lambda **kw: {"kind": "channel_ok", "action": kind, **kw}
@@ -2839,6 +2893,8 @@ class Relay:
             budget = parse_budget(frame.get("agent_turn_budget", "unlimited"))
             unknown = [h for h in members if h not in known]
             added = [h for h in members if h in known]
+            if not self._invite_allowed(name):
+                raise Reject("invite_denied", "room invitation policy denies creation")
             store.create_channel(name, handle, added, budget)
             reply = ok(channel=name,
                        members=[handle] + [h for h in added if h != handle],
@@ -2880,6 +2936,8 @@ class Relay:
             if store.member(name, target) is not None:
                 return ok(channel=name, handle=target,
                           already_member=True), []
+            if not self._invite_allowed(name, target, actor_current):
+                raise Reject("invite_denied", "room invitation policy denies addition")
             store.add_member(name, target)
             return (ok(channel=name, handle=target),
                     [(name, "invited", target, co + [target], {})])

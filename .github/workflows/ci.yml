@@ -32,6 +32,7 @@ jobs:
       - run: .venv/bin/python tests/test_e2e.py
       - run: .venv/bin/python tests/test_contract.py
       - run: .venv/bin/python tests/test_round2.py
+      - run: .venv/bin/python tests/test_room_invitations.py
       # Deterministic local handoff and crash recovery, not a live agent test.
       - run: .venv/bin/python tests/test_offline_handoff.py
       - run: .venv/bin/python tests/test_client.py
