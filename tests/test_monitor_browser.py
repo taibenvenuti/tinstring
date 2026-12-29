@@ -150,7 +150,7 @@ def browser_checker():
             request(prefix + '/url', 'POST', {'url': url})
             eventually(lambda: js(subjects), lambda value: value == EXPECTED)
             assert js("return document.querySelector('h1').textContent") == 'Big Brother'
-            assert js("return document.querySelector('#status').textContent").startswith('3 shown / 3')
+            assert js("return document.querySelector('#status').textContent").startswith('3 shown of 3')
             assert js("return location.hash") == ''
             assert js("return document.querySelector('#older').disabled") is True
             # Refreshes reuse only the tab-local key, never the URL fragment.

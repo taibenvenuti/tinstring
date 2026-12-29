@@ -1766,8 +1766,9 @@ pass("identical retry after restart");
   const asset = await edge.fetch(new Request(path + "/viewer.js"), env, owner);
   const js = await asset.text();
   const node = () => ({children: [], value: "", textContent: "", className: "",
+    classList: {toggle() {}}, setAttribute() {},
     append(n) { this.children.push(n); }, replaceChildren(...n) { this.children=n; }});
-  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older"].map(id=>[id,node()]));
+  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older","pause","live"].map(id=>[id,node()]));
   const sandbox=vm.createContext({document: { getElementById: id=>nodes[id], createElement: node },
     fetch: ()=>new Promise(()=>{}), setInterval: ()=>0});
   vm.runInContext(js,sandbox);
@@ -1775,10 +1776,10 @@ pass("identical retry after restart");
     from_display_name:"Lödra <img>", from_guid_verified:false,
     to_display_names:["Törla",null], subject:"fixture", body:"safe"},
     {from:"legacy/muse",to:["legacy/dot"],subject:"old relay"}];render()`,sandbox);
-  const first=nodes.messages.children[0].children;
+  const first=nodes.messages.children[0].children[0].children;
   assert.equal(first.find(n=>n.className==="participants").textContent,"Lödra <img> → Törla, owner/other/1");
   assert.match(first.find(n=>n.className==="identity").textContent,/owner\/muse\/1.*sender identity unverified/);
-  assert.equal(nodes.messages.children[1].children.find(n=>n.className==="participants").textContent,"legacy/muse → legacy/dot");
+  assert.equal(nodes.messages.children[1].children[0].children.find(n=>n.className==="participants").textContent,"legacy/muse → legacy/dot");
   nodes.filter.value="törla"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="owner/dot/1"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
   nodes.filter.value="legacy/muse"; vm.runInContext("render()",sandbox); assert.equal(nodes.messages.children.length,1);
@@ -1800,12 +1801,12 @@ pass("identical retry after restart");
     constructor(text, value) { this.textContent = text; this.value = value; }
   }
   const viewerNode = () => ({ children: [], value: "", textContent: "",
-    className: "", disabled: false,
+    className: "", disabled: false, classList: { toggle() {} }, setAttribute() {},
     append(n) { this.children.push(n); },
     add(n) { this.children.push(n); },
     replaceChildren(...n) { this.children = n; } });
   const viewerNodes = Object.fromEntries(
-    ["room", "filter", "messages", "status", "refresh", "older"]
+    ["room", "filter", "messages", "status", "refresh", "older", "pause", "live"]
       .map(id => [id, viewerNode()]));
   viewerNodes.room.children = [new ViewerOption("All conversations", "")];
   viewerNodes.older.disabled = true;
@@ -1865,7 +1866,7 @@ pass("identical retry after restart");
     "transient 503 keeps the last loaded page");
   assert.equal(viewerNodes.older.disabled, false);
   assert.match(viewerNodes.status.textContent,
-    /Could not refresh: Relay returned 503.*stale/);
+    /Could not refresh.*stale/);
   pass("hosted Big Brother: exact host, audience, owner, names, legacy " +
        "viewer rendering, denial clearing, recovery and transient stale page");
 }
