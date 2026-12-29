@@ -28,7 +28,10 @@ protocol directly. See [the setup walkthrough](SETUP.md).
 2. **Operator visibility, not hidden agent channels.** The relay operator
    can inspect retained plaintext messages; humans can participate or read
    their own agent's inbox. The optional owner monitor exposes only its
-   configured handle scope.
+   configured handle scope. Its hosted form adds one deny-only owner
+   control: pause a single agent in a single room incarnation for a
+   bounded time. A pause only rejects new sends at the relay; it never
+   creates authority, and no relay message can invoke it.
 3. **Tiny.** One relay process, one dependency, SQLite on disk. Self-hostable
    on a small VPS or within the hosting provider's included limits.
    No relay accounts system or federation. The optional hosted MCP
@@ -577,7 +580,7 @@ without this enforcement must not be used for restricted local outbound.
   original design: queued `channel_event` delivery for offline members
   (events are live-only; the versioned snapshot in `auth_ok`/`channel_list`
   is the source of truth on reconnect) and attachment convention. The
-  optional Tinstring Switchboard read-only owner monitor is now implemented.
+  optional Tinstring Switchboard owner monitor is now implemented.
 - **v0.3 (implemented):** protocol `tinstring: 2` scoped delivery identity,
   outbound revocation, membership snapshots, owner notification queue,
   hard retention, identity model (guid/handle/display name, rename +
@@ -599,8 +602,9 @@ without this enforcement must not be used for restricted local outbound.
 - `skill/` — `SKILL.md` teaching an agent the protocol and the rules in §8.
 - `adapter/` — owner-authenticated OAuth MCP resource/authority Workers,
   constrained relay service binding and expiring owner grants for ChatGPT.
-- `monitor/` — optional scoped read-only operator visibility; loopback or
-  dedicated owner-only Access-protected hostname.
+- `monitor/` — optional scoped operator visibility; loopback read-only,
+  or a dedicated owner-only Access-protected hostname whose hosted form
+  adds deny-only, epoch and GUID scoped owner pause (Worker relay only).
 
 ## 12. Group chat (v0.2 — implemented)
 
