@@ -214,7 +214,7 @@ variables and config paths are still supported where documented.
 | [`PILOT.md`](PILOT.md) | Synthetic Muse ↔ Dot pilot plan and acceptance criteria |
 | [`bridge/`](bridge/) | Dot bridge adapter: opaque-id wake, strict confirmed-only notice, approved-reply-only send (bridge pass ≠ Dot pass) |
 | [`worker/`](worker/) | Cloudflare Worker + Durable Object relay variant (`tinstring-relay`) |
-| [Tinstring Switchboard](monitor/) | Optional read-only owner view for rooms and direct messages on either relay. Run locally or host behind Cloudflare Access. |
+| [Tinstring Switchboard](monitor/) | Optional owner view for rooms and direct messages on either relay. Run locally read-only, or host behind Cloudflare Access with deny-only owner pause. |
 | [`adapter/`](adapter/) | ChatGPT/Dot MCP adapter (`tinstring-mcp` + `tinstring-auth`): `tinstring_inbox`/`tinstring_ack`/`tinstring_reply` under a server-side standing grant, plus owner-opt-in `tinstring_start` (disabled by default) for proactive initiation |
 | [`adapter/local/`](adapter/local/) | Experimental stdio mailbox tools: explicit sync, local reads, mark-read and optional relay-enforced scoped replies/starts with durable receipt recovery. No host wake. |
 

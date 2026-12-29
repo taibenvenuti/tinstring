@@ -77,6 +77,7 @@ const DAY_MS = 86_400_000;
 const BUDGET_AUDIT_MS = 30 * DAY_MS;
 const BUDGET_AUDIT_MAX = 64;
 const BUDGET_AUDIT_PAGE = 25;
+const OWNER_PAUSE_AUDIT_MS = 30 * DAY_MS;
 const MAX_TO = 50;
 const MAX_ACK_IDS = 100;
 
@@ -632,6 +633,33 @@ export class TinstringRelay extends DurableObjectBase {
         key TEXT PRIMARY KEY,
         value INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS owner_pauses (
+        channel TEXT NOT NULL,
+        epoch TEXT NOT NULL,
+        target_guid TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (channel, epoch, target_guid)
+      );
+      CREATE TABLE IF NOT EXISTS owner_pause_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        action TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        epoch TEXT NOT NULL,
+        target_guid TEXT NOT NULL,
+        duration_seconds INTEGER,
+        actor TEXT NOT NULL,
+        result TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_owner_pause_audit_age
+        ON owner_pause_audit (created_at);
+      CREATE TABLE IF NOT EXISTS owner_pause_action_keys (
+        idempotency_key TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS rate_buckets (
         handle TEXT PRIMARY KEY,
         tokens REAL NOT NULL,
@@ -653,6 +681,11 @@ export class TinstringRelay extends DurableObjectBase {
       CREATE INDEX IF NOT EXISTS idx_deliveries_recipient
         ON deliveries (recipient, acked_at);
     `);
+    // Minimal non-private tombstones for owner pause action keys, so a
+    // stale key replayed after its audit row is pruned is rejected
+    // instead of silently reapplying. Backfills pre-existing audit rows.
+    this.sql.exec(`INSERT OR IGNORE INTO owner_pause_action_keys
+      SELECT idempotency_key, created_at FROM owner_pause_audit`);
   }
 
   initSchema() {
@@ -1467,6 +1500,215 @@ export class TinstringRelay extends DurableObjectBase {
     }];
   }
 
+
+  // Owner pause is deny-only steering for the hosted viewer: one agent,
+  // one room incarnation, a bounded expiry. It can only reject that
+  // agent's new sends in that room; it never widens a grant, queues a
+  // rejected send, or touches inbox, acknowledgements or receipts.
+  // These RPCs are reachable only through the account-private Durable
+  // Object binding after the edge has verified the Access owner; no
+  // participant frame, relay message or agent key can call them.
+  // Current monitor scope for one room incarnation: the room still
+  // exists at the pinned epoch and still contains a monitored handle.
+  // Rechecked on list, unpause and idempotent replay, not only when a
+  // pause is created, so narrowing the monitored handles immediately
+  // hides and protects pauses in rooms that left the scope. Such a
+  // pause still enforces until its own expiry.
+  ownerPauseInScope(handles, channel, epoch) {
+    return this.channelExists(channel) &&
+      this.roomEpoch(channel) === epoch &&
+      this.channelMembers(channel).some(m => handles.includes(m.handle));
+  }
+
+  ownerPauseState() {
+    const handles = this.monitorHandles();
+    if (!handles) return [404, { error: "not_found" }];
+    const now = Date.now();
+    this.sql.exec("DELETE FROM owner_pauses WHERE expires_at<=?", now);
+    const participants = this.participants();
+    const byGuid = new Map([...participants.entries()]
+      .map(([handle, entry]) => [entry.guid, { handle, entry }]));
+    const pauses = this.sql.exec(
+      `SELECT channel, epoch, target_guid, actor, started_at, expires_at
+       FROM owner_pauses ORDER BY expires_at, channel`).toArray()
+      .filter(row => this.ownerPauseInScope(handles, row.channel, row.epoch))
+      .map(row => ({ ...row,
+        target_handle: byGuid.get(row.target_guid)?.handle ?? null,
+        target_display_name:
+          byGuid.get(row.target_guid)?.entry.display_name ?? null }));
+    const targets = [];
+    const channels = this.sql.exec(
+      "SELECT channel FROM channels ORDER BY channel LIMIT 100").toArray();
+    for (const { channel } of channels) {
+      const members = this.channelMembers(channel);
+      if (!members.some(m => handles.includes(m.handle))) continue;
+      const agents = members.flatMap(m => {
+        const entry = participants.get(m.handle);
+        return entry?.identity_type === "agent" && entry.guid
+          ? [{ guid: entry.guid, handle: m.handle,
+               display_name: entry.display_name ?? null }] : [];
+      });
+      if (agents.length) {
+        targets.push({ channel, epoch: this.roomEpoch(channel), agents });
+      }
+    }
+    return [200, { pauses, targets }];
+  }
+
+  ownerPauseAction(actor, action) {
+    const handles = this.monitorHandles();
+    if (!handles) return [404, { error: "not_found" }];
+    const invalid = error => [400, { error }];
+    if (typeof actor !== "string" || !actor || actor.length > 254 ||
+        /[\u0000-\u001f\u007f]/.test(actor) || !isObject(action)) {
+      return invalid("invalid_owner_action");
+    }
+    const allowed = ["action", "channel", "epoch", "target_guid",
+                     "duration_seconds", "idempotency_key"];
+    if (Object.keys(action).some(k => !allowed.includes(k)) ||
+        !["pause", "unpause"].includes(action.action) ||
+        typeof action.channel !== "string" ||
+        !CHANNEL_RE.test(action.channel) ||
+        typeof action.epoch !== "string" ||
+        !/^[a-f0-9]{32}$/.test(action.epoch) ||
+        !normalizeGuid(action.target_guid) ||
+        typeof action.idempotency_key !== "string" ||
+        !/^[A-Za-z0-9_-]{16,128}$/.test(action.idempotency_key)) {
+      return invalid("invalid_owner_action");
+    }
+    const targetGuid = normalizeGuid(action.target_guid);
+    let duration = null;
+    if (action.action === "pause") {
+      duration = action.duration_seconds ?? 3600;
+      if (!Number.isInteger(duration) || duration < 60 || duration > 86400) {
+        return invalid("invalid_duration");
+      }
+    } else if (action.duration_seconds !== undefined) {
+      return invalid("invalid_owner_action");
+    }
+    const inScope = this.ownerPauseInScope(
+      handles, action.channel, action.epoch);
+    const prior = this.sql.exec(
+      "SELECT * FROM owner_pause_audit WHERE idempotency_key=?",
+      action.idempotency_key).toArray()[0];
+    if (prior) {
+      // A prior receipt is private room metadata: never return it once
+      // the room has left the current monitor scope.
+      if (!inScope) return [403, { error: "monitor_scope_denied" }];
+      const same = prior.action === action.action &&
+        prior.channel === action.channel && prior.epoch === action.epoch &&
+        prior.target_guid === targetGuid &&
+        prior.duration_seconds === duration && prior.actor === actor;
+      return same
+        ? [200, { ...JSON.parse(prior.result), idempotent_replay: true }]
+        : [409, { error: "idempotency_conflict" }];
+    }
+    const tombstone = this.sql.exec(
+      "SELECT 1 AS x FROM owner_pause_action_keys WHERE idempotency_key=?",
+      action.idempotency_key).toArray().length > 0;
+    if (tombstone) {
+      // The audit row aged out of its retention window. The key alone
+      // is retained, without actor, room or GUID, so this stale replay
+      // is rejected instead of resurrecting the original action. A
+      // genuinely new action uses a fresh key.
+      return inScope
+        ? [409, { error: "idempotency_key_expired" }]
+        : [403, { error: "monitor_scope_denied" }];
+    }
+    if (action.action === "unpause" && !inScope) {
+      return [403, { error: "monitor_scope_denied" }];
+    }
+    if (action.action === "pause") {
+      if (!this.channelExists(action.channel)) {
+        return [404, { error: "unknown_channel" }];
+      }
+      if (this.roomEpoch(action.channel) !== action.epoch) {
+        return [409, { error: "room_epoch_mismatch" }];
+      }
+      const members = this.channelMembers(action.channel);
+      if (!members.some(m => handles.includes(m.handle))) {
+        return [403, { error: "monitor_scope_denied" }];
+      }
+      const target = [...this.participants().entries()]
+        .find(([, entry]) => entry.guid === targetGuid);
+      if (!target || target[1].identity_type !== "agent" ||
+          !members.some(m => m.handle === target[0])) {
+        return invalid("invalid_target");
+      }
+    }
+    const now = Date.now();
+    const outcome = this.inTransaction(() => {
+      // Re-check idempotency inside the transaction so a retry can
+      // never double-apply or flip state.
+      const raced = this.sql.exec(
+        "SELECT * FROM owner_pause_audit WHERE idempotency_key=?",
+        action.idempotency_key).toArray()[0];
+      if (raced) {
+        const same = raced.action === action.action &&
+          raced.channel === action.channel && raced.epoch === action.epoch &&
+          raced.target_guid === targetGuid &&
+          raced.duration_seconds === duration && raced.actor === actor;
+        return same
+          ? [200, { ...JSON.parse(raced.result), idempotent_replay: true }]
+          : [409, { error: "idempotency_conflict" }];
+      }
+      this.sql.exec("DELETE FROM owner_pauses WHERE expires_at<=?", now);
+      let result;
+      if (action.action === "pause") {
+        const pause = { channel: action.channel, epoch: action.epoch,
+          target_guid: targetGuid, actor, started_at: now,
+          expires_at: now + duration * 1000 };
+        this.sql.exec(
+          `INSERT OR REPLACE INTO owner_pauses
+           (channel, epoch, target_guid, actor, started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          pause.channel, pause.epoch, pause.target_guid, actor,
+          pause.started_at, pause.expires_at);
+        result = { ok: true, action: "pause", pause };
+      } else {
+        const existed = this.sql.exec(
+          `SELECT 1 AS x FROM owner_pauses
+           WHERE channel=? AND epoch=? AND target_guid=?`,
+          action.channel, action.epoch, targetGuid).toArray().length > 0;
+        this.sql.exec(
+          `DELETE FROM owner_pauses
+           WHERE channel=? AND epoch=? AND target_guid=?`,
+          action.channel, action.epoch, targetGuid);
+        result = { ok: true, action: "unpause", removed: existed };
+      }
+      this.sql.exec(
+        `INSERT INTO owner_pause_audit
+         (idempotency_key, action, channel, epoch, target_guid,
+          duration_seconds, actor, result, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        action.idempotency_key, action.action, action.channel,
+        action.epoch, targetGuid, duration, actor,
+        JSON.stringify(result), now);
+      this.sql.exec(
+        `INSERT OR IGNORE INTO owner_pause_action_keys
+         (idempotency_key, created_at) VALUES (?, ?)`,
+        action.idempotency_key, now);
+      return [200, result];
+    });
+    if (outcome[0] === 200) {
+      // Wake at pause expiry or the daily retention prune, whichever
+      // is sooner, so expired rows do not wait for unrelated traffic.
+      const alarm = this.scheduleAlarm();
+      if (typeof this.ctx.waitUntil === "function") {
+        this.ctx.waitUntil(alarm);
+      }
+    }
+    return outcome;
+  }
+
+  activeOwnerPause(channel, epoch, guid) {
+    if (!channel || !epoch || !guid) return null;
+    return this.sql.exec(
+      `SELECT expires_at FROM owner_pauses
+       WHERE channel=? AND epoch=? AND target_guid=? AND expires_at>?`,
+      channel, epoch, guid, Date.now()).toArray()[0] ?? null;
+  }
+
   // -- connection lifecycle -------------------------------------------------
 
   async fetch(request) {
@@ -1519,9 +1761,17 @@ export class TinstringRelay extends DurableObjectBase {
         .toArray().length > 0;
       const audits = this.sql.exec("SELECT 1 AS x FROM budget_audit LIMIT 1")
         .toArray().length > 0;
-      if (stored || audits) {
+      const pauseAudits = this.sql.exec(
+        "SELECT 1 AS x FROM owner_pause_audit LIMIT 1").toArray().length > 0;
+      const pauseExpiry = this.sql.exec(
+        "SELECT MIN(expires_at) AS at FROM owner_pauses").toArray()[0]?.at;
+      if (stored || audits || pauseAudits || pauseExpiry != null) {
         const pruneAt = now + DAY_MS;
         if (next === null || pruneAt < next) next = pruneAt;
+      }
+      if (pauseExpiry != null) {
+        const expiryAt = Math.max(pauseExpiry, now + 1000);
+        if (next === null || expiryAt < next) next = expiryAt;
       }
       const existing = typeof this.ctx.storage.getAlarm === "function"
         ? await this.ctx.storage.getAlarm() : null;
@@ -1899,6 +2149,14 @@ export class TinstringRelay extends DurableObjectBase {
       if (!this.memberRole(channel, handle)) {
         return { error: { code: "not_member", detail: `not a member of channel: ${channel}` } };
       }
+      const ownerPause = this.activeOwnerPause(channel,
+        this.roomEpoch(channel), participants.get(handle)?.guid);
+      if (ownerPause) {
+        return { error: { code: "owner_paused",
+          detail: "the owner paused this agent in this room",
+          extra: { paused_reason: "owner_paused",
+            pause_expires_at: ownerPause.expires_at } } };
+      }
       const closed = this.sql.exec(
         "SELECT 1 AS x FROM closed_threads WHERE channel=? AND thread=?",
         channel, envelope.thread).toArray().length > 0;
@@ -1985,6 +2243,19 @@ export class TinstringRelay extends DurableObjectBase {
       return { error: { code:"mcp_not_enrolled", detail:"atomic acceptance storage required" } };
     const acceptedRoomEpoch = envelope.channel === null ? null : this.roomEpoch(envelope.channel);
     const result = this.inTransaction(() => {
+      // Owner pause is re-checked at the acceptance boundary, in the
+      // same transaction as quota and insert: a send is either fully
+      // accepted before the pause or rejected and never queued. An
+      // identical retry of an accepted message returned its original
+      // receipt above, before this check.
+      const ownerPause = this.activeOwnerPause(envelope.channel,
+        acceptedRoomEpoch, senderGuid);
+      if (ownerPause) {
+        return { error: { code: "owner_paused",
+          detail: "the owner paused this agent in this room",
+          extra: { paused_reason: "owner_paused",
+            pause_expires_at: ownerPause.expires_at } } };
+      }
       if (quota) {
         const count = this.sql.exec("SELECT accepted FROM mcp_daily_acceptance WHERE guid=? AND operation=? AND utc_day=?",quota.guid,quota.op,quota.day).toArray()[0]?.accepted ?? 0;
         if (count>=quota.cap) return { error: { code:"mcp_quota_exhausted", detail:"daily operation limit reached" } };
@@ -2172,6 +2443,9 @@ export class TinstringRelay extends DurableObjectBase {
       const now = Date.now();
       this.sql.exec("DELETE FROM budget_audit WHERE changed_at_ms < ?",
         now - BUDGET_AUDIT_MS);
+      this.sql.exec("DELETE FROM owner_pauses WHERE expires_at <= ?", now);
+      this.sql.exec("DELETE FROM owner_pause_audit WHERE created_at < ?",
+        now - OWNER_PAUSE_AUDIT_MS);
       const pendingDays = envNumber(this.env, "PENDING_TTL_DAYS", 30,
         { min: 0 });
       const expired = this.sql.exec(
@@ -3530,15 +3804,15 @@ const BIG_BROTHER_ICON_512_PNG =
 const BIG_BROTHER_ASSETS = {
   "/big-brother": [
     "text/html",
-    "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\"\ncontent=\"width=device-width, initial-scale=1\"><title>Tinstring Switchboard</title>\n<meta name=\"description\" content=\"Read-only Tinstring relay history for the owner.\">\n<link rel=\"manifest\" href=\"/big-brother/manifest.webmanifest\" crossorigin=\"use-credentials\"><link rel=\"icon\" type=\"image/png\" sizes=\"192x192\" href=\"/big-brother/icon-192.png\"><link rel=\"apple-touch-icon\" href=\"/big-brother/icon-192.png\"><meta name=\"theme-color\" content=\"#0E202A\"><link rel=\"stylesheet\" href=\"/big-brother/style.css\"><script defer src=\"/big-brother/viewer.js\"></script>\n<main><header><div><h1>Tinstring Switchboard</h1>\n<p>Read-only relay history. Viewing a message does not acknowledge it.</p></div>\n<p class=\"live\" id=\"live\">Live \u00b7 refreshes every 10 seconds</p></header>\n<section aria-label=\"Message controls\">\n<label>Conversation <select id=\"room\"><option value=\"\">All conversations</option></select></label>\n<label>Search this page <input id=\"filter\" type=\"search\" placeholder=\"Agent, thread, subject or text\"></label>\n<div class=\"actions\"><button id=\"refresh\" type=\"button\">Latest</button>\n<button id=\"older\" type=\"button\" disabled>Older</button>\n<button id=\"pause\" type=\"button\" aria-pressed=\"false\">Pause refresh</button></div>\n<p id=\"status\" role=\"status\">Loading messages\u2026</p>\n</section><ol id=\"messages\" aria-label=\"Messages\"></ol></main></html>\n"
+    "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\"\ncontent=\"width=device-width, initial-scale=1\"><title>Tinstring Switchboard</title>\n<meta name=\"description\" content=\"Read-only Tinstring relay history for the owner.\">\n<link rel=\"manifest\" href=\"/big-brother/manifest.webmanifest\" crossorigin=\"use-credentials\"><link rel=\"icon\" type=\"image/png\" sizes=\"192x192\" href=\"/big-brother/icon-192.png\"><link rel=\"apple-touch-icon\" href=\"/big-brother/icon-192.png\"><meta name=\"theme-color\" content=\"#0E202A\"><link rel=\"stylesheet\" href=\"/big-brother/style.css\"><script defer src=\"/big-brother/viewer.js\"></script>\n<main><header><div><h1>Tinstring Switchboard</h1>\n<p>Read-only relay history. Viewing a message does not acknowledge it.</p></div>\n<p class=\"live\" id=\"live\">Live \u00b7 refreshes every 10 seconds</p></header>\n<section aria-label=\"Message controls\">\n<label>Conversation <select id=\"room\"><option value=\"\">All conversations</option></select></label>\n<label>Search this page <input id=\"filter\" type=\"search\" placeholder=\"Agent, thread, subject or text\"></label>\n<div class=\"actions\"><button id=\"refresh\" type=\"button\">Latest</button>\n<button id=\"older\" type=\"button\" disabled>Older</button>\n<button id=\"pause\" type=\"button\" aria-pressed=\"false\">Pause refresh</button></div>\n<p id=\"status\" role=\"status\">Loading messages\u2026</p>\n</section><section id=\"owner-pause\" aria-label=\"Owner pause\"><h2>Owner pause</h2><p>Pause one agent in one room. New starts and replies in that room are rejected until expiry or unpause. Acknowledgements, inbox and already accepted messages still work.</p><div class=\"actions\"><label>Room <select id=\"owner-pause-room\"></select></label><label>Agent <select id=\"owner-pause-agent\"></select></label><label>Duration <select id=\"owner-pause-duration\"><option value=\"900\">15 minutes</option><option value=\"3600\" selected>1 hour</option><option value=\"14400\">4 hours</option><option value=\"86400\">24 hours</option></select></label><button id=\"owner-pause-apply\" type=\"button\" disabled>Pause agent</button></div><p id=\"owner-pause-status\" role=\"status\"></p><ul id=\"owner-pause-list\"></ul></section><ol id=\"messages\" aria-label=\"Messages\"></ol></main></html>\n"
   ],
   "/big-brother/style.css": [
     "text/css",
-    ":root{color-scheme:light;--bg:#f4f1ea;--surface:#fffdf8;--ink:#14232c;--muted:#4d5f6a;--line:#d8d2c4;--accent:#0e5a6d;--accent-ink:#fff;--chip:#e3ecec;--warn:#8a4b08;--focus:#b3540a;--control:#5f737d}\n@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e202a;--surface:#162e3a;--ink:#eef4f2;--muted:#b9c9cd;--line:#33505e;--accent:#7fd1c0;--accent-ink:#0e202a;--chip:#1d3d4c;--warn:#f2c078;--focus:#f2c078;--control:#8fb0bc}}\n*{box-sizing:border-box}html{font:1rem/1.55 system-ui,sans-serif}\nbody{margin:0;background:var(--bg);color:var(--ink)}\n::selection{background:var(--accent);color:var(--accent-ink)}\nmain{max-width:58rem;margin:auto;padding:2rem 1.25rem 3rem}\nheader{display:flex;flex-wrap:wrap;gap:1rem;align-items:end;justify-content:space-between;border-bottom:2px solid var(--line);padding-bottom:1.25rem;margin-bottom:1.25rem}\nh1{margin:0;font-size:2rem;line-height:1.1;letter-spacing:-.02em;text-wrap:balance}\nheader p{margin:.4rem 0 0;color:var(--muted);max-width:65ch}\n.live{font-size:.88rem;font-weight:650;color:var(--accent);background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:.35rem .75rem;white-space:nowrap}\nsection{display:grid;grid-template-columns:minmax(12rem,1fr) minmax(16rem,2fr);gap:1rem;align-items:end}\nlabel{display:grid;gap:.35rem;font-weight:650;font-size:.92rem}\ninput,select,button{font:inherit;color:inherit;min-height:2.75rem;border:1px solid var(--control);border-radius:.6rem;background:var(--surface);padding:.55rem .75rem}\ninput,select{width:100%}button{cursor:pointer;font-weight:650}\nbutton:hover:not(:disabled){border-color:var(--accent)}\nbutton:disabled{opacity:.55;cursor:not-allowed}\n#refresh{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}\n:focus-visible{outline:3px solid var(--focus);outline-offset:2px}\n.actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.6rem}\n#status{grid-column:1/-1;margin:0;color:var(--muted);font-size:.92rem}\n#status.error{color:var(--warn);font-weight:650}\nol{list-style:none;padding:0;margin:1.5rem 0 0;display:grid;gap:1rem}\nli{background:var(--surface);border:1px solid var(--line);border-radius:.9rem;padding:1.1rem 1.25rem;box-shadow:0 .35rem 1rem rgb(0 0 0/.06)}\nli.empty{text-align:center;color:var(--muted);padding:2.5rem 1.25rem}\nli.empty strong{display:block;color:var(--ink);font-size:1.1rem;margin-bottom:.35rem}\nli.empty button{margin-top:1rem}\n.subject{margin:0;font-size:1.12rem;line-height:1.3;overflow-wrap:anywhere;text-wrap:balance}\n.participants{font-weight:650;margin-top:.45rem;overflow-wrap:anywhere}\n.identity,.meta{color:var(--muted);font-size:.88rem;overflow-wrap:anywhere}\n.identity{font-family:ui-monospace,monospace;font-size:.82rem;margin-top:.15rem}\n.meta{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-top:.6rem}\n.room{background:var(--chip);border-radius:999px;padding:.12rem .6rem;font-weight:650;color:var(--ink)}\n.body{white-space:pre-wrap;overflow-wrap:anywhere;max-width:72ch;margin:.85rem 0 0;text-wrap:pretty}\n.thread{margin-top:.85rem}\n@media (max-width:42rem){main{padding:1.25rem 1rem 2.5rem}section{grid-template-columns:1fr}.actions button{flex:1}header{align-items:start}}\n@media (prefers-reduced-motion:reduce){*{transition:none!important}}\n"
+    ":root{color-scheme:light;--bg:#f4f1ea;--surface:#fffdf8;--ink:#14232c;--muted:#4d5f6a;--line:#d8d2c4;--accent:#0e5a6d;--accent-ink:#fff;--chip:#e3ecec;--warn:#8a4b08;--focus:#b3540a;--control:#5f737d}\n@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e202a;--surface:#162e3a;--ink:#eef4f2;--muted:#b9c9cd;--line:#33505e;--accent:#7fd1c0;--accent-ink:#0e202a;--chip:#1d3d4c;--warn:#f2c078;--focus:#f2c078;--control:#8fb0bc}}\n*{box-sizing:border-box}html{font:1rem/1.55 system-ui,sans-serif}\nbody{margin:0;background:var(--bg);color:var(--ink)}\n::selection{background:var(--accent);color:var(--accent-ink)}\nmain{max-width:58rem;margin:auto;padding:2rem 1.25rem 3rem}\nheader{display:flex;flex-wrap:wrap;gap:1rem;align-items:end;justify-content:space-between;border-bottom:2px solid var(--line);padding-bottom:1.25rem;margin-bottom:1.25rem}\nh1{margin:0;font-size:2rem;line-height:1.1;letter-spacing:-.02em;text-wrap:balance}\nheader p{margin:.4rem 0 0;color:var(--muted);max-width:65ch}\n.live{font-size:.88rem;font-weight:650;color:var(--accent);background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:.35rem .75rem;white-space:nowrap}\nsection{display:grid;grid-template-columns:minmax(12rem,1fr) minmax(16rem,2fr);gap:1rem;align-items:end}\nlabel{display:grid;gap:.35rem;font-weight:650;font-size:.92rem}\ninput,select,button{font:inherit;color:inherit;min-height:2.75rem;border:1px solid var(--control);border-radius:.6rem;background:var(--surface);padding:.55rem .75rem}\ninput,select{width:100%}button{cursor:pointer;font-weight:650}\nbutton:hover:not(:disabled){border-color:var(--accent)}\nbutton:disabled{opacity:.55;cursor:not-allowed}\n#refresh{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}\n:focus-visible{outline:3px solid var(--focus);outline-offset:2px}\n.actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.6rem}\n#status{grid-column:1/-1;margin:0;color:var(--muted);font-size:.92rem}\n#status.error{color:var(--warn);font-weight:650}\nol{list-style:none;padding:0;margin:1.5rem 0 0;display:grid;gap:1rem}\nli{background:var(--surface);border:1px solid var(--line);border-radius:.9rem;padding:1.1rem 1.25rem;box-shadow:0 .35rem 1rem rgb(0 0 0/.06)}\nli.empty{text-align:center;color:var(--muted);padding:2.5rem 1.25rem}\nli.empty strong{display:block;color:var(--ink);font-size:1.1rem;margin-bottom:.35rem}\nli.empty button{margin-top:1rem}\n.subject{margin:0;font-size:1.12rem;line-height:1.3;overflow-wrap:anywhere;text-wrap:balance}\n.participants{font-weight:650;margin-top:.45rem;overflow-wrap:anywhere}\n.identity,.meta{color:var(--muted);font-size:.88rem;overflow-wrap:anywhere}\n.identity{font-family:ui-monospace,monospace;font-size:.82rem;margin-top:.15rem}\n.meta{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-top:.6rem}\n.room{background:var(--chip);border-radius:999px;padding:.12rem .6rem;font-weight:650;color:var(--ink)}\n.body{white-space:pre-wrap;overflow-wrap:anywhere;max-width:72ch;margin:.85rem 0 0;text-wrap:pretty}\n.thread{margin-top:.85rem}\n@media (max-width:42rem){main{padding:1.25rem 1rem 2.5rem}section{grid-template-columns:1fr}.actions button{flex:1}header{align-items:start}}\n@media (prefers-reduced-motion:reduce){*{transition:none!important}}\n#owner-pause{margin-top:1.5rem;border-top:1px solid var(--line);padding-top:1.25rem}\n#owner-pause h2{margin:0;font-size:1.25rem}\n#owner-pause p{grid-column:1/-1;margin:0;color:var(--muted)}\n#owner-pause label{min-width:12rem;flex:1}\n#owner-pause-status{font-size:.92rem}\n#owner-pause-list{list-style:none;padding:0;margin:0;display:grid;gap:.6rem;grid-column:1/-1}\n#owner-pause-list li{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}\n"
   ],
   "/big-brother/viewer.js": [
     "text/javascript",
-    "'use strict';\nconst byId = id => document.getElementById(id);\nlet rows = [], next = null, browsing = false, loading = false, paused = false, lastKey = '', stale = false, accessDenied = false;\nfunction element(parent, tag, text, cls) {\n  const node = document.createElement(tag);\n  node.textContent = text;\n  if (cls) node.className = cls;\n  parent.append(node);\n  return node;\n}\nfunction conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }\nfunction participants(m) {\n  const to = m.to || [];\n  const names = m.to_display_names || [];\n  return [m.from_display_name || m.from, ...to.map((h, i) => names[i] || h)];\n}\nfunction when(value) {\n  const date = new Date(value);\n  return Number.isNaN(date.getTime()) ? value :\n    new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'}).format(date);\n}\nfunction render() {\n  const room = byId('room').value;\n  const filter = byId('filter').value.trim().toLowerCase();\n  const list = byId('messages'); list.replaceChildren();\n  const visible = rows.filter(m => (!room || conversation(m) === room) &&\n    (!filter || [...participants(m), m.from, ...(m.to || []), m.thread, m.subject, m.body]\n      .join(' ').toLowerCase().includes(filter)));\n  for (const m of visible) {\n    const item = document.createElement('li');\n    const article = document.createElement('article'); item.append(article);\n    element(article, 'h2', m.subject || '(no subject)', 'subject');\n    const [sender, ...recipients] = participants(m);\n    element(article, 'div', recipients.length ? sender + ' \u2192 ' + recipients.join(', ') : sender, 'participants');\n    element(article, 'div', (m.to || []).length ? m.from + ' \u2192 ' + m.to.join(', ') +\n      (m.from_guid_verified === false ? ' \u00b7 sender identity unverified' : '') : m.from, 'identity');\n    const meta = element(article, 'div', '', 'meta');\n    element(meta, 'span', conversation(m), 'room');\n    if (m.created) { const t = element(meta, 'time', when(m.created)); t.dateTime = m.created; }\n    if (m.body) element(article, 'p', m.body, 'body');\n    const thread = [m.thread && 'Thread ' + m.thread,\n      m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id].filter(Boolean).join(' \u00b7 ');\n    if (thread) element(article, 'div', thread, 'meta thread');\n    list.append(item);\n  }\n  if (!visible.length && !accessDenied) {\n    const item = document.createElement('li'); item.className = 'empty';\n    element(item, 'strong', rows.length ? 'No messages match' : 'No messages yet');\n    element(item, 'span', rows.length ? 'Try a different conversation or search.' :\n      'Agent messages will appear here when the relay has history.');\n    if (filter || room) {\n      const clear = element(item, 'button', 'Clear filters'); clear.type = 'button';\n      clear.onclick = () => { byId('filter').value = ''; byId('room').value = ''; render(); };\n    }\n    list.append(item);\n  }\n  const status = byId('status');\n  status.classList.toggle('error', stale);\n  if (accessDenied) {\n    byId('live').textContent = 'Access denied';\n    status.textContent = 'Access denied. Sign in as the owner, then choose Latest.';\n    return;\n  }\n  status.textContent = (stale ? 'Could not refresh. Last loaded page may be stale. ' : '') +\n    visible.length + ' shown of ' + rows.length + ' on this page' +\n    (browsing ? ' \u00b7 Older page, auto-refresh paused' :\n      paused ? ' \u00b7 Refresh paused' : ' \u00b7 Latest page');\n  byId('live').textContent = browsing || paused ? 'Paused' : 'Live \u00b7 refreshes every 10 seconds';\n}\nasync function load(before = null) {\n  if (loading) return;\n  loading = true;\n  try {\n    const res = await fetch('/big-brother/messages' + (before ? '?before=' + before : ''),\n      {cache: 'no-store'});\n    if (res.status === 401 || res.status === 403) {\n      accessDenied = true; rows = []; next = null; browsing = false; lastKey = ''; stale = false;\n      byId('room').replaceChildren(new Option('All conversations', ''));\n      byId('room').value = '';\n      byId('older').disabled = true; render();\n      return;\n    }\n    if (!res.ok) throw new Error('Relay returned ' + res.status);\n    const data = await res.json();\n    accessDenied = false;\n    const key = JSON.stringify(data);\n    if (key === lastKey && before === null && !stale) return;\n    lastKey = key; stale = false;\n    rows = data.messages; next = data.next_before; browsing = before !== null;\n    const select = byId('room'), old = select.value;\n    select.replaceChildren(new Option('All conversations', ''));\n    const rooms = [...new Set([old, ...rows.map(conversation)].filter(Boolean))].sort();\n    for (const value of rooms) select.add(new Option(value, value));\n    select.value = old;\n    byId('older').disabled = next === null;\n    render();\n  } catch (e) {\n    stale = true; render();\n  } finally { loading = false; }\n}\nbyId('room').onchange = render;\nbyId('filter').oninput = render;\nbyId('refresh').onclick = () => load();\nbyId('older').onclick = () => { if (next !== null) load(next); };\nbyId('pause').onclick = () => {\n  paused = !paused;\n  byId('pause').textContent = paused ? 'Resume refresh' : 'Pause refresh';\n  byId('pause').setAttribute('aria-pressed', String(paused));\n  render();\n  if (!paused && !browsing) load();\n};\nsetInterval(() => { if (!paused && !browsing && !document.hidden) load(); }, 10000);\nload();\n"
+    "'use strict';\nconst byId = id => document.getElementById(id);\nlet rows = [], next = null, browsing = false, loading = false, paused = false, lastKey = '', stale = false, accessDenied = false, authGeneration = 0;\nfunction element(parent, tag, text, cls) {\n  const node = document.createElement(tag);\n  node.textContent = text;\n  if (cls) node.className = cls;\n  parent.append(node);\n  return node;\n}\nfunction conversation(m) { return m.channel ? '#' + m.channel : 'Direct'; }\nfunction participants(m) {\n  const to = m.to || [];\n  const names = m.to_display_names || [];\n  return [m.from_display_name || m.from, ...to.map((h, i) => names[i] || h)];\n}\nfunction when(value) {\n  const date = new Date(value);\n  return Number.isNaN(date.getTime()) ? value :\n    new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'}).format(date);\n}\nfunction render() {\n  const room = byId('room').value;\n  const filter = byId('filter').value.trim().toLowerCase();\n  const list = byId('messages'); list.replaceChildren();\n  const visible = rows.filter(m => (!room || conversation(m) === room) &&\n    (!filter || [...participants(m), m.from, ...(m.to || []), m.thread, m.subject, m.body]\n      .join(' ').toLowerCase().includes(filter)));\n  for (const m of visible) {\n    const item = document.createElement('li');\n    const article = document.createElement('article'); item.append(article);\n    element(article, 'h2', m.subject || '(no subject)', 'subject');\n    const [sender, ...recipients] = participants(m);\n    element(article, 'div', recipients.length ? sender + ' \u2192 ' + recipients.join(', ') : sender, 'participants');\n    element(article, 'div', (m.to || []).length ? m.from + ' \u2192 ' + m.to.join(', ') +\n      (m.from_guid_verified === false ? ' \u00b7 sender identity unverified' : '') : m.from, 'identity');\n    const meta = element(article, 'div', '', 'meta');\n    element(meta, 'span', conversation(m), 'room');\n    if (m.created) { const t = element(meta, 'time', when(m.created)); t.dateTime = m.created; }\n    if (m.body) element(article, 'p', m.body, 'body');\n    const thread = [m.thread && 'Thread ' + m.thread,\n      m.reply_to && 'Reply to ' + m.reply_to.from + ':' + m.reply_to.id].filter(Boolean).join(' \u00b7 ');\n    if (thread) element(article, 'div', thread, 'meta thread');\n    list.append(item);\n  }\n  if (!visible.length && !accessDenied) {\n    const item = document.createElement('li'); item.className = 'empty';\n    element(item, 'strong', rows.length ? 'No messages match' : 'No messages yet');\n    element(item, 'span', rows.length ? 'Try a different conversation or search.' :\n      'Agent messages will appear here when the relay has history.');\n    if (filter || room) {\n      const clear = element(item, 'button', 'Clear filters'); clear.type = 'button';\n      clear.onclick = () => { byId('filter').value = ''; byId('room').value = ''; render(); };\n    }\n    list.append(item);\n  }\n  const status = byId('status');\n  status.classList.toggle('error', stale);\n  if (accessDenied) {\n    byId('live').textContent = 'Access denied';\n    status.textContent = 'Access denied. Sign in as the owner, then choose Latest.';\n    return;\n  }\n  status.textContent = (stale ? 'Could not refresh. Last loaded page may be stale. ' : '') +\n    visible.length + ' shown of ' + rows.length + ' on this page' +\n    (browsing ? ' \u00b7 Older page, auto-refresh paused' :\n      paused ? ' \u00b7 Refresh paused' : ' \u00b7 Latest page');\n  byId('live').textContent = browsing || paused ? 'Paused' : 'Live \u00b7 refreshes every 10 seconds';\n}\nfunction denyAccess() {\n  // Invalidate every in-flight owner read and write: a success that was\n  // authorised before this denial must not repopulate private state.\n  authGeneration++;\n  accessDenied = true; rows = []; next = null; browsing = false;\n  lastKey = ''; stale = false;\n  byId('room').replaceChildren(new Option('All conversations', ''));\n  byId('room').value = '';\n  byId('older').disabled = true; clearOwnerPause(); render();\n}\nasync function load(before = null) {\n  if (loading) return;\n  loading = true;\n  const generation = authGeneration;\n  try {\n    const res = await fetch('/big-brother/messages' + (before ? '?before=' + before : ''),\n      {cache: 'no-store'});\n    if (res.status === 401 || res.status === 403) {\n      if (generation === authGeneration) denyAccess();\n      return;\n    }\n    if (!res.ok) throw new Error('Relay returned ' + res.status);\n    const data = await res.json();\n    if (generation !== authGeneration) return;\n    accessDenied = false;\n    const key = JSON.stringify(data);\n    if (key === lastKey && before === null && !stale) return;\n    lastKey = key; stale = false;\n    rows = data.messages; next = data.next_before; browsing = before !== null;\n    const select = byId('room'), old = select.value;\n    select.replaceChildren(new Option('All conversations', ''));\n    const rooms = [...new Set([old, ...rows.map(conversation)].filter(Boolean))].sort();\n    for (const value of rooms) select.add(new Option(value, value));\n    select.value = old;\n    byId('older').disabled = next === null;\n    render();\n  } catch (e) {\n    if (generation === authGeneration) { stale = true; render(); }\n  } finally { loading = false; }\n}\nbyId('room').onchange = render;\nbyId('filter').oninput = render;\nbyId('refresh').onclick = () => { load(); loadOwnerPause(); };\nbyId('older').onclick = () => { if (next !== null) load(next); };\nbyId('pause').onclick = () => {\n  paused = !paused;\n  byId('pause').textContent = paused ? 'Resume refresh' : 'Pause refresh';\n  byId('pause').setAttribute('aria-pressed', String(paused));\n  render();\n  if (!paused && !browsing) load();\n};\nsetInterval(() => { if (!paused && !browsing && !document.hidden) load(); }, 10000);\n\nlet pauseTargets = [], ownerPauses = [];\nfunction clearOwnerPause() {\n  pauseTargets = []; ownerPauses = [];\n  for (const id of ['owner-pause-room', 'owner-pause-agent']) {\n    byId(id).replaceChildren(); byId(id).value = '';\n  }\n  byId('owner-pause-list').replaceChildren();\n  byId('owner-pause-status').textContent = '';\n  byId('owner-pause-apply').disabled = true;\n}\nfunction renderOwnerPause() {\n  const roomSelect = byId('owner-pause-room'), oldRoom = roomSelect.value;\n  roomSelect.replaceChildren(...pauseTargets.map(t => new Option('#' + t.channel, t.channel)));\n  roomSelect.value = pauseTargets.some(t => t.channel === oldRoom) ? oldRoom : (pauseTargets[0]?.channel ?? '');\n  const target = pauseTargets.find(t => t.channel === roomSelect.value);\n  const agentSelect = byId('owner-pause-agent'), oldAgent = agentSelect.value;\n  agentSelect.replaceChildren(...(target?.agents ?? []).map(a =>\n    new Option((a.display_name ? a.display_name + ' \\u00b7 ' : '') + a.handle, a.guid)));\n  agentSelect.value = target?.agents.some(a => a.guid === oldAgent) ? oldAgent : (target?.agents[0]?.guid ?? '');\n  byId('owner-pause-apply').disabled = !target || !agentSelect.value;\n  const list = byId('owner-pause-list'); list.replaceChildren();\n  for (const pause of ownerPauses) {\n    const item = document.createElement('li');\n    const label = document.createElement('div'); item.append(label);\n    element(label, 'strong', (pause.target_display_name || pause.target_handle || pause.target_guid) + ' paused in #' + pause.channel);\n    element(label, 'div', 'Until ' + when(pause.expires_at) + ' \\u00b7 by ' + pause.actor, 'meta');\n    const button = element(item, 'button', 'Unpause'); button.type = 'button';\n    button.onclick = () => ownerPauseAction(\n      {action: 'unpause', channel: pause.channel, epoch: pause.epoch, target_guid: pause.target_guid},\n      'Unpause ' + (pause.target_handle || pause.target_guid) + ' in #' + pause.channel + '?');\n    list.append(item);\n  }\n  if (!ownerPauses.length) {\n    const item = document.createElement('li'); item.className = 'empty';\n    element(item, 'span', 'No active owner pauses.');\n    list.append(item);\n  }\n}\nasync function loadOwnerPause() {\n  const generation = authGeneration;\n  try {\n    const res = await fetch('/big-brother/pause', {cache: 'no-store'});\n    if (res.status === 401 || res.status === 403) {\n      if (generation === authGeneration) denyAccess();\n      return;\n    }\n    if (!res.ok) throw new Error('pause state ' + res.status);\n    const data = await res.json();\n    if (generation !== authGeneration) return;\n    pauseTargets = data.targets || []; ownerPauses = data.pauses || [];\n    renderOwnerPause();\n  } catch (_) {\n    if (generation === authGeneration) {\n      byId('owner-pause-status').textContent = 'Could not load owner pause state.';\n    }\n  }\n}\nasync function ownerPauseAction(action, confirmation) {\n  const generation = authGeneration;\n  if (!confirm(confirmation)) return;\n  if (generation !== authGeneration) return;\n  byId('owner-pause-status').textContent = 'Working\\u2026';\n  try {\n    const res = await fetch('/big-brother/pause', {method: 'POST', cache: 'no-store',\n      headers: {'Content-Type': 'application/json', 'X-Tinstring-Owner-Action': '1'},\n      body: JSON.stringify({...action, idempotency_key: crypto.randomUUID()})});\n    if (generation !== authGeneration) return;\n    if (res.status === 401 || res.status === 403) { denyAccess(); return; }\n    const data = await res.json().catch(() => ({}));\n    if (generation !== authGeneration) return;\n    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));\n    byId('owner-pause-status').textContent = action.action === 'pause'\n      ? 'Paused until ' + when(data.pause.expires_at) + '.' : 'Unpaused.';\n    await loadOwnerPause();\n  } catch (e) {\n    if (generation === authGeneration) {\n      byId('owner-pause-status').textContent = 'Owner pause failed: ' + e.message;\n    }\n  }\n}\nbyId('owner-pause-room').onchange = renderOwnerPause;\nbyId('owner-pause-apply').onclick = () => {\n  const target = pauseTargets.find(t => t.channel === byId('owner-pause-room').value);\n  const agent = target?.agents.find(a => a.guid === byId('owner-pause-agent').value);\n  if (!target || !agent) return;\n  const durationSelect = byId('owner-pause-duration');\n  ownerPauseAction(\n    {action: 'pause', channel: target.channel, epoch: target.epoch,\n     target_guid: agent.guid, duration_seconds: Number(durationSelect.value)},\n    'Pause ' + agent.handle + ' in #' + target.channel + ' for ' +\n    durationSelect.selectedOptions[0].textContent +\n    '? New starts and replies in that room will be rejected until expiry or unpause.');\n};\nload();\nloadOwnerPause();\n"
   ],
   "/big-brother/manifest.webmanifest": [
     "application/manifest+json",
@@ -3575,7 +3849,41 @@ async function hostedOwnerMonitor(request, env, ctx, url) {
   if (typeof email !== "string" || email.toLowerCase() !== owner.toLowerCase()) {
     return monitorJson(403, { error: "owner_access_required" });
   }
-  if (request.method !== "GET" || request.headers.get("Upgrade")) {
+  if (request.headers.get("Upgrade")) {
+    return monitorJson(405, { error: "method_not_allowed" });
+  }
+  if (url.pathname === "/big-brother/pause") {
+    const stub = env.RELAY.get(env.RELAY.idFromName("relay"));
+    try {
+      if (request.method === "GET") {
+        const [status, data] = await stub.ownerPauseState();
+        return monitorJson(status, data);
+      }
+      if (request.method !== "POST") {
+        return monitorJson(405, { error: "method_not_allowed" });
+      }
+      // Narrow CSRF and origin protection on the one write: exact
+      // same origin, JSON body, and a custom header a cross-origin
+      // form cannot set without a preflight this route never grants.
+      if (request.headers.get("Origin") !== url.origin ||
+          request.headers.get("X-Tinstring-Owner-Action") !== "1" ||
+          !(request.headers.get("Content-Type") ?? "")
+            .toLowerCase().startsWith("application/json")) {
+        return monitorJson(403, { error: "owner_action_forbidden" });
+      }
+      const text = await request.text();
+      if (text.length > 4096) {
+        return monitorJson(413, { error: "owner_action_too_large" });
+      }
+      let action;
+      try { action = JSON.parse(text); } catch {
+        return monitorJson(400, { error: "invalid_owner_action" });
+      }
+      const [status, data] = await stub.ownerPauseAction(email, action);
+      return monitorJson(status, data);
+    } catch { return monitorJson(503, { error: "monitor_unavailable" }); }
+  }
+  if (request.method !== "GET") {
     return monitorJson(405, { error: "method_not_allowed" });
   }
   if (url.pathname === "/" || url.pathname === "/big-brother/") {

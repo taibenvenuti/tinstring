@@ -1769,7 +1769,7 @@ pass("identical retry after restart");
   const node = () => ({children: [], value: "", textContent: "", className: "",
     classList: {toggle() {}}, setAttribute() {},
     append(n) { this.children.push(n); }, replaceChildren(...n) { this.children=n; }});
-  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older","pause","live"].map(id=>[id,node()]));
+  const nodes=Object.fromEntries(["room","filter","messages","status","refresh","older","pause","live","owner-pause-room","owner-pause-agent","owner-pause-duration","owner-pause-apply","owner-pause-status","owner-pause-list"].map(id=>[id,node()]));
   const sandbox=vm.createContext({document: { getElementById: id=>nodes[id], createElement: node },
     fetch: ()=>new Promise(()=>{}), setInterval: ()=>0});
   vm.runInContext(js,sandbox);
@@ -1808,7 +1808,9 @@ pass("identical retry after restart");
     add(n) { this.children.push(n); },
     replaceChildren(...n) { this.children = n; } });
   const viewerNodes = Object.fromEntries(
-    ["room", "filter", "messages", "status", "refresh", "older", "pause", "live"]
+    ["room", "filter", "messages", "status", "refresh", "older", "pause", "live", "owner-pause-room", "owner-pause-agent",
+      "owner-pause-duration", "owner-pause-apply", "owner-pause-status",
+      "owner-pause-list"]
       .map(id => [id, viewerNode()]));
   viewerNodes.room.children = [new ViewerOption("All conversations", "")];
   viewerNodes.older.disabled = true;
@@ -1906,7 +1908,9 @@ pass("identical retry after restart");
     body: "synthetic body", created: "2026-12-29T00:00:00Z" }], next_before: 5 };
   const makeLocalViewer = (key, responses) => {
     const nodes = Object.fromEntries(
-      ["room", "filter", "messages", "status", "refresh", "older", "pause", "live"]
+      ["room", "filter", "messages", "status", "refresh", "older", "pause", "live", "owner-pause-room", "owner-pause-agent",
+      "owner-pause-duration", "owner-pause-apply", "owner-pause-status",
+      "owner-pause-list"]
         .map(id => [id, viewerNode()]));
     nodes.room.children = [new ViewerOption("All conversations", "")];
     nodes.older.disabled = true;
@@ -2295,5 +2299,375 @@ pass("identical retry after restart");
   assert.equal((await send(relay,aw,m)).kind,"sent");
   pass("room proof migration never infers legacy epoch; proof failure rolls back quota/message/receipt and live delivery");
 }
+
+
+// Owner pause: deny-only, room-epoch and target-GUID scoped, bounded
+// expiry, idempotent owner actions with audit, atomic send-boundary
+// enforcement. Synthetic only; no deployment or real steering.
+{
+  const a = "tai/lodra", b = "alex/pepper", c = "eve/mallory";
+  const env = { ...makeEnv(), TINSTRING_MONITOR_HANDLES: a };
+  const db = new DatabaseSync(":memory:");
+  let ctx = mockCtx(db), relay = new TinstringRelay(ctx, env);
+  const ax = await connect(relay, ctx, a), bx = await connect(relay, ctx, b),
+        cx = await connect(relay, ctx, c);
+  const room = "pause-room";
+  const req = async (ws, frame, expected = "channel_ok") => {
+    await relay.webSocketMessage(ws, JSON.stringify(frame));
+    return ws.take(ws.has("error") ? "error" : expected);
+  };
+  await req(ax.ws, { kind: "channel_create", channel: room, members: [b, c] });
+  const epoch = relay.roomEpoch(room);
+  assert.match(epoch, /^[a-f0-9]{32}$/);
+  const [stateStatus, state] = relay.ownerPauseState();
+  assert.equal(stateStatus, 200);
+  assert.deepEqual(state.pauses, []);
+  const target = state.targets.find(t => t.channel === room);
+  assert.equal(target.epoch, epoch);
+  assert.deepEqual(target.agents.map(x => x.handle).sort(), [a, b, c].sort());
+  const guidOf = h => target.agents.find(x => x.handle === h).guid;
+  assert.equal(guidOf(b), bx.authOk.guid);
+  // Accepted before the pause: identical retry must keep its receipt.
+  const before = message(b, a, "before pause", { channel: room });
+  const beforeResult = await send(relay, bx.ws, before);
+  assert.equal(beforeResult.kind, "sent");
+  const parent = message(a, b, "parent", { channel: room });
+  const parentResult = await send(relay, ax.ws, parent);
+  assert.equal(parentResult.kind, "sent");
+  const act = (action, actor = "owner@example.com") =>
+    relay.ownerPauseAction(actor, action);
+  const pauseB = { action: "pause", channel: room, epoch,
+    target_guid: guidOf(b), idempotency_key: "pause-b-key-00000001" };
+  assert.equal(act({ ...pauseB, epoch: "0".repeat(32),
+    idempotency_key: "pause-wrong-epoch-01" })[0], 409);
+  assert.equal(act({ ...pauseB, target_guid: crypto.randomUUID(),
+    idempotency_key: "pause-wrong-guid-001" })[1].error, "invalid_target");
+  assert.equal(act({ ...pauseB, duration_seconds: 86401,
+    idempotency_key: "pause-too-long-00001" })[1].error, "invalid_duration");
+  assert.equal(act({ ...pauseB, duration_seconds: 30,
+    idempotency_key: "pause-too-short-0001" })[1].error, "invalid_duration");
+  assert.equal(act({ ...pauseB, extra: true,
+    idempotency_key: "pause-extra-field-01" })[1].error, "invalid_owner_action");
+  const [pauseStatus, paused] = act(pauseB);
+  assert.equal(pauseStatus, 200);
+  assert.equal(paused.pause.expires_at - paused.pause.started_at, 3600_000,
+    "default duration is one hour");
+  const [replayStatus, replay] = act(pauseB);
+  assert.equal(replayStatus, 200);
+  assert.equal(replay.idempotent_replay, true);
+  assert.equal(replay.pause.expires_at, paused.pause.expires_at);
+  assert.equal(act({ ...pauseB, duration_seconds: 7200 })[0], 409,
+    "same idempotency key with a different action conflicts");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM owner_pause_audit WHERE idempotency_key=?")
+    .get(pauseB.idempotency_key).n, 1);
+  // New starts and replies by the paused agent in that room are
+  // rejected and never queued; direct mail and other agents proceed.
+  const start = await send(relay, bx.ws, message(b, a, "start", { channel: room }));
+  assert.equal(start.code, "owner_paused");
+  assert.equal(start.paused_reason, "owner_paused");
+  assert.equal(start.pause_expires_at, paused.pause.expires_at);
+  const reply = await send(relay, bx.ws, message(b, a, "reply",
+    { channel: room, thread: parent.thread,
+      reply_to: { from: a, id: parent.id } }));
+  assert.equal(reply.code, "owner_paused");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM messages WHERE sender=? AND channel=?")
+    .get(b, room).n, 1, "rejected sends are not queued");
+  assert.equal((await send(relay, bx.ws, message(b, a, "direct"))).kind, "sent");
+  assert.equal((await send(relay, ax.ws,
+    message(a, b, "other agent", { channel: room }))).kind, "sent");
+  const dup = await send(relay, bx.ws, before);
+  assert.equal(dup.kind, "sent");
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.seq, beforeResult.seq);
+  // Acknowledgements and inbox still work while paused.
+  await relay.webSocketMessage(bx.ws, JSON.stringify(
+    { kind: "ack", v: 2, deliveries: [parentResult.key] }));
+  assert.notEqual(db.prepare(
+    "SELECT acked_at FROM deliveries WHERE message_seq=? AND recipient=?")
+    .get(parentResult.seq, b).acked_at, null);
+  // Restart keeps an unexpired pause.
+  ctx = mockCtx(db); relay = new TinstringRelay(ctx, env);
+  const bx2 = await connect(relay, ctx, b);
+  assert.equal((await send(relay, bx2.ws,
+    message(b, a, "after restart", { channel: room }))).code, "owner_paused");
+  // Expiry restores exactly the prior behaviour.
+  db.prepare("UPDATE owner_pauses SET expires_at=? WHERE channel=?")
+    .run(Date.now() - 1, room);
+  assert.deepEqual(relay.ownerPauseState()[1].pauses, []);
+  assert.equal((await send(relay, bx2.ws,
+    message(b, a, "after expiry", { channel: room }))).kind, "sent");
+  // A recreated room never inherits a pause from its prior incarnation.
+  const ax2 = await connect(relay, ctx, a), cx2 = await connect(relay, ctx, c);
+  assert.equal(act({ ...pauseB, duration_seconds: 3600,
+    idempotency_key: "pause-b-key-00000002" })[0], 200);
+  for (const ws of [bx2.ws, cx2.ws, ax2.ws]) {
+    await req(ws, { kind: "channel_leave", channel: room });
+  }
+  await req(ax2.ws, { kind: "channel_create", channel: room, members: [b, c] });
+  assert.notEqual(relay.roomEpoch(room), epoch);
+  assert.equal((await send(relay, bx2.ws,
+    message(b, a, "new incarnation", { channel: room }))).kind, "sent");
+  // Rooms outside the monitor handle scope cannot be paused.
+  await req(bx2.ws, { kind: "channel_create", channel: "unscoped-room",
+    members: [c] });
+  assert.equal(act({ action: "pause", channel: "unscoped-room",
+    epoch: relay.roomEpoch("unscoped-room"), target_guid: guidOf(c),
+    idempotency_key: "pause-unscoped-00001" })[0], 403);
+  // Edge: Access owner only, exact origin and custom header on the
+  // write, state readable by the same owner.
+  const edgeEnv = { ...env, BIG_BROTHER_HOST: "monitor.example",
+    BIG_BROTHER_OWNER_EMAIL: "owner@example.com",
+    BIG_BROTHER_ACCESS_AUD: "monitor-audience",
+    RELAY: { idFromName: x => x, get: () => relay } };
+  const access = email => ({ access: { aud: "monitor-audience",
+    getIdentity: async () => ({ email }) } });
+  const pauseUrl = "https://monitor.example/big-brother/pause";
+  const newEpoch = relay.roomEpoch(room);
+  const post = (headers, email = "owner@example.com") => edge.fetch(
+    new Request(pauseUrl, { method: "POST", headers,
+      body: JSON.stringify({ action: "pause", channel: room,
+        epoch: newEpoch, target_guid: guidOf(c), duration_seconds: 900,
+        idempotency_key: "pause-edge-key-000001" }) }),
+    edgeEnv, access(email));
+  const json = { "Content-Type": "application/json" };
+  assert.equal((await post(json)).status, 403, "origin required");
+  assert.equal((await post({ ...json,
+    Origin: "https://monitor.example" })).status, 403, "custom header required");
+  assert.equal((await post({ ...json, Origin: "https://evil.example",
+    "X-Tinstring-Owner-Action": "1" })).status, 403, "exact origin only");
+  assert.equal((await post({ ...json, Origin: "https://monitor.example",
+    "X-Tinstring-Owner-Action": "1" }, "someone-else@example.com")).status, 403);
+  const okPost = await post({ ...json, Origin: "https://monitor.example",
+    "X-Tinstring-Owner-Action": "1" });
+  assert.equal(okPost.status, 200);
+  assert.equal((await okPost.json()).pause.target_guid, guidOf(c));
+  const stateRes = await edge.fetch(new Request(pauseUrl), edgeEnv,
+    access("owner@example.com"));
+  assert.equal(stateRes.status, 200);
+  const edgeState = await stateRes.json();
+  assert(edgeState.pauses.some(x => x.target_guid === guidOf(c) &&
+    x.channel === room && x.epoch === newEpoch));
+  assert.equal((await send(relay, cx2.ws,
+    message(c, a, "edge paused", { channel: room }))).code, "owner_paused");
+  // Unpause by exact triple, idempotent, then sends proceed again.
+  const unpause = { action: "unpause", channel: room, epoch: newEpoch,
+    target_guid: guidOf(c), idempotency_key: "unpause-edge-key-0001" };
+  assert.equal(act(unpause)[1].removed, true);
+  assert.equal(act(unpause)[1].idempotent_replay, true);
+  assert.equal((await send(relay, cx2.ws,
+    message(c, a, "unpaused", { channel: room }))).kind, "sent");
+  // Narrowing the monitored handles to an enrolled nonmember must hide
+  // the existing pause, refuse its unpause and refuse prior receipts,
+  // while the pause itself keeps enforcing until expiry.
+  const scopePause = { action: "pause", channel: room, epoch: newEpoch,
+    target_guid: guidOf(c), duration_seconds: 3600,
+    idempotency_key: "pause-scope-key-000001" };
+  assert.equal(act(scopePause)[0], 200);
+  const d = "dana/agent/1";
+  const participants = JSON.parse(env.PARTICIPANTS);
+  participants[d] = { token_sha256: sha256("tok-d"), identity_type: "agent",
+    guid: crypto.randomUUID() };
+  env.PARTICIPANTS = JSON.stringify(participants);
+  env.TINSTRING_MONITOR_HANDLES = d;
+  edgeEnv.TINSTRING_MONITOR_HANDLES = d;
+  const narrowed = relay.ownerPauseState()[1];
+  assert.deepEqual(narrowed.pauses, [], "out-of-scope pause must not list");
+  assert.deepEqual(narrowed.targets, []);
+  const narrowedRes = await edge.fetch(new Request(pauseUrl), edgeEnv,
+    access("owner@example.com"));
+  assert.equal(narrowedRes.status, 200);
+  const narrowedText = await narrowedRes.text();
+  assert(!narrowedText.includes(room) &&
+         !narrowedText.includes(guidOf(c)) &&
+         !narrowedText.includes("owner@example.com"),
+    "edge list must not leak room, GUID or actor out of scope");
+  const scopeUnpause = { action: "unpause", channel: room, epoch: newEpoch,
+    target_guid: guidOf(c), idempotency_key: "unpause-scope-key-0001" };
+  assert.deepEqual(act(scopeUnpause),
+    [403, { error: "monitor_scope_denied" }]);
+  assert.deepEqual(act(scopePause),
+    [403, { error: "monitor_scope_denied" }],
+    "prior pause receipt must not replay out of scope");
+  assert.deepEqual(act(unpause),
+    [403, { error: "monitor_scope_denied" }],
+    "prior unpause receipt must not replay out of scope");
+  assert.equal((await send(relay, cx2.ws,
+    message(c, a, "still paused out of scope", { channel: room }))).code,
+    "owner_paused", "out-of-scope pause expires independently");
+  env.TINSTRING_MONITOR_HANDLES = a;
+  edgeEnv.TINSTRING_MONITOR_HANDLES = a;
+  assert.equal(relay.ownerPauseState()[1].pauses.length, 1,
+    "restoring scope lists the pause again");
+  assert.equal(act({ ...scopeUnpause,
+    idempotency_key: "unpause-scope-key-0002" })[1].removed, true);
+  assert.equal((await send(relay, cx2.ws,
+    message(c, a, "scope restored", { channel: room }))).kind, "sent");
+  // Retention: audit rows older than 30 days and expired pauses prune,
+  // fresh rows stay, the alarm wakes at the next pause expiry, and a
+  // stale action key is rejected from its tombstone instead of
+  // resurrecting the original pause.
+  db.prepare("UPDATE owner_pause_audit SET created_at=?")
+    .run(Date.now() - 40 * 86400000);
+  const alarms = [];
+  ctx.storage.setAlarm = async at => { alarms.push(at); };
+  const [freshStatus, fresh] = act({ action: "pause", channel: room,
+    epoch: newEpoch, target_guid: guidOf(b), duration_seconds: 900,
+    idempotency_key: "pause-retention-key-01" });
+  assert.equal(freshStatus, 200);
+  await new Promise(resolve => setImmediate(resolve));
+  assert(alarms.length > 0 &&
+         Math.min(...alarms) <= fresh.pause.expires_at &&
+         Math.min(...alarms) > Date.now(),
+    "alarm must wake by pause expiry");
+  db.prepare("INSERT INTO owner_pauses VALUES (?,?,?,?,?,?)").run(
+    room, newEpoch, guidOf(c), "owner@example.com",
+    Date.now() - 7200000, Date.now() - 3600000);
+  await relay.prune();
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM owner_pause_audit").get().n,
+    1, "only the fresh audit row survives the 30 day prune");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM owner_pauses WHERE target_guid=?")
+    .get(guidOf(c)).n, 0, "expired pause pruned");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM owner_pauses WHERE target_guid=? AND epoch=?")
+    .get(guidOf(b), newEpoch).n, 1, "active pause kept");
+  assert(db.prepare(
+    "SELECT COUNT(*) n FROM owner_pause_action_keys WHERE idempotency_key=?")
+    .get(scopePause.idempotency_key).n === 1, "action key tombstone kept");
+  assert.deepEqual(act(scopePause),
+    [409, { error: "idempotency_key_expired" }],
+    "stale key must not resurrect its pause after audit pruning");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) n FROM owner_pauses WHERE target_guid=?")
+    .get(guidOf(c)).n, 0);
+  assert.equal((await send(relay, cx2.ws,
+    message(c, a, "not resurrected", { channel: room }))).kind, "sent");
+  pass("owner pause: scoped deny-only enforcement, idempotent audit, " +
+       "restart, expiry, recreation, edge origin and CSRF checks, " +
+       "scope narrowing, 30 day audit retention and stale key rejection");
+}
+
+// Viewer race: a delayed authorised pause read or write success that
+// lands after an explicit history denial must not repopulate private
+// pause state or enable Apply, a POST denial clears state, and a later
+// authorised refresh recovers. Drives the actual served viewer script.
+{
+  const env = { ...makeEnv(), BIG_BROTHER_HOST: "monitor.example",
+    BIG_BROTHER_OWNER_EMAIL: "owner@example.com",
+    BIG_BROTHER_ACCESS_AUD: "monitor-audience",
+    RELAY: { idFromName: x => x, get: () => ({}) } };
+  const access = { access: { aud: "monitor-audience",
+    getIdentity: async () => ({ email: "owner@example.com" }) } };
+  const asset = await edge.fetch(
+    new Request("https://monitor.example/big-brother/viewer.js"), env, access);
+  const js = await asset.text();
+  class RaceOption {
+    constructor(text, value) { this.textContent = text; this.value = value; }
+  }
+  const raceNode = () => ({ children: [], value: "", textContent: "",
+    className: "", disabled: false, attributes: {}, classList: { toggle() {} },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    append(n) { this.children.push(n); },
+    add(n) { this.children.push(n); },
+    replaceChildren(...n) { this.children = n; } });
+  const nodes = Object.fromEntries(
+    ["room", "filter", "messages", "status", "refresh", "older", "pause",
+     "live", "owner-pause-room", "owner-pause-agent", "owner-pause-duration",
+     "owner-pause-apply", "owner-pause-status", "owner-pause-list"]
+      .map(id => [id, raceNode()]));
+  nodes.room.children = [new RaceOption("All conversations", "")];
+  nodes.older.disabled = true;
+  nodes["owner-pause-duration"].value = "3600";
+  nodes["owner-pause-duration"].selectedOptions = [{ textContent: "1 hour" }];
+  const calls = [];
+  const viewer = vm.createContext({
+    document: { hidden: false, getElementById: id => nodes[id],
+      createElement: raceNode },
+    Option: RaceOption,
+    confirm: () => true,
+    crypto: { randomUUID: () => "race-action-key-000001" },
+    fetch: (url, options = {}) => new Promise(resolve =>
+      calls.push({ url, method: options.method ?? "GET", resolve })),
+    setInterval: () => 0,
+  });
+  const flush = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const reply = (call, status, data = {}) => call.resolve(
+    { status, ok: status >= 200 && status < 300, json: async () => data });
+  const history = { messages: [{ from: "owner/muse/1", to: ["owner/dot/1"],
+    channel: "private-room", thread: "thread-1", subject: "synthetic",
+    body: "synthetic body", created: "2026-12-29T00:00:00Z" }],
+    next_before: null };
+  const pauseState = {
+    targets: [{ channel: "private-room", epoch: "a".repeat(32),
+      agents: [{ guid: "guid-1", handle: "owner/dot/1", display_name: null }] }],
+    pauses: [{ channel: "private-room", epoch: "a".repeat(32),
+      target_guid: "guid-1", target_handle: "owner/dot/1",
+      target_display_name: null, actor: "owner@example.com",
+      expires_at: Date.now() + 3600000 }],
+  };
+  vm.runInContext(js, viewer);
+  assert.equal(calls.length, 2, "history and pause load concurrently");
+  reply(calls[0], 403);
+  await flush();
+  assert.equal(nodes.live.textContent, "Access denied");
+  reply(calls[1], 200, pauseState);
+  await flush();
+  assert.equal(nodes.live.textContent, "Access denied");
+  assert.equal(vm.runInContext("pauseTargets.length", viewer), 0,
+    "stale pause success must not repopulate targets");
+  assert.equal(vm.runInContext("ownerPauses.length", viewer), 0);
+  assert.deepEqual(nodes["owner-pause-room"].children, []);
+  assert.deepEqual(nodes["owner-pause-list"].children, []);
+  assert.equal(nodes["owner-pause-apply"].disabled, true);
+  // Recovery: an authorised refresh after the denial repopulates.
+  nodes.refresh.onclick();
+  assert.equal(calls.length, 4);
+  reply(calls[2], 200, history);
+  reply(calls[3], 200, pauseState);
+  await flush();
+  assert.match(nodes.live.textContent, /^Live/);
+  assert.equal(nodes.messages.children.length, 1);
+  assert.equal(nodes["owner-pause-apply"].disabled, false);
+  assert.equal(nodes["owner-pause-list"].children.length, 1);
+  // POST denial clears everything, including the pause controls.
+  nodes["owner-pause-apply"].onclick();
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4].method, "POST");
+  reply(calls[4], 403, { error: "owner_access_required" });
+  await flush();
+  assert.equal(nodes.live.textContent, "Access denied");
+  assert.equal(vm.runInContext("rows.length", viewer), 0);
+  assert.equal(vm.runInContext("pauseTargets.length", viewer), 0);
+  assert.equal(nodes["owner-pause-apply"].disabled, true);
+  assert.deepEqual(nodes["owner-pause-list"].children, []);
+  // A delayed POST success landing after a fresh denial is ignored.
+  nodes.refresh.onclick();
+  reply(calls[5], 200, history);
+  reply(calls[6], 200, pauseState);
+  await flush();
+  assert.equal(nodes["owner-pause-apply"].disabled, false);
+  nodes["owner-pause-apply"].onclick();
+  assert.equal(calls[7].method, "POST");
+  nodes.refresh.onclick();
+  reply(calls[8], 403);
+  await flush();
+  assert.equal(nodes.live.textContent, "Access denied");
+  reply(calls[9], 200, pauseState);
+  reply(calls[7], 200, { ok: true, action: "pause",
+    pause: { expires_at: Date.now() + 3600000 } });
+  await flush();
+  assert.equal(nodes.live.textContent, "Access denied");
+  assert.equal(vm.runInContext("pauseTargets.length", viewer), 0);
+  assert.equal(nodes["owner-pause-apply"].disabled, true);
+  assert.equal(nodes["owner-pause-status"].textContent, "");
+  pass("viewer race: stale pause read and write ignored after denial, " +
+       "POST denial clears state, authorised refresh recovers");
+}
+
 
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);
