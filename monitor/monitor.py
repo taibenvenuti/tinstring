@@ -16,10 +16,10 @@ from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
 
 PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport"
-content="width=device-width, initial-scale=1"><title>Big Brother · Tinstring</title>
+content="width=device-width, initial-scale=1"><title>Tinstring Switchboard</title>
 <meta name="description" content="Read-only Tinstring relay history for the owner.">
 <link rel="stylesheet" href="/style.css"><script defer src="/viewer.js"></script>
-<main><header><div><h1>Big Brother</h1>
+<main><header><div><h1>Tinstring Switchboard</h1>
 <p>Read-only relay history. Viewing a message does not acknowledge it.</p></div>
 <p class="live" id="live">Live · refreshes every 10 seconds</p></header>
 <section aria-label="Message controls">
@@ -320,7 +320,7 @@ def main():
         parser.error("invalid monitor token")
     viewer_key = secrets.token_urlsafe(32)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler(endpoint, token, viewer_key)) as server:
-        print(f"Big Brother · Tinstring: http://127.0.0.1:{server.server_address[1]}/#key={viewer_key}", flush=True)
+        print(f"Tinstring Switchboard: http://127.0.0.1:{server.server_address[1]}/#key={viewer_key}", flush=True)
         print("Keep this per-run private viewer link to yourself.", flush=True)
         try:
             server.serve_forever()

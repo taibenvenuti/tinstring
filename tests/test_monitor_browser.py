@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the local Big Brother demo in a real disposable Chrome session.
+"""Exercise the local Tinstring Switchboard demo in a real disposable Chrome session.
 
 Requires Chrome and ChromeDriver on the test machine; no production data, no
 external service, no third-party Python browser dependency.
@@ -149,7 +149,7 @@ def browser_checker():
             assert js("return sessionStorage.getItem('tinstringViewerKey')") is None
             request(prefix + '/url', 'POST', {'url': url})
             eventually(lambda: js(subjects), lambda value: value == EXPECTED)
-            assert js("return document.querySelector('h1').textContent") == 'Big Brother'
+            assert js("return document.querySelector('h1').textContent") == 'Tinstring Switchboard'
             assert js("return document.querySelector('#status').textContent").startswith('3 shown of 3')
             assert js("return location.hash") == ''
             assert js("return document.querySelector('#older').disabled") is True

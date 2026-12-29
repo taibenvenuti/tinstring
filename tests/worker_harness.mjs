@@ -1680,7 +1680,7 @@ pass("identical retry after restart");
   pass("owner monitor: disabled default; scoped, read-only, retention and cursor");
 }
 
-// Hosted Big Brother checks the trusted Access context on every route.
+// Hosted Tinstring Switchboard checks the trusted Access context on every route.
 {
   const path = "https://monitor.example/big-brother";
   let reads = 0;
@@ -1721,7 +1721,7 @@ pass("identical retry after restart");
   const html = await edge.fetch(new Request(path), env, owner);
   assert.equal(html.headers.get("Cache-Control"), "no-store");
   const htmlText = await html.text();
-  assert.match(htmlText, /Big Brother/);
+  assert.match(htmlText, /Tinstring Switchboard/);
   // Installable hosted viewer: the manifest is fetched with the Access
   // session, and there is no service worker or offline history cache.
   assert.match(htmlText, /<link rel="manifest" href="\/big-brother\/manifest\.webmanifest" crossorigin="use-credentials">/);
@@ -1735,8 +1735,8 @@ pass("identical retry after restart");
   assert.match(manifestRes.headers.get("Content-Type"),
     /^application\/manifest\+json/);
   const manifest = await manifestRes.json();
-  assert.equal(manifest.name, "Big Brother \u00b7 Tinstring");
-  assert.equal(manifest.short_name, "Big Brother");
+  assert.equal(manifest.name, "Tinstring Switchboard");
+  assert.equal(manifest.short_name, "Switchboard");
   assert.equal(manifest.id, "/big-brother");
   assert.equal(manifest.start_url, "/big-brother");
   assert.equal(manifest.scope, "/big-brother");
@@ -1867,7 +1867,7 @@ pass("identical retry after restart");
   assert.equal(viewerNodes.older.disabled, false);
   assert.match(viewerNodes.status.textContent,
     /Could not refresh.*stale/);
-  pass("hosted Big Brother: exact host, audience, owner, names, legacy " +
+  pass("hosted Tinstring Switchboard: exact host, audience, owner, names, legacy " +
        "viewer rendering, denial clearing, recovery and transient stale page");
 }
 

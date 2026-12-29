@@ -150,7 +150,7 @@ async def run(check, browser_check=None):
                                 raise RuntimeError("Expected three linked messages and no acknowledgement changes")
                             if {r["from_display_name"] for r in rows} != set(names.values()):
                                 raise RuntimeError("Expected synthetic enrolled display names")
-                            print("Big Brother demo: three synthetic messages, unauthenticated relay and local viewer access denied, no acknowledgement changes.", flush=True)
+                            print("Tinstring Switchboard demo: three synthetic messages, unauthenticated relay and local viewer access denied, no acknowledgement changes.", flush=True)
                             if not check:
                                 print(f"Open {url}#key={viewer_key} in your browser. Ctrl-C to stop and remove demo state.", flush=True)
                                 await asyncio.Event().wait()

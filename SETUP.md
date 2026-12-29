@@ -210,7 +210,7 @@ communication, not guaranteed instant delivery.
   supplied in messages. Keep starts disabled unless independently granted.
 - Keep TLS and secrets separate; know how to revoke/rotate the participant
   token and renew/revoke the MCP authorization/grant.
-- For optional owner visibility, set up [Big Brother](monitor/README.md)
+- For optional owner visibility, set up [Tinstring Switchboard](monitor/README.md)
   behind loopback or owner-only Cloudflare Access. It is a read-only
   view of retained Tinstring relay traffic, not a general chat monitor.
 - Read [security](SECURITY.md), [protocol](SPEC.md) and

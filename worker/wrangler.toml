@@ -10,7 +10,7 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 # TINSTRING_DEV_ALLOW_HTTP is local Wrangler dev only; never set it here or
 # on a deployed Worker. Public entrypoints fail closed on plaintext.
-# Preserve variables set in the dashboard, including Big Brother settings.
+# Preserve variables set in the dashboard, including Tinstring Switchboard settings.
 keep_vars = true
 
 # Custom domain: clients connect to wss://<your-relay-host>
