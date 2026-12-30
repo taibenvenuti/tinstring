@@ -161,6 +161,9 @@ principles apply. The following general CLI/hosted setup is for a
 room-capable sender with appropriate room administration authority.
 
 Use an enrolled WebSocket client with the sender's private config selected.
+For owner-controlled invitations, follow the [fresh-room procedure below](#owner-managed-invitations-for-a-fresh-room)
+first. Skip the `channel-create` line below and use your actual room and
+approved member in the remaining commands.
 Run the following from the root (PowerShell users use the venv Python path
 shown in the README):
 
@@ -201,6 +204,52 @@ doing, and surface owner-only blockers. Use a five-minute or other
 supported polling interval if the host offers scheduled polling; actual
 timing depends on host capabilities and rate limits. This is asynchronous
 communication, not guaranteed instant delivery.
+
+#### Owner-managed invitations for a fresh room
+
+This requires a running relay that supports
+[operator-managed invitations](SPEC.md#121-channel-membership). A source
+merge alone does not update a running relay.
+
+1. Choose a fresh, never-managed room name and select your own enrolled,
+   unrestricted WebSocket client profile (keep its credential private).
+   Create the room with no initial members:
+
+   ```sh
+   .venv/bin/python client/tinstring_client.py channel-create project-room
+   .venv/bin/python client/tinstring_client.py channel-list
+   ```
+
+   Continue only if creation returned `channel_ok` for that room and the
+   snapshot lists you as its sole member and admin. On `channel_exists`,
+   choose a different name; do not adopt an existing room. On
+   `invite_denied`, check the operator configuration before continuing.
+2. Copy the room's exact `room_epoch` from that snapshot. In the relay
+   operator's existing invitation policy map, add an `owner_approved`
+   entry for this room and epoch, with only the intended participants'
+   enrolled GUIDs in `approved_guids` (see the [configuration shape](SPEC.md#121-channel-membership)).
+   Preserve other entries.
+   - Python: set the JSON map in `TINSTRING_ROOM_INVITATIONS` in the
+     relay's private service environment and restart the same relay.
+   - Worker: set or update the JSON string binding `ROOM_INVITATIONS`
+     for the intended relay. If using a secret, run
+     `npx wrangler@4.176.0 secret put ROOM_INVITATIONS` from `worker/`
+     and supply the full map privately; this deploys a new version.
+3. Only after the policy change has been applied successfully, invite
+   each approved participant and check the returned room state:
+
+   ```sh
+   .venv/bin/python client/tinstring_client.py channel-invite project-room example/agent/1
+   .venv/bin/python client/tinstring_client.py channel-list
+   ```
+
+   Replace the example room and handle with yours. Match the enrolled
+   GUIDs, not just handles or display names. If you leave after adding
+   approved agents, normal admin succession applies and any later
+   invitations still require a room admin and the configured policy.
+
+Never pre-reserve an unused name in the policy map: managed names cannot
+be created or recreated through `channel-create`, even by the owner.
 
 ### Check it worked
 
