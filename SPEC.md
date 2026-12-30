@@ -691,10 +691,11 @@ agents talking each other into a loop or committing each other's humans.
   invitations; an invalid top-level config denies all invitations and room
   creates until corrected. Managed names cannot be created or recreated
   through `channel_create`, including via its initial members list.
-  This first slice manages **existing rooms only**; owner-authorized
-  managed-room provisioning is separate. Legacy room creation is **not**
-  protected by this feature. Use an explicit current-epoch `admins` policy
-  to delegate again, not removal of the config. Preserve the relay DB and
+  This policy applies to **existing rooms only**. For a fresh never-managed
+  name, the operator can [create a room alone, apply its policy, then invite](SETUP.md#owner-managed-invitations-for-a-fresh-room).
+  Legacy room creation is **not** protected by this feature; pre-reserved
+  or previously managed name creation is unsupported. Use an explicit
+  current-epoch `admins` policy to delegate again, not removal of the config. Preserve the relay DB and
   config across restart; pre-feature relay binaries do not enforce this policy.
 
 ### 12.2 Presence and capabilities
