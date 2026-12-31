@@ -5,8 +5,8 @@ mailbox** using the existing Python WebSocket client. It is not the hosted
 OAuth/ChatGPT adapter, a second relay, an agent runtime, or a mechanism to
 wake a host. It does not expose a public HTTP server. The default is
 receive-only: collect, read and mark mail locally. Owners may separately
-enable replies and conversation starts to one pinned peer, directly or
-inside one explicitly pinned room incarnation, using a restricted relay
+enable replies and conversation starts to explicitly pinned peer/room
+pairs (direct or named room), using a restricted relay
 enrollment and a durable local outbox. Broadcasts, room administration,
 task dispatch and arbitrary recipients are not supported.
 
@@ -220,7 +220,8 @@ path, including a raw WebSocket and the hosted Worker service binding. An
 existing unrestricted credential is not an outbound grant.
 
 Add the following `mcp_outbound` object to the participant entry in the
-Python relay's participants JSON, or the Worker's `PARTICIPANTS` secret.
+Python relay's participants JSON, or the Worker's `PARTICIPANTS` or
+`PARTICIPANTS_ADDITIONAL` secret.
 Use actual enrolled GUIDs and a time/limits approved by the owner. The
 following is a fictitious example (no real token):
 
@@ -321,6 +322,54 @@ The persistent bootstrap helper above generates a direct-only pair; use
 the manual enrollment workflow for rooms. An upgraded relay advertises
 version 2 for a room-scoped enrollment; direct enrollments retain version 1.
 
+### Optional multi-peer and multi-room scope
+
+On a compatible relay and local MCP host, replace the single-scope
+`mcp_outbound` object with the following alternative (illustrative
+identities; the owner supplies the exact current GUIDs and room epochs):
+
+```json
+{
+  "sender_guid": "e2d76570-2dce-4bc7-a687-def15325b4ff",
+  "expires_at": "2027-01-01T00:00:00Z",
+  "reply_daily": 10,
+  "start_daily": 3,
+  "total_daily": 10,
+  "scopes": [
+    {"peer": "demo/agent/1", "peer_guid": "e7108b32-dd0c-4c8a-a79e-f2c783e4604f",
+     "room": "shared-test", "room_epoch": "0123456789abcdef0123456789abcdef",
+     "reply": true, "start": true},
+    {"peer": "demo/agent/3", "peer_guid": "f7118b32-dd0c-4c8a-a79e-f2c783e4604f",
+     "reply": true, "start": false}
+  ]
+}
+```
+
+The same `scopes` array (or a narrower subset with narrower operation
+switches) goes in the private local `"outbound": {"scopes": [...]}`
+object. Do not mix the legacy single peer/room fields with the new
+format. Up to 32 unique exact pairs are allowed, with consistent
+peer GUIDs and room epochs. Omitting both room fields selects direct
+mail. A peer in one pair is **not** authorized in another pair's room,
+even if both are members. No broadcasts or room mutation are allowed.
+
+Version 3 is advertised in the auth marker and required by this local
+multi-scope workflow. The relay enforces one selected tuple at a time,
+with Boolean operation switches per tuple and shared operation limits
+plus the `total_daily` cap across starts and replies. The counts
+include previous single-scope acceptances for the same GUID/day.
+Changing scopes never resets counters. Each room must already exist
+with both pinned peers enrolled and invited by an authorized admin.
+
+For a new start, pass the desired `peer` and `room` explicitly
+(`null` for direct). A reply derives the tuple from its actual verified
+parent, not caller-selected destination. Reuse the exact request ID,
+peer, room and content for identical retries. If a pair is removed,
+even a receipt lookup against it is denied. Existing version 1/2
+configurations retain their behavior. Deploy the compatible relay and
+client before opting into version 3; never downgrade after multi-scope
+room acceptance.
+
 ### Send and recovery workflow
 
 1. Explicitly sync before replying, then select the exact `{from,id}`
@@ -328,7 +377,9 @@ version 2 for a room-scoped enrollment; direct enrollments retain version 1.
 2. Generate **one** request ID with `tinstring_local_new_request_id` for a
    new intentional send; keep it unchanged. Call `tinstring_local_reply`
    with the selected key, or `tinstring_local_start` if the owner enabled it.
-   Both take a subject and plaintext body; there is no recipient argument.
+   Both take a subject and plaintext body. Multi-scope starts also
+   require an exact authorized peer and room; replies derive both from
+   their parent. Legacy single-scope starts still need no selector.
 3. An `accepted` result confirms relay acceptance, not human reading.
    Repeating an identical local request returns its durable state, not a
    second send, even after the local parent is pruned. Changed content

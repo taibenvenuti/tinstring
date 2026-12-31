@@ -135,6 +135,62 @@ try{
    aw.ws.close();bw.ws.close();cw.ws.close();
    console.log('PASS actual Worker additive secret: primary identity/queue survives; receive-only, authorized invite, collision denial, restart recovery and duplicate receipt');
  }finally{await mf.dispose();await rm(addData,{recursive:true,force:true})}
+ // Version 3 through the actual Worker websocket + persistent SQLite.
+ const multiData=await mkdtemp(join(tmpdir(),'actual-worker-multi-peer-'));
+ try{
+   const primary=Object.fromEntries(cfg.map(x=>[x.handle,{token_sha256:createHash('sha256').update(x.token).digest('hex'),
+     identity_type:'agent',guid:x.guid}]));
+   const runtime=()=>makeRuntime(multiData,{PARTICIPANTS:JSON.stringify(primary)});
+   mf=runtime();await timed(mf.ready);
+   aw=await open(a);bw=await open(b);cw=await open(c);
+   const one='multi-one',two='multi-two';
+   for(const channel of [one,two])
+     assert((await roomOp(cw,'channel_create',{channel,members:[a.handle,b.handle]})).kind==='channel_ok','create v3 rooms');
+   const snap=(await roomOp(aw,'channel_list')).channels;
+   const epoch=channel=>snap.find(x=>x.channel===channel).room_epoch;
+   const scope=(peer,channel)=>({peer:peer.handle,peer_guid:peer.guid,room:channel,room_epoch:epoch(channel),reply:true,start:true});
+   const sb=scope(b,one),sc=scope(c,two);
+   const fixed={sender_guid:a.guid,expires_at:'2099-01-01T00:00:00Z',reply_daily:3,start_daily:2};
+   primary[a.handle].mcp_outbound={...fixed,...sb};
+   [aw,bw,cw].forEach(w=>w.ws.close());await mf.dispose();
+   mf=runtime();await timed(mf.ready);aw=await open(a);bw=await open(b);cw=await open(c);
+   const legacy={...envelope(a,b,'Legacy grant start'),channel:one};
+   assert((await send(aw,legacy)).kind==='sent','legacy accepted before migration');
+   [aw,bw,cw].forEach(w=>w.ws.close());await mf.dispose();
+   primary[a.handle].mcp_outbound={...fixed,scopes:[sb,sc],total_daily:3};
+   mf=runtime();await timed(mf.ready);aw=await open(a);bw=await open(b);cw=await open(c);
+   assert(aw.auth.mcp_outbound?.version===3&&aw.auth.mcp_outbound.restricted,'v3 marker missing');
+   assert((await send(aw,{...envelope(a,b,'Cross tuple'),channel:two})).code==='mcp_scope_denied','pair cross product');
+   assert((await send(aw,{...envelope(a,c,'Cross tuple'),channel:one})).code==='mcp_scope_denied','other pair cross product');
+   const p={...envelope(c,a,'C parent'),channel:two};
+   assert((await send(cw,p)).kind==='sent','parent');
+   assert((await send(aw,{...envelope(a,c,'C reply',p),channel:two})).kind==='sent','v3 reply');
+   const next={...envelope(a,c,'C start'),channel:two};
+   const receipt=await send(aw,next);
+   assert(receipt.kind==='sent','v3 start');
+   assert((await send(aw,{...envelope(a,b,'Exhausted start'),channel:one})).code==='mcp_quota_exhausted','legacy count not carried');
+   const bp={...envelope(b,a,'B parent'),channel:one};
+   assert((await send(bw,bp)).kind==='sent','B parent');
+   assert((await send(aw,{...envelope(a,b,'Aggregate exhausted',bp),channel:one})).code==='mcp_quota_exhausted','shared quota not enforced');
+   [aw,bw,cw].forEach(w=>w.ws.close());await mf.dispose();
+   mf=runtime();await timed(mf.ready);aw=await open(a);
+   const pin={participant_guid:a.guid,peer:c.handle,peer_guid:c.guid,room:two,room_epoch:epoch(two)};
+   const dup=await send(aw,next,'mcp_receipt',pin);
+   assert(dup.receipt?.seq===receipt.seq&&dup.receipt.duplicate===true,'v3 receipt not durable');
+   assert((await send(aw,{...envelope(a,b,'Still exhausted'),channel:one})).code==='mcp_quota_exhausted','restart reset cap');
+   aw.ws.close();await mf.dispose();
+   primary[a.handle].mcp_outbound={...fixed,start_daily:4,scopes:[sb,sc],total_daily:4};
+   mf=runtime();await timed(mf.ready);
+   const other=(await open(a));aw=await open(a);
+   const raced=await Promise.all([
+     send(aw,{...envelope(a,b,'One remaining slot B'),channel:one}),
+     send(other,{...envelope(a,c,'One remaining slot C'),channel:two})
+   ]);
+   assert(raced.filter(r=>r.kind==='sent').length===1&&raced.filter(r=>r.code==='mcp_quota_exhausted').length===1,
+     'cross-peer concurrent total cap not atomic');
+   aw.ws.close();other.ws.close();
+   console.log('PASS actual Worker v3 multi-peer exact pairs, legacy budget carryover, reply/start aggregate, restart receipt and concurrent cross-peer cap');
+ }finally{await mf.dispose();await rm(multiData,{recursive:true,force:true})}
  // Independent fresh fixture for actual SDK stdio transport, not reused
  // room data or credentials. The environment selects the configured test Python.
  if (process.env.TINSTRING_TEST_PYTHON) {

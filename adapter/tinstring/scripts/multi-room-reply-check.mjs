@@ -4,6 +4,7 @@
 // incarnation, the untouched room keeps working, and lost membership
 // denies at the relay insert boundary.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +15,10 @@ import { ulid } from "../grant.mjs";
 const issuer = "https://auth.localhost";
 const resource = "https://mcp.localhost/mcp";
 const owner = "synthetic-owner";
-const dot = "owner/dot", lodra = "owner/lodra";
+const dot = "owner/dot", lodra = "owner/lodra", sancho = "owner/openclaw/1";
 const G1 = "11111111-1111-4111-8111-111111111111";
 const G2 = "22222222-2222-4222-8222-222222222222";
+const G3 = "33333333-3333-4333-8333-333333333333";
 const persist = mkdtempSync(join(tmpdir(), "tinstring-multi-room-"));
 const authorityScript = `import {WorkerEntrypoint} from "cloudflare:workers";
 export class Authority extends WorkerEntrypoint { async validateToken(resource,token){
@@ -29,10 +31,11 @@ export class RelayProxy extends WorkerEntrypoint {
 export default{async fetch(req,env){const u=new URL(req.url);
  if(u.pathname==="/inbox")return Response.json(await env.REAL_RELAY.inbox(u.searchParams.get("participant")));
  return new Response(null,{status:404})}};`;
-function opts(epochs) {
+function opts(epochs, scopes=null, cap="10") {
   const relay = relayWorker();
   const entries = JSON.parse(relay.bindings.PARTICIPANTS);
   entries[dot].guid = G1; entries[lodra].guid = G2;
+  entries[sancho]={guid:G3,identity_type:"agent",token_sha256:createHash("sha256").update("sancho-token").digest("hex")};
   relay.bindings.PARTICIPANTS = JSON.stringify(entries);
   return convertV4MiniflareOptions({
     resourcePersistencePath: persist,
@@ -52,14 +55,14 @@ function opts(epochs) {
         bindings: { OAUTH_ISSUER: issuer, MCP_RESOURCE: resource,
           OWNER_SUBJECT: owner, FIXTURE_REVISION: "multi-room-check",
           PARTICIPANT_HANDLE: dot, GRANT_PARTICIPANT_GUID: G1,
-          GRANT_COUNTERPARTY_GUID: G2, GRANT_ROOM: "agents-room",
-          // Reordered on purpose: explicit GRANT_ROOM still names
-          // the legacy room, list order moves nothing.
-          GRANT_ROOMS: "tinstring,agents-room",
-          GRANT_ROOM_EPOCHS: epochs,
-          GRANT_COUNTERPARTY: lodra, GRANT_TYPES: "message",
-          GRANT_EXPIRES_AT: "2999-01-01T00:00:00Z",
-          GRANT_MAX_REPLIES_PER_DAY: "10", REPLIES_ENABLED: "true" },
+          ...(scopes ? {GRANT_SCOPES:JSON.stringify(scopes), STARTS_ENABLED:"true",
+            GRANT_START_ID:"multi-peer-check", GRANT_START_EXPIRES_AT:"2998-01-01T00:00:00Z",
+            GRANT_MAX_STARTS_PER_DAY:"1", GRANT_START_COOLDOWN_SECONDS:"0"} :
+            {GRANT_COUNTERPARTY_GUID:G2, GRANT_ROOM:"agents-room",
+              GRANT_ROOMS:"tinstring,agents-room", GRANT_ROOM_EPOCHS:epochs,
+              GRANT_COUNTERPARTY:lodra}),
+          GRANT_TYPES:"message",GRANT_EXPIRES_AT:"2999-01-01T00:00:00Z",
+          GRANT_MAX_REPLIES_PER_DAY:cap, REPLIES_ENABLED:"true" },
         serviceBindings: {
           OAUTH_AUTHORITY: { name: "authority", entrypoint: "Authority" },
           RELAY: { name: "proxy", entrypoint: "RelayProxy" } },
@@ -72,7 +75,7 @@ const mf = new Miniflare(opts(
   "agents-room:00000000000000000000000000000000," +
   "tinstring:00000000000000000000000000000000"));
 let rpc = 0;
-async function reply(replyTo, body) {
+async function call(name,args) {
   const mcp = await mf.getWorker("resource");
   const r = await mcp.fetch(resource, { method: "POST",
     headers: { "content-type": "application/json",
@@ -80,16 +83,19 @@ async function reply(replyTo, body) {
       accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rpc,
       method: "tools/call",
-      params: { name: "tinstring_reply",
-        arguments: { reply_to: replyTo, body } } }) });
+      params: { name, arguments: args } }) });
   assert.equal(r.status, 200, await r.clone().text());
   const text = await r.text();
   const lines = text.split("\n").filter((l) => l.startsWith("data:"))
     .map((l) => l.slice(5).trim());
   const value = JSON.parse(lines.length ? lines.at(-1) : text);
-  return { isError: value.result?.isError === true,
-           value: JSON.parse(value.result.content[0].text) };
+  if(value.error) return {isError:true,value:{error:{code:"schema_validation",detail:value.error.message}}};
+  const item=value.result.content[0].text;
+  try {return {isError:value.result.isError===true,value:JSON.parse(item)};}
+  catch(e){if(value.result.isError)return {isError:true,value:{error:{code:"schema_validation",detail:item}}};throw e;}
 }
+const reply=(reply_to,body)=>call("tinstring_reply",{reply_to,body});
+const start=(args)=>call("tinstring_start",args);
 async function connect(handle, token) {
   const relay = await mf.getWorker("relay");
   const res = await relay.fetch("https://relay.localhost/",
@@ -118,9 +124,9 @@ async function connect(handle, token) {
   await take("auth_ok");
   return { send, take, close: () => ws.close() };
 }
-async function makeRoom(channel) {
+async function makeRoom(channel, members=[dot]) {
   const p = await connect(lodra, "lodra-token");
-  p.send({ kind: "channel_create", channel, members: [dot] });
+  p.send({ kind: "channel_create", channel, members });
   await p.take("channel_ok");
   p.send({ kind: "channel_list" });
   const epoch = (await p.take("channel_list")).channels
@@ -129,19 +135,19 @@ async function makeRoom(channel) {
   assert.match(epoch, /^[a-f0-9]{32}$/);
   return epoch;
 }
-async function parent(channel, subject) {
-  const p = await connect(lodra, "lodra-token");
+async function parent(channel, subject, peer=lodra) {
+  const p = await connect(peer, peer===lodra?"lodra-token":"sancho-token");
   const id = ulid();
   p.send({ kind: "send", message: {
     tinstring: 2, id, channel, thread: id, reply_to: null,
-    from: lodra, to: [dot], mentions: [], type: "message",
+    from: peer, to: [dot], mentions: [], type: "message",
     created: new Date().toISOString(), subject,
     body: "please reply in " + channel,
     requires_human_approval: false } });
   const sent = await p.take("sent");
   assert.equal(sent.key.id, id);
   p.close();
-  return { from: lodra, id };
+  return { from: peer, id };
 }
 async function leave(handle, token, channel) {
   const p = await connect(handle, token);
@@ -149,10 +155,10 @@ async function leave(handle, token, channel) {
   await p.take("channel_ok");
   p.close();
 }
-async function inbox() {
+async function inbox(peer=lodra) {
   const proxy = await mf.getWorker("proxy");
   const r = await (await proxy.fetch(
-    "https://proxy.localhost/inbox?participant=" + lodra)).json();
+    "https://proxy.localhost/inbox?participant=" + peer)).json();
   assert(r.ok);
   return r.messages;
 }
@@ -219,6 +225,55 @@ try {
     ["reply in agents-room"]);
   console.log("PASS real MCP multi-room replies: epoch-pinned rooms, " +
     "shared cap, recreated-room and membership denial");
+  // New tuple-pinned grant, both peers actually members of both rooms.
+  // Existing ledger counts must survive migrating the owner config.
+  const aRoom="peer-one",bRoom="peer-two";
+  const aEpoch=await makeRoom(aRoom,[dot,sancho]),bEpoch=await makeRoom(bRoom,[dot,sancho]);
+  const scope=(peer,peer_guid,room,room_epoch)=>({peer,peer_guid,room,room_epoch,reply:true,start:true});
+  const scopes=[scope(lodra,G2,aRoom,aEpoch),scope(sancho,G3,bRoom,bEpoch)];
+  const cap=String(fresh.value.replies_today+4);
+  await mf.setOptions(opts(null,scopes,cap));
+  const cross=await parent(aRoom,"cross-pair",sancho);
+  assert.equal((await reply(cross,"not allowed")).value.error.code,"wrong_room");
+  const pp=await parent(aRoom,"Lodra scoped parent",lodra),qq=await parent(bRoom,"Sancho scoped parent",sancho);
+  const aReply=await reply(pp,"Granted Lodra"),bReply=await reply(qq,"Granted Sancho");
+  assert.equal(aReply.isError,false,JSON.stringify(aReply));assert.equal(bReply.isError,false,JSON.stringify(bReply));
+  assert.deepEqual(aReply.value.recipients,[lodra]);assert.deepEqual(bReply.value.recipients,[sancho]);
+  assert.equal(aReply.value.replies_today,fresh.value.replies_today+1);
+  assert.equal(bReply.value.replies_today,fresh.value.replies_today+2);
+  assert.equal((await reply(qq,"Granted Sancho")).value.duplicate,true);
+  const args={request_id:ulid(),subject:"Start",body:"Fixture"};
+  assert.equal((await start(args)).isError,true);
+  assert.equal((await start({...args,peer:lodra,room:bRoom})).value.error.code,"wrong_room");
+  const selected={...args,peer:sancho,room:bRoom};
+  const started=await start(selected);
+  assert.equal(started.isError,false,JSON.stringify(started));
+  assert.deepEqual(started.value.recipients,[sancho]);
+  assert.equal((await start(selected)).value.duplicate,true);
+  assert.equal((await start({...args,peer:lodra,room:aRoom})).value.error.code,"id_conflict");
+  assert.equal((await start({...args,request_id:ulid(),peer:lodra,room:aRoom})).value.error.code,"start_daily_limit_exceeded");
+  const finalParent=await parent(aRoom,"Final reply",lodra);
+  const exhausted=await parent(bRoom,"Across peers cap",sancho);
+  const race=await Promise.all([reply(finalParent,"Last remaining slot A"),reply(exhausted,"Last remaining slot B")]);
+  assert.equal(race.filter(r=>!r.isError).length,1,JSON.stringify(race));
+  assert.equal(race.filter(r=>r.value.error?.code==="daily_limit_exceeded").length,1,JSON.stringify(race));
+  assert.equal((await inbox(sancho)).filter(m=>m.message.from===dot).length,2+Number(!race[1].isError));
+
+  // The exact scoped lookup also runs before a duplicate receipt.
+  // Repinning cannot recover an old-incarnation parent's receipt.
+  await leave(dot,"dot-token",bRoom);await leave(sancho,"sancho-token",bRoom);
+  await leave(lodra,"lodra-token",bRoom);
+  const bNew=await makeRoom(bRoom,[dot,sancho]);
+  assert.notEqual(bNew,bEpoch);
+  const newParent=await parent(bRoom,"Fresh scope",sancho);
+  assert.equal((await reply(qq,"Granted Sancho")).value.error.code,"room_identity_mismatch");
+  assert.equal((await reply(newParent,"Wrong epoch")).value.error.code,"room_identity_mismatch");
+  const renewed=[scopes[0],scope(sancho,G3,bRoom,bNew)];
+  await mf.setOptions(opts(null,renewed,"20"));
+  assert.equal((await reply(qq,"Granted Sancho")).value.error.code,"room_identity_mismatch");
+  assert.equal((await reply(newParent,"New epoch")).isError,false);
+  console.log("PASS real MCP multi-peer paired grants: two recipients, explicit start, shared legacy ledger/cap, cross-pair denial, immutable request and stale duplicate receipt denial");
+
 } finally {
   await mf.dispose();
   rmSync(persist, { recursive: true, force: true });

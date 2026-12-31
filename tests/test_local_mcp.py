@@ -51,7 +51,7 @@ async def require_async_denial(call):
 
 
 @asynccontextmanager
-async def fixture(count=2):
+async def fixture(count=2, *, rate_burst=None):
     with tempfile.TemporaryDirectory(prefix="tinstring-local-mcp-") as temp:
         directory = Path(temp)
         handles = [f"fixture/agent/{i + 1}" for i in range(count)]
@@ -62,7 +62,10 @@ async def fixture(count=2):
             "token_sha256": hashlib.sha256(tokens[h].encode()).hexdigest(),
             "identity_type": "agent", "guid": guids[h],
         } for h in handles}), encoding="utf-8")
-        with patch.dict(os.environ, {"TINSTRING_PARTICIPANTS": str(participants)}, clear=True):
+        relay_env = {"TINSTRING_PARTICIPANTS": str(participants)}
+        if rate_burst is not None:
+            relay_env["TINSTRING_RATE_BURST"] = str(rate_burst)
+        with patch.dict(os.environ, relay_env, clear=True):
             store = Store(str(directory / "relay.db"))
             relay = Relay(Participants(), store)
             try:

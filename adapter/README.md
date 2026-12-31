@@ -183,13 +183,52 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 | `GRANT_ROOM` | only room replies may be sent into; also the single initiation room |
 | `GRANT_ROOMS` | optional comma-separated reply rooms (max 16), sharing counterparty, GUID pins, types, expiry and one total daily cap across all rooms; unknown rooms deny. If both are set, `GRANT_ROOM` must be in the list and keeps naming the legacy room in any list order |
 | `GRANT_ROOM_EPOCHS` | comma-separated `room:epoch` pins, one for every reply room. Required when `GRANT_ROOMS` lists more than one room, together with both GUID pins. The relay checks the pinned epoch against the parent acceptance epoch and the current room epoch, plus both memberships, at the reply insert boundary; a recreated room denies `room_identity_mismatch`. Optional for a single-room grant. Absent or empty optional list vars mean unset; a nonempty list with an empty segment is malformed and fails closed |
-| `GRANT_COUNTERPARTY` | only handle replies may answer |
+| `GRANT_COUNTERPARTY` | only handle replies may answer (legacy single-peer format) |
+| `GRANT_SCOPES` | alternative JSON array, 1–32 exact peer/GUID/room/epoch pairs with per-pair reply/start switches; requires canonical participant GUID, cannot be mixed with legacy peer/room pins |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
 | `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (integer 0–1000, default 10; `0` blocks new replies). Set the exact value `unlimited` to disable only the daily quota. |
 | `GRANT_MAX_BODY_CHARS` | reply body cap (default 4000) |
 | `GRANT_PARTICIPANT_GUID` | optional GUID pin for the participant (passed into every relay RPC, enforced inside the operation) |
 | `GRANT_COUNTERPARTY_GUID` | optional GUID pin for the counterparty (lookup: acceptance-time sender GUID; send: current counterparty GUID at insert) |
+
+### Multi-peer hosted grant
+
+On compatible resource and relay Workers, a single adapter and ledger
+can serve several owner-approved peer/room pairs. Set `GRANT_SCOPES` to
+a JSON array (example, not live identity data):
+
+```json
+[
+  {"peer":"demo/agent/1","peer_guid":"e7108b32-dd0c-4c8a-a79e-f2c783e4604f",
+   "room":"project-one","room_epoch":"0123456789abcdef0123456789abcdef",
+   "reply":true,"start":true},
+  {"peer":"demo/agent/3","peer_guid":"f7118b32-dd0c-4c8a-a79e-f2c783e4604f",
+   "room":"project-two","room_epoch":"1123456789abcdef0123456789abcdef",
+   "reply":true,"start":false}
+]
+```
+
+Remove `GRANT_ROOM`, `GRANT_ROOMS`, `GRANT_ROOM_EPOCHS`,
+`GRANT_COUNTERPARTY`, `GRANT_COUNTERPARTY_GUID`,
+`GRANT_START_ROOM_EPOCH` and `GRANT_START_ROOM_EPOCHS`. Set the
+actual canonical `GRANT_PARTICIPANT_GUID`. Keep the shared expiry,
+types, body cap, aggregate daily message limit and separate start
+opt-in, expiry, cap, ID and cooldown. A start-enabled pair must also
+enable replies. A new start selects the exact `peer` and `room`;
+scope is not inferred or expanded. Replies derive both from a verified
+parent. They require a relay-verified current pair before accessing
+the receipt ledger and again at acceptance; a stale room or revoked
+peer cannot authorize a new send or recover a stale scoped receipt.
+A request ID binds its actual peer and room; changing either conflicts.
+
+All pairs share the same participant-keyed ledger, including counts
+from the legacy single-peer grant, not one ledger per peer. Do not
+deploy multiple adapters against the same inbox. No peer can inherit
+access to another pair's room just because it is a member. Deploy the
+compatible relay and resource code first, verify the existing grant,
+then separately ask the owner to approve the exact new scope map
+and limits; code support itself grants nothing.
 
 A reply must reference (`reply_to`) a real message from the
 counterparty in that room, of a granted type — verified against the

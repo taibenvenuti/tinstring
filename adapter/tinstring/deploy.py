@@ -62,6 +62,34 @@ ZONE = need("CF_ZONE_ID")
 ISSUER = f"https://{AUTH_HOST}"
 RESOURCE = f"https://{MCP_HOST}/mcp"
 
+def grant_bindings():
+    """Only one grant shape. Keep owner-selected caps and start switches global."""
+    raw_multi = os.environ.get("GRANT_SCOPES", "")
+    multi = raw_multi.strip()
+    if raw_multi and not multi:
+        sys.exit("GRANT_SCOPES must not be blank whitespace")
+    legacy = ("GRANT_ROOM", "GRANT_ROOMS", "GRANT_ROOM_EPOCHS",
+              "GRANT_COUNTERPARTY", "GRANT_COUNTERPARTY_GUID",
+              "GRANT_START_ROOM_EPOCH", "GRANT_START_ROOM_EPOCHS")
+    if multi:
+        if any(os.environ.get(name, "").strip() for name in legacy):
+            sys.exit("GRANT_SCOPES must not be mixed with legacy peer/room pins")
+        names = {"GRANT_SCOPES": multi, "GRANT_PARTICIPANT_GUID": need("GRANT_PARTICIPANT_GUID")}
+    else:
+        names = {"GRANT_ROOM": need("GRANT_ROOM"), "GRANT_COUNTERPARTY": need("GRANT_COUNTERPARTY")}
+        for name in (*legacy, "GRANT_PARTICIPANT_GUID"):
+            value = os.environ.get(name, "").strip()
+            if value:
+                names[name] = value
+    for name in ("STARTS_ENABLED", "GRANT_START_ID", "GRANT_START_EXPIRES_AT",
+                 "GRANT_MAX_STARTS_PER_DAY", "GRANT_START_COOLDOWN_SECONDS", "GRANT_MAX_BODY_CHARS"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            names[name] = value
+    return [{"type": "plain_text", "name": name, "text": value}
+            for name, value in names.items()]
+
+
 def workers():
     return {
         "auth": lambda: dict(
@@ -112,10 +140,6 @@ def workers():
                  "text": opt("FIXTURE_REVISION", "synthetic-v1")},
                 {"type": "plain_text", "name": "PARTICIPANT_HANDLE",
                  "text": need("PARTICIPANT_HANDLE")},
-                {"type": "plain_text", "name": "GRANT_ROOM",
-                 "text": need("GRANT_ROOM")},
-                {"type": "plain_text", "name": "GRANT_COUNTERPARTY",
-                 "text": need("GRANT_COUNTERPARTY")},
                 {"type": "plain_text", "name": "REPLIES_ENABLED",
                  "text": opt("REPLIES_ENABLED", "false")},
                 {"type": "plain_text", "name": "GRANT_TYPES",
@@ -124,13 +148,7 @@ def workers():
                  "text": opt("GRANT_MAX_REPLIES_PER_DAY", "10")},
                 {"type": "plain_text", "name": "GRANT_EXPIRES_AT",
                  "text": need("GRANT_EXPIRES_AT")},
-            ] + [
-                {"type": "plain_text", "name": name,
-                 "text": os.environ[name].strip()}
-                for name in ("GRANT_PARTICIPANT_GUID",
-                             "GRANT_COUNTERPARTY_GUID")
-                if os.environ.get(name, "").strip()
-            ],
+            ] + grant_bindings(),
         ),
     }
 

@@ -77,25 +77,29 @@ export function parseStartGrant(env) {
   const { config, error } = parseGrantConfig(env);
   const bad = detail => ({ error: { code: "start_grant_not_configured", detail } });
   if (error || !config?.repliesEnabled || !config.participantGuid ||
-      !config.counterpartyGuid || !config.types.includes("message")) {
+      (!config.scopes && !config.counterpartyGuid) || !config.types.includes("message")) {
     return bad("initiation requires a valid enabled message reply grant and both GUID pins");
   }
-  const parsed = parseStartRooms(env, config);
-  if (parsed?.error) {
-    return bad("GRANT_START_ROOM_EPOCHS must list distinct reply-grant rooms with room epochs, agreeing with GRANT_START_ROOM_EPOCH when both are set");
-  }
-  let startRooms;
-  if (parsed) {
-    startRooms = parsed.startRooms;
+  let startRooms, startScopes;
+  if (config.scopes) {
+    // All v3 tuples are already epoch-pinned, with start explicitly
+    // selected per tuple. Global start policy remains separately opt-in.
+    startScopes=config.scopes.filter(s=>s.start&&s.reply);
+    if (!startScopes.length) return bad("no owner-pinned initiation pairs");
+    startRooms=Object.fromEntries(startScopes.map(s=>[s.room,s.room_epoch]));
   } else {
-    // Legacy single-room initiation: GRANT_ROOM must name that room
-    // explicitly, even when GRANT_ROOMS widens replies to more rooms.
-    if (env.GRANT_ROOM !== config.room ||
-        typeof env.GRANT_START_ROOM_EPOCH !== "string" ||
-        !EPOCH_RE.test(env.GRANT_START_ROOM_EPOCH)) {
-      return bad("configure initiation expiry no later than reply expiry, daily start cap, cooldown, grant ID and room epoch");
+    const parsed=parseStartRooms(env,config);
+    if (parsed?.error)
+      return bad("GRANT_START_ROOM_EPOCHS must list distinct reply-grant rooms with room epochs, agreeing with GRANT_START_ROOM_EPOCH when both are set");
+    if (parsed) {
+      startRooms=parsed.startRooms;
+    } else {
+      if (env.GRANT_ROOM !== config.room ||
+          typeof env.GRANT_START_ROOM_EPOCH !== "string" ||
+          !EPOCH_RE.test(env.GRANT_START_ROOM_EPOCH))
+        return bad("configure initiation expiry no later than reply expiry, daily start cap, cooldown, grant ID and room epoch");
+      startRooms={ [config.room]:env.GRANT_START_ROOM_EPOCH };
     }
-    startRooms = { [config.room]: env.GRANT_START_ROOM_EPOCH };
   }
   // Reply and start pins for one room must name the same
   // incarnation. Covers the legacy single start pin too, since it
@@ -121,7 +125,7 @@ export function parseStartGrant(env) {
   const soleRoom = Object.keys(startRooms).length === 1
     ? Object.keys(startRooms)[0] : null;
   return { config: { ...config, startExpiresAt: expiresAt, maxStartsPerDay,
-    cooldownSeconds, grantEpoch, startRooms,
+    cooldownSeconds, grantEpoch, startRooms, ...(startScopes?{startScopes}:{}),
     // Legacy fields name the sole/default room only; multi-room
     // callers must use the selected room and its epoch.
     room: soleRoom ?? config.room,
@@ -132,6 +136,10 @@ export function parseStartGrant(env) {
 // selection is missing or outside the pinned set. Single-room grants
 // keep working without a selector; multi-room grants require one.
 export function selectedStartRoom(config, args) {
+  if (config?.startScopes) {
+    const scope=config.startScopes.find(s=>s.peer===args?.peer&&s.room===args?.room);
+    return scope ? {room:scope.room,roomEpoch:scope.room_epoch}:null;
+  }
   const startRooms = config?.startRooms ??
     (config?.room && config?.roomEpoch
       ? { [config.room]: config.roomEpoch } : {});
@@ -143,6 +151,11 @@ export function selectedStartRoom(config, args) {
   return { room, roomEpoch: startRooms[room] };
 }
 
+export function selectedStartPeer(config,args) {
+  if (!config.startScopes) return {peer:config.counterparty,peer_guid:config.counterpartyGuid};
+  return config.startScopes.find(s=>s.peer===args?.peer&&s.room===args?.room)??null;
+}
+
 function requestTime(id) {
   if (typeof id !== "string" || !REQUEST_ID_RE.test(id)) return null;
   let t = 0;
@@ -151,17 +164,19 @@ function requestTime(id) {
 }
 
 export function evaluateStart({ config, now, args }) {
-  if (!config?.repliesEnabled || !config.participantGuid || !config.counterpartyGuid ||
+  if (!config?.repliesEnabled || !config.participantGuid || (!config.startScopes&&!config.counterpartyGuid) ||
       !Number.isFinite(config.startExpiresAt)) return deny("start_grant_not_configured", "no valid initiation grant");
   if (now >= config.startExpiresAt || now >= config.expiresAt) return deny("grant_expired", "initiation grant expired");
   if (!args || typeof args !== "object" || Array.isArray(args) ||
-      !["body,request_id,subject", "body,request_id,room,subject"]
+      !(config.startScopes ? ["body,peer,request_id,room,subject"] :
+        ["body,request_id,subject","body,request_id,room,subject"])
         .includes(Object.keys(args).sort().join(","))) {
-    return deny("invalid_start", "only request_id, subject, body and an optional room selector are accepted");
+    return deny("invalid_start", config.startScopes ?
+      "request_id, subject, body, peer and room are required" :
+      "only request_id, subject, body and an optional room selector are accepted");
   }
-  if (!selectedStartRoom(config, args)) {
-    return deny("wrong_room",
-      "room must explicitly name one of the owner-pinned initiation rooms");
+  if (!selectedStartRoom(config,args) || !selectedStartPeer(config,args)) {
+    return deny("wrong_room","peer and room must name an owner-pinned initiation pair");
   }
   const t = requestTime(args.request_id);
   if (t === null || t > now + CLOCK_SKEW_MS || now - t >= REQUEST_LIFETIME_MS) {
@@ -184,10 +199,12 @@ export function evaluateStart({ config, now, args }) {
 export function startClaimMaterial(config, args) {
   const selected = selectedStartRoom(config, args) ??
     { room: config.room, roomEpoch: config.roomEpoch };
+  const peer=selectedStartPeer(config,args);
+  if (!peer || (config.startScopes&&!selectedStartRoom(config,args))) throw new Error("unconfigured initiation pair");
   return {
     key: JSON.stringify(["tinstring/start/v1", config.participantGuid, args.request_id]),
     fingerprint: JSON.stringify(["tinstring/start/v1", config.participant,
-      config.participantGuid, config.counterparty, config.counterpartyGuid,
+      config.participantGuid, peer?.peer, peer?.peer_guid,
       selected.room, selected.roomEpoch, config.grantEpoch, args.subject, args.body]),
   };
 }
@@ -197,8 +214,10 @@ export function startClaimMaterial(config, args) {
 export function buildStartEnvelope({ config, args, outgoingId, envelopeCreated }) {
   const selected = selectedStartRoom(config, args) ??
     { room: config.room, roomEpoch: config.roomEpoch };
+  const peer=selectedStartPeer(config,args);
+  if (!peer || (config.startScopes&&!selectedStartRoom(config,args))) throw new Error("unconfigured initiation pair");
   return { tinstring: 2, id: outgoingId, thread: outgoingId, reply_to: null,
-    from: config.participant, to: [config.counterparty], channel: selected.room,
+    from: config.participant, to: [peer?.peer], channel: selected.room,
     mentions: [], type: "message", created: envelopeCreated,
     subject: args.subject, body: args.body, requires_human_approval: false };
 }
