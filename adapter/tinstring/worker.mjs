@@ -392,6 +392,7 @@ async function startTool(args) {
     const selected = selectedStartRoom(config, args);
     const peer = selectedStartPeer(config,args);
     base.room = selected.room;
+    base.peer = peer.peer;
     base.room_epoch = selected.roomEpoch;
     const material = startClaimMaterial(config, args);
     claimKey = await sha256Hex(material.key);

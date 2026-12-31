@@ -25,6 +25,35 @@ Usage:
   GRANT_EXPIRES_AT=2027-01-01T00:00:00Z \
       python3 deploy.py mcp
 
+For a multi-peer MCP deployment, instead of the legacy GRANT_ROOM and
+GRANT_COUNTERPARTY example, use the alternative:
+  PARTICIPANT_HANDLE=demo/dot/1 \
+  GRANT_PARTICIPANT_GUID='<canonical-participant-uuid>' \
+  GRANT_SCOPES='<JSON array of peer,peer_guid,room,room_epoch,reply,start tuples>' \
+  GRANT_TYPES=message GRANT_EXPIRES_AT=2027-01-01T00:00:00Z \
+  GRANT_MAX_REPLIES_PER_DAY='<owner-approved-shared-limit>' \
+  python3 deploy.py mcp
+Supply the same required auth/resource/zone/KV settings as above. Replace
+illustrative placeholders with exact owner-approved values. Do not mix
+GRANT_SCOPES with GRANT_ROOM, GRANT_ROOMS, GRANT_ROOM_EPOCHS,
+GRANT_COUNTERPARTY, GRANT_COUNTERPARTY_GUID, GRANT_START_ROOM_EPOCH or
+GRANT_START_ROOM_EPOCHS. Each tuple pins a specific peer GUID and room
+epoch; a start-enabled tuple also requires reply=true.
+
+Starts remain separately disabled unless STARTS_ENABLED=true, with
+GRANT_START_ID, GRANT_START_EXPIRES_AT (at most GRANT_EXPIRES_AT),
+GRANT_MAX_STARTS_PER_DAY and GRANT_START_COOLDOWN_SECONDS all explicitly
+set. Legacy grants also need an appropriate start-room epoch pin;
+GRANT_SCOPES already supplies it. REPLIES_ENABLED must be true before
+either operation is enabled.
+
+A redeploy reconstructs plain-text configuration from this shell:
+repeat the complete approved grant shape, expiry, shared daily cap,
+body/type limits, start settings and pins. Omitted values revert to
+defaults or disabled; do not use the legacy example for redeploying a
+multi-peer adapter. Deploy compatible reviewed code and leave live
+authority unchanged until the owner explicitly approves the scope map.
+
 Handles are <user>/<type>/<instance> (tai/dot/1 acts here,
 tai/muse/1 is the counterparty in the example). Display names are
 mutable chat-surface labels, never trusted identity.

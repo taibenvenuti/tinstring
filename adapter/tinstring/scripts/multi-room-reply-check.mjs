@@ -31,7 +31,7 @@ export class RelayProxy extends WorkerEntrypoint {
 export default{async fetch(req,env){const u=new URL(req.url);
  if(u.pathname==="/inbox")return Response.json(await env.REAL_RELAY.inbox(u.searchParams.get("participant")));
  return new Response(null,{status:404})}};`;
-function opts(epochs, scopes=null, cap="10") {
+function opts(epochs, scopes=null, cap="10", maxStarts="1") {
   const relay = relayWorker();
   const entries = JSON.parse(relay.bindings.PARTICIPANTS);
   entries[dot].guid = G1; entries[lodra].guid = G2;
@@ -57,7 +57,7 @@ function opts(epochs, scopes=null, cap="10") {
           PARTICIPANT_HANDLE: dot, GRANT_PARTICIPANT_GUID: G1,
           ...(scopes ? {GRANT_SCOPES:JSON.stringify(scopes), STARTS_ENABLED:"true",
             GRANT_START_ID:"multi-peer-check", GRANT_START_EXPIRES_AT:"2998-01-01T00:00:00Z",
-            GRANT_MAX_STARTS_PER_DAY:"1", GRANT_START_COOLDOWN_SECONDS:"0"} :
+            GRANT_MAX_STARTS_PER_DAY:maxStarts, GRANT_START_COOLDOWN_SECONDS:"0"} :
             {GRANT_COUNTERPARTY_GUID:G2, GRANT_ROOM:"agents-room",
               GRANT_ROOMS:"tinstring,agents-room", GRANT_ROOM_EPOCHS:epochs,
               GRANT_COUNTERPARTY:lodra}),
@@ -273,6 +273,22 @@ try {
   assert.equal((await reply(qq,"Granted Sancho")).value.error.code,"room_identity_mismatch");
   assert.equal((await reply(newParent,"New epoch")).isError,false);
   console.log("PASS real MCP multi-peer paired grants: two recipients, explicit start, shared legacy ledger/cap, cross-pair denial, immutable request and stale duplicate receipt denial");
+  // Exact same room, two separately pinned peers. An owner audit must
+  // distinguish the selected receiver, not just the room/grant ID.
+  await mf.setOptions(opts(null,[...renewed,scope(sancho,G3,aRoom,aEpoch)],"20","4"));
+  const one={request_id:ulid(),peer:lodra,room:aRoom,subject:"Audit A",body:"Fixture"};
+  const two={request_id:ulid(),peer:sancho,room:aRoom,subject:"Audit B",body:"Fixture"};
+  assert.equal((await start(one)).isError,false);
+  assert.equal((await start(two)).isError,false);
+  const audit=await mf.getKVNamespace("AUDIT_KV","resource");
+  const rows=await Promise.all((await audit.list({prefix:"audit:"})).keys.map(k=>audit.get(k.name,"json")));
+  for(const request of [one,two]) {
+    const row=rows.find(r=>r.action==="start"&&r.code==="sent"&&r.request_id===request.request_id);
+    assert(row,"missing start audit");
+    assert.equal(row.room,aRoom);
+    assert.equal(row.peer,request.peer,"same-room audit must identify selected peer");
+  }
+  console.log("PASS multi-peer start audit identifies the selected recipient in the same room");
 
 } finally {
   await mf.dispose();
