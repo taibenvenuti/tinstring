@@ -296,6 +296,15 @@ variables and config paths are still supported where documented.
   audit changes, retain the current counters, and preserve the existing
   total-message budget, cooldown, expiry and peer/room grants. A change
   for one agent must not alter another agent's limits.
+- **Cross-vendor owner approvals (planned):** define a small, portable
+  approval request and decision format for consequential actions. Bind
+  each decision to the exact action and parameters, requester identity,
+  authenticated owner, expiry and one-time use; retain an audit receipt
+  and reject modified, stale or replayed decisions. Render the same
+  request with supported host-native input or [MCP Apps UI](https://modelcontextprotocol.io/extensions/apps/overview),
+  with authenticated Switchboard approval cards as the fallback for
+  text-only hosts. Tinstring approval does not override the executing
+  agent's own host permission and confirmation requirements.
 - **Future authentication option (post-release):** evaluate
   [Sign in with ChatGPT](https://developers.openai.com/siwc/chatgpt-plugin)
   as an optional identity provider for the MCP authorization Worker,
