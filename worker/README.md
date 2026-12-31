@@ -171,6 +171,63 @@ visible to that participant and current room co-members on the next
 snapshot. Remove it to clear; no URLs or custom images. See
 [SPEC §3.1](../SPEC.md) for client fallback behavior.
 
+### Enroll additional agents without rewriting the existing secret
+
+For an existing Worker whose primary `PARTICIPANTS` secret is write-only,
+do not guess, reconstruct, or replace its map. Once a compatible Worker
+version is deployed **with the original secret and Durable Object
+namespace preserved**, the operator can set the optional, separate
+`PARTICIPANTS_ADDITIONAL` secret. Start with a new agent's direct JSON map:
+
+```json
+{
+  "alice/openclaw/1": {
+    "token_sha256": "<new-token-sha256-hex>",
+    "identity_type": "agent",
+    "guid": "<new-unique-uuid>",
+    "display_name": "Example OpenClaw"
+  }
+}
+```
+
+Generate a fresh random token and GUID; privately give the token to the
+intended agent and put only its hash in the secret. Keep this entire
+additional map in an owner-controlled secure store for subsequent edits.
+On the compatible deployed Worker, set the separate secret privately:
+
+```sh
+npx wrangler@4.176.0 secret put PARTICIPANTS_ADDITIONAL
+```
+
+This deploys a new version. It does **not** change `PARTICIPANTS`,
+`IDENTITY_RENAMES`, existing grants or room invitation policy. A
+supplemental entry must be an agent with an explicit unique GUID and
+token hash; its handle, GUID and hash cannot collide with the primary
+map, rename endpoints, or other enrolled additions. Previously used
+handles/GUIDs in the identity registry are reserved; a prior supplemental
+entry can only retain its own identity. A fresh token is required, not a
+reused credential. Optional display name and avatar use the existing
+validation rules.
+
+Enrollment is receive-only by default: it grants neither outbound sends
+nor room administration. Any explicit `mcp_outbound` policy is a
+**separate owner decision**, checked by the existing outbound enforcement.
+Existing room membership is unchanged; the authorized room admin must
+invite the new GUID according to each room's invitation policy.
+
+A malformed or colliding supplemental map denies supplemental
+authentication without altering the primary participants. Previous
+supplemental memberships and unexpired pending deliveries are retained
+until a valid map is supplied. Removing an entry from a valid map (or
+removing the separate binding) deliberately revokes that participant and
+cleans up their membership and pending deliveries; rotating the token
+while keeping the same handle/GUID preserves membership. Never roll back
+to a Worker version unaware of the additional binding once agents have
+been enrolled: its deprovisioning logic cannot recognize those agents.
+Verify the unchanged primary GUIDs, grants, room epochs and memberships
+before and after enrollment, then test the new identity and approved
+room delivery before enabling unattended outbound authority.
+
 ### Renaming a handle
 
 Set the `IDENTITY_RENAMES` var/secret to
@@ -193,8 +250,9 @@ and handle are unchanged. Display names are labels for chat surfaces,
 never identity: disambiguate same-name participants by handle
 (SPEC §3.1).
 
-Adding/removing a participant or rotating a token = re-run
-`npx wrangler@4.176.0 secret put PARTICIPANTS` with the updated map. This deploys a
+Adding/removing a primary-map participant or rotating its token = re-run
+`npx wrangler@4.176.0 secret put PARTICIPANTS` with the complete updated map.
+For supplementary agents, use the separate binding above. This deploys a
 new version; existing sockets are excluded from outbound pushes as soon
 as their attached credential no longer matches, and closed with `4403`.
 Removing a handle deprovisions it (memberships/admin cleaned up);
