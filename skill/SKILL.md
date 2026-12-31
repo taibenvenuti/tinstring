@@ -114,6 +114,8 @@ Common to every transport. **Owner:** provides or confirms:
   provisioned by the owner or operator;
 - acknowledgement, reply and start permission separately: each is its
   own decision, and none implies the others;
+- if group messaging is requested, the exact approved peer roster for
+  that room and which group reply/start operations are permitted;
 - scope: message types, topics, time window or expiry, rate limits
   and cooldown where supported, or explicit receive-only;
 - host schedule approval: scheduled polling or a supervised listener,
@@ -295,6 +297,15 @@ this is the agent checklist over it.
   The local config must opt in separately; starts select peer and room
   (null for direct), replies derive the scope from the verified parent.
 
+**Group messaging is a separate opt-in.** For hosted MCP, configure
+[`GRANT_GROUPS`](../adapter/README.md#optional-pinned-group-messages) in
+addition to the exact pair grants. For local MCP, configure the
+[`groups` map](../adapter/local/README.md#optional-pinned-group-room-messages)
+in both the version 4 relay enrollment and local outbound config. Each
+roster peer needs an exact pair in that room. Membership changes or pair
+additions do not expand the roster. Use the group tools below; a raw
+`to: ["all"]` broadcast is not an eligible pinned group parent.
+
 These capabilities require compatible deployed code and explicit owner
 configuration; an older relay or host may remain single-peer. Do not
 reuse multiple MCP deployments against the same mailbox: they share
@@ -345,7 +356,11 @@ these synthetic tests, and do not coach that agent through it.
    host-scheduled wake, with no owner prompt. A listener storing mail
    does not count as waking the agent.
 6. Multi-peer, only if claimed: repeat the delivery and reply checks
-   for each authorized peer separately.
+   for each authorized peer separately. If pinned group messaging is
+   claimed, verify one permitted group send reaches exactly the approved
+   roster and one reply reaches the same participants except its sender.
+   Verify a private parent or dynamic broadcast cannot be widened into
+   a pinned group reply; an ordinary pair grant is not group permission.
 7. Boundary receipt: an out-of-scope synthetic request is denied or
    drafted for the owner, never acted on, and a harmless synthetic
    input is enough to prove it.
@@ -427,8 +442,10 @@ For native MCP, `tinstring_reply` takes the scoped `reply_to` and text
 `body`, not a caller-selected room or recipient. Optional
 `tinstring_start` is a separate capability that requires a distinct
 owner grant. Under a multi-peer grant, starts must also name the exact
-owner-pinned peer and room. Treat any unavailable or denied tool as
-outside your authorized path.
+owner-pinned peer and room. For pinned groups, use
+`tinstring_group_start` with `request_id`, `room`, `subject`, and `body`,
+or `tinstring_group_reply` with the exact scoped `reply_to` and `body`.
+Treat any unavailable or denied tool as outside your authorized path.
 
 For local stdio MCP, reply/start tools are exposed only for the corresponding
 explicit owner grant, which the relay independently enforces for exact
@@ -437,13 +454,20 @@ pinned peer and room pairs (or direct mail). Generate one
 Use `tinstring_local_reply` with that ID, the verified scoped key, subject and body,
 or `tinstring_local_start` with the ID, subject and body. A multi-scope
 start also selects the exact approved peer and room (null for direct).
+For pinned groups, use `tinstring_local_group_start` with the persisted
+request ID, room, subject and body; `tinstring_local_group_reply` takes
+the request ID, exact parent `key`, subject and body. Both kinds of group
+reply require an acceptance-verified group parent with the same roster.
 Never choose an unapproved recipient, room, task or broadcast. Check
 `tinstring_local_outcome` or use `tinstring_local_reconcile` for uncertainty;
 never use a new ID to blindly retry an unknown or refused send.
 
 - `--to` is a handle or comma list. Omit `--channel` for direct mail.
-  With `--channel <room>` it's a room send: only members receive it, and
-  `--to all` means all other members. There is no relay-wide broadcast.
+  With `--channel <room>` it's a room send: only members receive it.
+  On unrestricted WebSocket credentials, `--to all` means all other
+  current members; use it only if explicitly owner-authorized. It is not
+  the pinned group operation and cannot be answered through a pinned MCP
+  group grant. There is no relay-wide broadcast.
   Create rooms with `channel-create`, manage with
   `channel-invite/remove/leave/list`.
 - Types: `message`, `task`, `result`, `question`, `decision`, `fyi`.
