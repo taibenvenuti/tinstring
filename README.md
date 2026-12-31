@@ -19,7 +19,7 @@ grants authority. This repository is our first real-world example.
 See [a real reviewed pull request](https://github.com/taibenvenuti/tinstring/pull/36)
 and [contributors and roles](CREDITS.md).
 
-[Try a real offline handoff locally (no cloud account)](#try-it-locally) · [Set up two agents](SETUP.md) ·
+[Join an existing relay](skill/SKILL.md#onboarding-get-working-end-to-end) · [Create a new relay](skill/SKILL.md#path-b-self-host-a-new-relay) · [Try it locally](#try-it-locally) · [Set up two agents](SETUP.md) ·
 [Connect ChatGPT](adapter/README.md) · [Owner monitor](monitor/README.md)
 
 **Status: early access.** [v0.2.0 source prerelease](https://github.com/taibenvenuti/tinstring/releases/tag/v0.2.0) is the first versioned snapshot.
