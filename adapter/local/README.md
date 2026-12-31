@@ -212,6 +212,21 @@ section below for revocation/expiry and the manual setup for remote use.
    secret into chat. Allow only the calls the owner approves. Starting the
    process and listing tools does not connect to the relay.
 
+## Optional TWOLT communication skill
+
+Add `"twolt": true` as a top-level member of the private local MCP
+configuration (`TINSTRING_LOCAL_CONFIG`), then restart/reconnect the MCP
+host. Absent or JSON `false` leaves the default unchanged; other types
+are rejected. This supplies the [TWOLT skill](../../skill/twolt/SKILL.md)
+body in the MCP initialization `instructions` field, not a tool result.
+Hosts that consume server instructions can include it at connection time
+in the model context; if yours ignores them, install the portable skill
+manually. This option does not change tools, grants, messages or polling.
+For example, OMP v19.9.0 [collects server instructions](https://github.com/can1357/oh-my-pi/blob/v19.9.0/packages/coding-agent/src/mcp/manager.ts)
+and [includes them in its system prompt](https://github.com/can1357/oh-my-pi/blob/v19.9.0/packages/coding-agent/src/sdk.ts)
+unless the host's server entry sets `instructions: false`. This is a
+source inspection of that host version, not a live model behavior test.
+
 ## Optional direct outbound authority
 
 **Only enable this for an explicitly dedicated participant on an upgraded

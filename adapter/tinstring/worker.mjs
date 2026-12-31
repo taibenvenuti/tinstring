@@ -57,6 +57,7 @@ import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope,
   selectedStartRoom, selectedStartPeer } from "./start-grant.mjs";
 import { parseGuidPin, checkGuidPin, cleanDisplayName, displayLabel }
   from "./identity.mjs";
+import { TWOLT_INSTRUCTIONS } from "./twolt.mjs";
 
 export { ReplyLedger };
 
@@ -506,7 +507,8 @@ async function startTool(args, groupMode=false) {
 }
 
 const streamable = createMcpHandler(() => {
-  const mcp = new McpServer({ name: "tinstring", version: "0.2.0" });
+  const mcp = new McpServer({ name: "tinstring", version: "0.2.0" },
+    env.TINSTRING_TWOLT === "true" ? { instructions: TWOLT_INSTRUCTIONS } : undefined);
 
   mcp.registerTool("tinstring_oauth_check", {
     description: "Verify this connection: returns the fixture marker, " +

@@ -68,6 +68,7 @@ denies guid_mismatch; omitted from bindings when unset),
 RELAY_WORKER (tinstring-relay), GRANT_MAX_REPLIES_PER_DAY (10),
 GRANT_TYPES (message), REPLIES_ENABLED (false — set "true" only
 after bootstrap + reconnect), FIXTURE_REVISION (synthetic-v1),
+TINSTRING_TWOLT (false — set "true" to include optional TWOLT instructions),
 OWNER_SUBJECT (blank for the first, read-only bootstrap deploy),
 LEDGER_MIGRATION_TAG (set, e.g. "v1", only on the deploy that first
 adds the ReplyLedger Durable Object class; omit afterwards),
@@ -175,6 +176,8 @@ def workers():
                  "class_name": "ReplyLedger"},
                 {"type": "plain_text", "name": "FIXTURE_REVISION",
                  "text": opt("FIXTURE_REVISION", "synthetic-v1")},
+                {"type": "plain_text", "name": "TINSTRING_TWOLT",
+                 "text": opt("TINSTRING_TWOLT", "false")},
                 {"type": "plain_text", "name": "PARTICIPANT_HANDLE",
                  "text": need("PARTICIPANT_HANDLE")},
                 {"type": "plain_text", "name": "REPLIES_ENABLED",

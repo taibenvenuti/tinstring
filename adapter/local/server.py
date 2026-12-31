@@ -31,8 +31,9 @@ def load_config():
         raise LocalBoundaryError(str(exc)) from None
     required = {"handle", "token", "relay_url", "expected_guid", "inbox_db"}
     if (not isinstance(cfg, dict)
-            or set(cfg) not in (required, required | {"outbound"})
+            or not required <= set(cfg) <= required | {"outbound", "twolt"}
             or not all(isinstance(cfg[k], str) and cfg[k] for k in required)
+            or type(cfg.get("twolt", False)) is not bool
             or len(cfg["token"]) > 512 or len(cfg["handle"]) > 128):
         raise LocalBoundaryError("invalid explicit local MCP configuration")
     binding(cfg)
@@ -42,7 +43,12 @@ def load_config():
 
 
 def create_server(cfg):
-    mcp = FastMCP("tinstring-local")
+    instructions = None
+    if cfg.get("twolt") is True:
+        # Ship the portable skill body, not its discovery metadata.
+        skill = Path(__file__).resolve().parents[2] / "skill" / "twolt" / "SKILL.md"
+        instructions = skill.read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
+    mcp = FastMCP("tinstring-local", instructions=instructions)
     grant = outbound_config(cfg)
     scopes = outbound_scopes(grant)
     reply_enabled = any(s["reply"] for s in scopes)
