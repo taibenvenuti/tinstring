@@ -191,6 +191,56 @@ try{
    aw.ws.close();other.ws.close();
    console.log('PASS actual Worker v3 multi-peer exact pairs, legacy budget carryover, reply/start aggregate, restart receipt and concurrent cross-peer cap');
  }finally{await mf.dispose();await rm(multiData,{recursive:true,force:true})}
+ // Version 4 exact group roster, including an independently enrolled room member
+ // who must never receive group mail absent an owner pin.
+ const groupData=await mkdtemp(join(tmpdir(),'actual-worker-pinned-group-'));
+ try {
+   const admin={handle:'fixture/agent/admin',token:randomBytes(32).toString('hex'),guid:randomUUID()};
+   const primary=Object.fromEntries([...cfg,admin].map(x=>[x.handle,{token_sha256:createHash('sha256').update(x.token).digest('hex'),
+     identity_type:'agent',guid:x.guid}]));
+   const runtime=()=>makeRuntime(groupData,{PARTICIPANTS:JSON.stringify(primary)});
+   mf=runtime();await timed(mf.ready);
+   let dw=await open(admin);aw=await open(a);
+   assert((await roomOp(dw,'channel_create',{members:[a.handle,b.handle,c.handle]})).kind==='channel_ok','group room create');
+   const epoch=(await roomOp(aw,'channel_list')).channels.find(x=>x.channel===room).room_epoch;
+   [aw,dw].forEach(w=>w.ws.close());await mf.dispose();
+   const group=(owner,peers)=>({sender_guid:owner.guid,expires_at:'2099-01-01T00:00:00Z',reply_daily:2,start_daily:2,total_daily:2,
+     scopes:peers.map(p=>({peer:p.handle,peer_guid:p.guid,room,room_epoch:epoch,reply:true,start:true})),
+     groups:{[room]:peers.map(p=>p.handle).sort()}});
+   primary[a.handle].mcp_outbound=group(a,[b,c]);
+   primary[b.handle].mcp_outbound=group(b,[a,c]);
+   mf=runtime();await timed(mf.ready);
+   [aw,bw,cw,dw]=await Promise.all([a,b,c,admin].map(open));
+   const roster=primary[a.handle].mcp_outbound.groups[room];
+   const start={...envelope(a,b,'One group message'),channel:room,to:roster};
+   const pin={participant_guid:a.guid,room,room_epoch:epoch,peers:[b,c].map(p=>({peer:p.handle,peer_guid:p.guid}))};
+   assert(aw.auth.mcp_outbound?.version===4,'group capability marker');
+   assert((await send(aw,{...start,to:['all']})).code==='mcp_wrong_peer','dynamic all accepted');
+   assert((await send(aw,{...start,to:[...roster,admin.handle].sort()})).code==='mcp_scope_denied','unpinned room member accepted');
+   assert((await send(aw,start,'send',{...pin,peers:[pin.peers[0]]})).code==='mcp_pin_mismatch','partial pins accepted');
+   const accepted=await send(aw,start,'send',pin);
+   assert(accepted.kind==='sent'&&JSON.stringify(accepted.recipients)===JSON.stringify(roster),'atomic group acceptance');
+   assert((await send(aw,start,'mcp_receipt',pin)).receipt.seq===accepted.seq,'group receipt');
+   assert((await send(aw,{...start,to:[b.handle]})).code==='id_conflict','changed recipient set reused ID');
+   [aw,bw,cw,dw].forEach(w=>w.ws.close());await mf.dispose();
+   mf=runtime();await timed(mf.ready);
+   [aw,bw,cw,dw]=await Promise.all([a,b,c,admin].map(open));
+   const replay=await send(aw,start,'mcp_receipt',pin);
+   assert(replay.receipt.seq===accepted.seq&&replay.receipt.duplicate===true,'group receipt lost at restart');
+   const reply={...envelope(b,a,'Group reply',start),channel:room,to:[a.handle,c.handle].sort()};
+   assert((await send(bw,reply)).kind==='sent','group parent reply');
+   const privateParent={...envelope(c,a,'Private'),channel:room};
+   assert((await send(cw,privateParent)).kind==='sent','private parent');
+   assert((await send(aw,{...envelope(a,c,'Widen private',privateParent),channel:room,to:roster})).code==='mcp_bad_parent','private parent widening');
+   assert((await roomOp(dw,'channel_remove',{handle:c.handle})).kind==='channel_ok','remove one group member');
+   const next={...envelope(a,b,'Partial prohibited'),channel:room,to:roster};
+   assert((await send(aw,next)).code==='not_member','partial send after removed member');
+   assert((await send(aw,start,'mcp_receipt',pin)).code==='not_member','stale group receipt accepted');
+   assert((await send(aw,{...envelope(a,b,'One slot after denied group'),channel:room})).kind==='sent','denied group charged quota');
+   assert((await send(aw,{...envelope(a,b,'Quota exhausted'),channel:room})).code==='mcp_quota_exhausted','group and pair quota not shared');
+   [aw,bw,cw,dw].forEach(w=>w.ws.close());
+   console.log('PASS actual Worker pinned group one receipt, explicit roster, shared cap, parent provenance and no partial delivery');
+ }finally{await mf.dispose();await rm(groupData,{recursive:true,force:true})}
  // Independent fresh fixture for actual SDK stdio transport, not reused
  // room data or credentials. The environment selects the configured test Python.
  if (process.env.TINSTRING_TEST_PYTHON) {

@@ -370,6 +370,37 @@ configurations retain their behavior. Deploy the compatible relay and
 client before opting into version 3; never downgrade after multi-scope
 room acceptance.
 
+### Optional pinned group room messages
+
+A room's membership alone does not grant group authority. With a
+version 4 relay and local MCP host, add a separate `groups` map to both
+the version 3 relay enrollment and the private local `outbound` object:
+
+```json
+{"groups":{"shared-test":["demo/agent/1","demo/agent/3"]}}
+```
+
+This example assumes both named peers have already been pinned in
+`scopes` in the same room incarnation; a direct-only pair does **not**
+qualify. The complete config still contains `scopes` and (at the relay)
+the existing expiry and operation counters. Every group has 2–32
+distinct peer handles sorted lexicographically. No implicit inclusion
+of other members, and no dynamic `all` recipients.
+
+Use `tinstring_local_group_start` with request ID, room, subject and
+body. Use `tinstring_local_group_reply` with request ID, exact parent
+key, subject and body. A group reply is only allowed to a verified
+group parent in the same thread, with exactly the same participants
+other than the new sender. Single-recipient tools still select one
+pair and cannot silently turn private replies into group replies.
+The relay rechecks the entire named roster, expiry, epoch, current
+memberships and parent acceptance proofs atomically. One unavailable
+recipient denies the send without dropping others into a partial send.
+A group message consumes one shared send/operation quota and retains one
+receipt with every named recipient. Use the same durable recovery flow
+as for a pair. An older relay cannot satisfy the version 4 capability
+marker. Deploy both compatible components before enabling groups.
+
 ### Send and recovery workflow
 
 1. Explicitly sync before replying, then select the exact `{from,id}`

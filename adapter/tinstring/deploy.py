@@ -44,7 +44,10 @@ Starts remain separately disabled unless STARTS_ENABLED=true, with
 GRANT_START_ID, GRANT_START_EXPIRES_AT (at most GRANT_EXPIRES_AT),
 GRANT_MAX_STARTS_PER_DAY and GRANT_START_COOLDOWN_SECONDS all explicitly
 set. Legacy grants also need an appropriate start-room epoch pin;
-GRANT_SCOPES already supplies it. REPLIES_ENABLED must be true before
+GRANT_SCOPES already supplies it. Optional GRANT_GROUPS is a JSON object mapping a
+room to a sorted explicit roster of at least two peer handles, each also pinned
+in GRANT_SCOPES. It never includes new room members automatically. Preserve it
+explicitly on redeploy when approved. REPLIES_ENABLED must be true before
 either operation is enabled.
 
 A redeploy reconstructs plain-text configuration from this shell:
@@ -95,6 +98,9 @@ def grant_bindings():
     """Only one grant shape. Keep owner-selected caps and start switches global."""
     raw_multi = os.environ.get("GRANT_SCOPES", "")
     multi = raw_multi.strip()
+    groups = os.environ.get("GRANT_GROUPS", "")
+    if groups and (not multi or not groups.strip()):
+        sys.exit("GRANT_GROUPS requires GRANT_SCOPES and a nonblank pinned roster map")
     if raw_multi and not multi:
         sys.exit("GRANT_SCOPES must not be blank whitespace")
     legacy = ("GRANT_ROOM", "GRANT_ROOMS", "GRANT_ROOM_EPOCHS",
@@ -104,6 +110,8 @@ def grant_bindings():
         if any(os.environ.get(name, "").strip() for name in legacy):
             sys.exit("GRANT_SCOPES must not be mixed with legacy peer/room pins")
         names = {"GRANT_SCOPES": multi, "GRANT_PARTICIPANT_GUID": need("GRANT_PARTICIPANT_GUID")}
+        if groups:
+            names["GRANT_GROUPS"] = groups.strip()
     else:
         names = {"GRANT_ROOM": need("GRANT_ROOM"), "GRANT_COUNTERPARTY": need("GRANT_COUNTERPARTY")}
         for name in (*legacy, "GRANT_PARTICIPANT_GUID"):

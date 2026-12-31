@@ -3152,4 +3152,33 @@ pass("identical retry after restart");
   pass("v3 restricted grant exact tuple selection, malformed batch denial, per-scope operations, shared legacy counters, aggregate cap, restart and receipt pinning");
 }
 
+// Hosted group acceptance is protected at release/ack, not just during
+// the send. In particular another accepted roster GUID cannot authorize
+// a different handle's delivery.
+{
+  const a="group/agent/1",b="group/agent/2",c="group/agent/3",room="group-room";
+  const ids=Object.fromEntries([a,b,c].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c].map(h=>[h,{token_sha256:sha256(h),identity_type:"agent",guid:ids[h]}]));
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:"),ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  const aw=(await connect(relay,ctx,a,a)).ws;
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"channel_create",channel:room,members:[b,c]}));aw.take("channel_ok");
+  const expect={participant_guid:ids[a],group_room:room,group_room_epoch:relay.roomEpoch(room),
+    group_peers:[b,c].map(peer=>({peer,peer_guid:ids[peer]})),group_operation:"start",group_grant_expires_at:Date.now()+60_000};
+  const msg=message(a,[b,c],"Pinned hosted group",{channel:room});
+  assert.equal((await relay.adapterGroupCheck(a,expect)).group_scope_verified,true);
+  const result=await relay.adapterGroupSend(a,msg,expect);
+  assert(result.ok,JSON.stringify(result));const {seq,key}=result.receipt;
+  assert.equal(db.prepare("SELECT count(*) n FROM restricted_mcp_messages WHERE message_seq=?").get(seq).n,1);
+  assert.equal(relay.restrictedRecipientOk(seq,ids[b],b),true);
+  assert.equal(relay.restrictedRecipientOk(seq,ids[c],b),false);
+  assert.equal(relay.restrictedRecipientOk(seq,ids[b],c),false);
+  assert.equal((await relay.adapterInbox(b)).messages.length,1);
+  assert.equal((await relay.adapterAck(b,[key])).acked,1);
+  assert.equal((await relay.adapterGroupSend(a,msg,expect)).receipt.duplicate,true);
+  db.prepare("DELETE FROM acceptance_recipients WHERE message_seq=? AND recipient=?").run(seq,b);
+  assert.equal(relay.restrictedRecipientOk(seq,ids[c],b),false,"missing group proof cannot restore single-peer release");
+  pass("hosted group acceptance marks restricted delivery; exact handle/GUID, room and receipt pinned");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

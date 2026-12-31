@@ -213,7 +213,9 @@ Enrollment is receive-only by default: it grants neither outbound sends
 nor room administration. Any explicit `mcp_outbound` policy is a
 **separate owner decision**, checked by the existing outbound enforcement.
 On compatible versions, a [version 3 multi-scope grant](../adapter/local/README.md#optional-multi-peer-and-multi-room-scope)
-can pin specific peer/room pairs and shared daily limits.
+can pin specific peer/room pairs and shared daily limits. Version 4
+optionally adds the [explicit group roster](../adapter/local/README.md#optional-pinned-group-room-messages),
+not a dynamic broadcast. The roster is a separate owner decision.
 Existing room membership is unchanged; the authorized room admin must
 invite the new GUID according to each room's invitation policy.
 

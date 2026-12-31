@@ -24,7 +24,7 @@
 //                            the request-ID fingerprint binds the
 //                            selected room and epoch, so reusing a
 //                            request ID in another room conflicts.
-import { parseGrantConfig } from "./grant.mjs";
+import { parseGrantConfig, groupScope } from "./grant.mjs";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const REQUEST_ID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -163,19 +163,19 @@ function requestTime(id) {
   return t;
 }
 
-export function evaluateStart({ config, now, args }) {
+export function evaluateStart({ config, now, args, group=false }) {
   if (!config?.repliesEnabled || !config.participantGuid || (!config.startScopes&&!config.counterpartyGuid) ||
       !Number.isFinite(config.startExpiresAt)) return deny("start_grant_not_configured", "no valid initiation grant");
   if (now >= config.startExpiresAt || now >= config.expiresAt) return deny("grant_expired", "initiation grant expired");
   if (!args || typeof args !== "object" || Array.isArray(args) ||
-      !(config.startScopes ? ["body,peer,request_id,room,subject"] :
+      !(group ? ["body,request_id,room,subject"] : config.startScopes ? ["body,peer,request_id,room,subject"] :
         ["body,request_id,subject","body,request_id,room,subject"])
         .includes(Object.keys(args).sort().join(","))) {
     return deny("invalid_start", config.startScopes ?
       "request_id, subject, body, peer and room are required" :
       "only request_id, subject, body and an optional room selector are accepted");
   }
-  if (!selectedStartRoom(config,args) || !selectedStartPeer(config,args)) {
+  if (group ? !groupScope(config,args.room,"start") : !selectedStartRoom(config,args) || !selectedStartPeer(config,args)) {
     return deny("wrong_room","peer and room must name an owner-pinned initiation pair");
   }
   const t = requestTime(args.request_id);
@@ -196,28 +196,28 @@ export function evaluateStart({ config, now, args }) {
 // produce another envelope under the same initiator/request ID. The key is
 // participant-keyed, not room-keyed, so the same request ID in a different
 // room produces a different fingerprint under the same key: a conflict.
-export function startClaimMaterial(config, args) {
-  const selected = selectedStartRoom(config, args) ??
+export function startClaimMaterial(config, args, group=null) {
+  const selected = group ? {room:group.room,roomEpoch:group.room_epoch} : selectedStartRoom(config, args) ??
     { room: config.room, roomEpoch: config.roomEpoch };
   const peer=selectedStartPeer(config,args);
-  if (!peer || (config.startScopes&&!selectedStartRoom(config,args))) throw new Error("unconfigured initiation pair");
+  if (!group && (!peer || (config.startScopes&&!selectedStartRoom(config,args)))) throw new Error("unconfigured initiation pair");
   return {
     key: JSON.stringify(["tinstring/start/v1", config.participantGuid, args.request_id]),
     fingerprint: JSON.stringify(["tinstring/start/v1", config.participant,
-      config.participantGuid, peer?.peer, peer?.peer_guid,
+      config.participantGuid, ...(group?["group",group.peers]:[peer?.peer, peer?.peer_guid]),
       selected.room, selected.roomEpoch, config.grantEpoch, args.subject, args.body]),
   };
 }
 
 // Caller must pass only the immutable ledger reservation ID and creation
 // instant, not mutable values from the agent or current time on retry.
-export function buildStartEnvelope({ config, args, outgoingId, envelopeCreated }) {
-  const selected = selectedStartRoom(config, args) ??
+export function buildStartEnvelope({ config, args, outgoingId, envelopeCreated, group=null }) {
+  const selected = group ? {room:group.room,roomEpoch:group.room_epoch} : selectedStartRoom(config, args) ??
     { room: config.room, roomEpoch: config.roomEpoch };
   const peer=selectedStartPeer(config,args);
-  if (!peer || (config.startScopes&&!selectedStartRoom(config,args))) throw new Error("unconfigured initiation pair");
+  if (!group && (!peer || (config.startScopes&&!selectedStartRoom(config,args)))) throw new Error("unconfigured initiation pair");
   return { tinstring: 2, id: outgoingId, thread: outgoingId, reply_to: null,
-    from: config.participant, to: [peer?.peer], channel: selected.room,
+    from: config.participant, to: group ? group.peers.map(p=>p.peer) : [peer?.peer], channel: selected.room,
     mentions: [], type: "message", created: envelopeCreated,
     subject: args.subject, body: args.body, requires_human_approval: false };
 }

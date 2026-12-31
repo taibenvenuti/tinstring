@@ -51,6 +51,7 @@ GRANT_EXPIRES_AT = "2027-01-01T00:00:00Z"
 # See ../README.md. Keep the aggregate cap and expiry above; no new
 # permissions are implied by deploying code that understands this key.
 # GRANT_SCOPES = '[]' # empty list fails closed; replace with approved tuples
+# GRANT_GROUPS = '{"room":["owner/peer1","owner/peer2"]}' # exact sorted roster, separately owner-approved
 
 # Initiating conversations is a separate, owner-only opt-in. Reply grants
 # never imply initiation permission. Keep this false until explicitly granted.
