@@ -267,6 +267,78 @@ def storage_provenance():
     print("PASS stored room proof survives restart; no legacy inference; stale release/ack denied; legacy unchanged; proof deleted with tombstone")
 
 
+async def multi_peer_room():
+    # Keep the independent transport-rate ceiling above the grant cap
+    # so both racing requests reach the aggregate acceptance boundary.
+    async with fixture(4, rate_burst=20) as (d, (a,b,c,admin)):
+        room2="second-room"
+        for room in (ROOM,room2):
+            assert (await client.channel_command(admin,"channel_create",room,
+                     members=[a["handle"],b["handle"],c["handle"]]))["kind"]=="channel_ok"
+        ws,_,auth=await client._authed_ws(a)
+        epochs={r["channel"]:r["room_epoch"] for r in auth["snapshot"]["channels"]}
+        await ws.close()
+        def scope(peer,room,**flags):
+            return {"peer":peer["handle"],"peer_guid":peer["expected_guid"],
+                    "room":room,"room_epoch":epochs[room],"reply":True,"start":True,**flags}
+        sb,sc=scope(b,ROOM),scope(c,room2)
+        def msg(sender,recipient,room,subject,**kw):
+            return client.make_message(sender,recipient,channel=room,subject=subject,body="Fixture",**kw)
+        # One prior legacy send remains counted across the v3 grant change.
+        update(d,a,room_grant(a,b,epochs[ROOM],reply_daily=3,start_daily=2))
+        old=await execute(a,msg(a,b["handle"],ROOM,"Legacy start"))
+        assert old["kind"]=="sent",old
+        multi={"sender_guid":a["expected_guid"],"scopes":[sb,sc],
+               "expires_at":"2099-01-01T00:00:00Z","reply_daily":3,"start_daily":2,"total_daily":3}
+        cfg={**a,"outbound":{"scopes":[sb,sc]}}
+        start_args={"request_id":client.new_id(),"subject":"Start","body":"Fixture"}
+        selected={**start_args,"peer":c["handle"],"room":room2}
+        async with host(d,cfg,"-multi-preflight") as (_,call):
+            denied=await call("start",selected)
+            assert denied["state"]=="prepared" and denied["reason"]=="restricted_relay_authority_unavailable",denied
+        assert (await sync_pending(c))["ack_frames_submitted"]==0
+        for invalid in ({**multi,"scopes":[sb,sb]},
+                        {**multi,"scopes":[sb,{**sc,"peer_guid":sb["peer_guid"]}]},
+                        {**multi,"scopes":[sb,{**sc,"room":ROOM}]},
+                        {**multi,"scopes":[{**sb,"peer":b["handle"]+"\n"}]},
+                        {**multi,"total_daily":0},{**multi,"peer":b["handle"]}):
+            update(d,a,invalid)
+            assert (await execute(a,msg(a,b["handle"],ROOM,"Invalid grant")) )["code"]=="mcp_not_enrolled"
+        update(d,a,multi)
+        assert (await execute(a,msg(a,b["handle"],room2,"Cross-pair")) )["code"]=="mcp_scope_denied"
+        assert (await execute(a,msg(a,c["handle"],ROOM,"Cross-pair")) )["code"]=="mcp_scope_denied"
+        parents=[]
+        for peer,room in ((b,ROOM),(c,room2)):
+            m=msg(peer,a["handle"],room,"Parent")
+            assert (await execute(peer,m))["kind"]=="sent"
+            parents.append({"from":peer["handle"],"id":m["id"]})
+        async with host(d,cfg,"-multi") as (tools,call):
+            assert len((await call("status"))["outbound_scopes"])==2
+            assert (await call("sync"))["ack_frames_submitted"]==2
+            assert {"peer","room"} <= set(tools["tinstring_local_start"].inputSchema["required"])
+            assert (await call("start",{**start_args,"peer":b["handle"],"room":room2}))["error"]=="local_boundary"
+            started=await call("start",selected)
+            assert started["state"]=="accepted",started
+            assert await call("start",selected)==started
+            assert (await call("start",{**start_args,"peer":b["handle"],"room":ROOM}))["detail"]=="request_id_conflict"
+            reply_args={"request_id":client.new_id(),"key":parents[0],"subject":"Reply B","body":"Fixture"}
+            assert (await call("reply",reply_args))["state"]=="accepted"
+            blocked=await call("reply",{**reply_args,"request_id":client.new_id(),"key":parents[1]})
+            assert blocked["state"]=="denied" and blocked["reason"]=="mcp_quota_exhausted",blocked
+        with sqlite3.connect(d/"relay.db") as db:
+            assert db.execute("SELECT operation,accepted FROM mcp_daily_acceptance WHERE guid=? ORDER BY operation",
+                              (a["expected_guid"],)).fetchall()==[("reply",1),("start",2)]
+        assert (await sync_pending(b))["ack_frames_submitted"]==2 # legacy start + reply
+        assert (await sync_pending(c))["ack_frames_submitted"]==1 # selected start
+        assert (await sync_pending(c))["ack_frames_submitted"]==0
+        update(d,a,{**multi,"start_daily":4,"total_daily":4})
+        raced=await asyncio.gather(execute(a,msg(a,b["handle"],ROOM,"One slot B")),
+                                   execute(a,msg(a,c["handle"],room2,"One slot C")))
+        assert sum(r["kind"]=="sent" for r in raced)==1,raced
+        assert sum(r.get("code")=="mcp_quota_exhausted" for r in raced)==1,raced
+        print("PASS actual SDK multi-peer scope select, no cross-pair, shared legacy counters, aggregate cap and durable intent; raw concurrent cross-peer cap")
+
+
 async def main():
     await actual_room()
     await room_recreation()
@@ -275,6 +347,7 @@ async def main():
     await atomic_room_proof()
     await late_membership()
     storage_provenance()
+    await multi_peer_room()
 
 
 if __name__=="__main__":

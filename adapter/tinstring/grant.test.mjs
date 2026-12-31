@@ -345,3 +345,33 @@ test("multi-room grant config fails closed", () => {
   assert.deepEqual(c.rooms, ["tinstring", "axiolint"]);
   assert.equal(c.room, "tinstring");
 });
+
+test("explicit v3 hosted pairs fail closed on ambiguous pins or mixed legacy fields",()=>{
+  const base={...ENV,GRANT_PARTICIPANT_GUID:"11111111-1111-4111-8111-111111111111"};
+  delete base.GRANT_ROOM;delete base.GRANT_COUNTERPARTY;
+  const a={peer:"owner/lodra",peer_guid:"22222222-2222-4222-8222-222222222222",
+    room:"agents-room",room_epoch:"0123456789abcdef0123456789abcdef",reply:true,start:true};
+  const b={peer:"owner/openclaw/1",peer_guid:"33333333-3333-4333-8333-333333333333",
+    room:"tinstring",room_epoch:"1123456789abcdef0123456789abcdef",reply:true,start:false};
+  const scopes=[a,b];
+  const parse=(list,over={})=>parseGrantConfig({...base,GRANT_SCOPES:JSON.stringify(list),...over});
+  const cfg=parse(scopes).config;
+  assert.equal(cfg.maxPerDay,10);
+  assert.deepEqual(cfg.scopes,scopes);
+  for(const list of [[],[a,a],[a,{...b,peer_guid:a.peer_guid}],
+    [a,{...b,peer:a.peer}],[a,{...b,room:a.room}],
+    [{...a,peer_guid:a.peer_guid+"\n"}],[{...a,room_epoch:a.room_epoch+"\n"}],
+    [{...a,peer:a.peer+"\n"}],[{...a,start:true,reply:false}],[{...a,extra:true}]])
+    assert.equal(parse(list).error.code,"grant_not_configured");
+  for(const extra of [{GRANT_ROOM:a.room},{GRANT_COUNTERPARTY:a.peer},
+    {GRANT_START_ROOM_EPOCH:a.room_epoch},{GRANT_PARTICIPANT_GUID:"not-a-guid"}])
+    assert.equal(parse(scopes,extra).error.code,"grant_not_configured");
+  assert.equal(parseGrantConfig({...base,GRANT_SCOPES:"{"}).error.code,"grant_not_configured");
+  const target={...TARGET,key:{...TARGET.key,from:b.peer},from:b.peer,from_guid:b.peer_guid,
+    from_guid_verified:true,channel:b.room};
+  assert.equal(attempt({config:cfg,target,replyTo:target.key}).allow,true);
+  assert.deepEqual(buildReplyEnvelope({config:cfg,target,body:"reply"}).to,[b.peer]);
+  assert.equal(attempt({config:cfg,target:{...target,channel:a.room},replyTo:target.key}).code,"wrong_room");
+  assert.equal(attempt({config:cfg,target:{...target,from_guid_verified:false},replyTo:target.key}).code,"sender_identity_unverified");
+  assert.equal(attempt({config:cfg,target:{...target,from_guid:a.peer_guid},replyTo:target.key}).code,"guid_mismatch");
+});

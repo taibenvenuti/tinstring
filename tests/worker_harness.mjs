@@ -3076,4 +3076,80 @@ pass("identical retry after restart");
   pass("supplemental rotation, deliberate removal, historical identity reservation and re-enrollment preserve primary");
 }
 
+// Version 3 restricts individual peer/room pairs and shares existing
+// durable per-agent operation counters plus an aggregate cap.
+{
+  const a="multi/agent/1",b="multi/agent/2",c="multi/agent/3",admin="multi/human/1";
+  const ids=Object.fromEntries([a,b,c,admin].map(h=>[h,crypto.randomUUID()]));
+  const entries=Object.fromEntries([a,b,c,admin].map(h=>[h,{token_sha256:sha256(h),
+    identity_type:h===admin?"human":"agent",guid:ids[h]}]));
+  const env={...makeEnv(),PARTICIPANTS:JSON.stringify(entries)};
+  const db=new DatabaseSync(":memory:");let ctx=mockCtx(db),relay=new TinstringRelay(ctx,env);
+  let aw=(await connect(relay,ctx,a,a)).ws,bw=(await connect(relay,ctx,b,b)).ws,
+    cw=(await connect(relay,ctx,c,c)).ws,ow=(await connect(relay,ctx,admin,admin)).ws;
+  const r1="multi-one",r2="multi-two";
+  for(const room of [r1,r2]){
+    await relay.webSocketMessage(ow,JSON.stringify({kind:"channel_create",channel:room,members:[a,b,c]}));
+    ow.take("channel_ok");
+  }
+  const e1=relay.roomEpoch(r1),e2=relay.roomEpoch(r2);
+  const scope=(peer,room,epoch)=>({peer,peer_guid:ids[peer],reply:true,start:true,room,room_epoch:epoch});
+  const sb=scope(b,r1,e1),sc=scope(c,r2,e2),direct={peer:c,peer_guid:ids[c],reply:true,start:false};
+  const fixed={sender_guid:ids[a],expires_at:"2099-01-01T00:00:00Z",reply_daily:3,start_daily:2};
+  const config=g=>{entries[a].mcp_outbound=g;env.PARTICIPANTS=JSON.stringify(entries);};
+  const make=(peer,room,subject,extra={})=>message(a,peer,subject,{channel:room,...extra});
+  // A v2 start must consume v3's same shared quota, not reset it.
+  config({...fixed,...sb});
+  const original=make(b,r1,"Legacy start"), first=await send(relay,aw,original);
+  assert.equal(first.kind,"sent");
+  const valid={...fixed,scopes:[sb,sc,direct],total_daily:3};
+  for(const bad of [
+    {...valid,total_daily:undefined},{...valid,total_daily:1001},
+    {...valid,peer:b},{...valid,scopes:[]},{...valid,scopes:[sb,sb]},
+    {...valid,scopes:[sb,{...sb,room:r2,room_epoch:e2,peer_guid:ids[c]}]},
+    {...valid,scopes:[sb,{...sc,peer_guid:ids[b]}]},
+    {...valid,scopes:[sb,{...sc,room:r1,room_epoch:e2}]},
+    {...valid,scopes:[sb,{...sc,peer_guid:ids[c]+"\n"}]},
+    {...valid,scopes:[{...sb,room_epoch:null}]},
+    {...valid,scopes:[{...sb,reply:"true"}]},
+    {...valid,scopes:[{...sb,room:undefined}]},
+  ]){
+    config(bad);
+    assert.equal((await send(relay,aw,make(b,r1,"invalid config"))).code,"mcp_not_enrolled");
+  }
+  config(valid);
+  aw=(await connect(relay,ctx,a,a)).ws;
+  assert.equal(relay.mcpCapabilityVersion(relay.participants().get(a)),3);
+  assert.equal((await send(relay,aw,make(b,r2,"Cross product denied"))).code,"mcp_scope_denied");
+  assert.equal((await send(relay,aw,make(c,r1,"Other cross product"))).code,"mcp_scope_denied");
+  assert.equal((await send(relay,aw,make([b,c],r1,"No broadcast"))).code,"mcp_wrong_peer");
+  assert.equal((await send(relay,aw,make(c,null,"Direct start not granted"))).code,"mcp_operation_denied");
+  const parent=message(c,a,"C parent",{channel:r2});
+  assert.equal((await send(relay,cw,parent)).kind,"sent");
+  const reply=make(c,r2,"Reply C",{thread:parent.thread,reply_to:{from:c,id:parent.id}});
+  assert.equal((await send(relay,aw,{...reply,id:ulid(),to:[b],channel:r1})).code,"mcp_bad_parent");
+  const rep=await send(relay,aw,reply);
+  assert.equal(rep.kind,"sent");
+  const two=make(c,r2,"Second start"), second=await send(relay,aw,two);
+  assert.equal(second.kind,"sent");
+  assert.equal((await send(relay,aw,make(b,r1,"Start cap"))).code,"mcp_quota_exhausted");
+  const p2=message(b,a,"B parent",{channel:r1});assert.equal((await send(relay,bw,p2)).kind,"sent");
+  assert.equal((await send(relay,aw,make(b,r1,"Aggregate cap",{thread:p2.thread,reply_to:{from:b,id:p2.id}}))).code,"mcp_quota_exhausted");
+  assert.equal((await send(relay,aw,two)).duplicate,true);
+  assert.equal((await send(relay,aw,{...two,to:[b],channel:r1})).code,"id_conflict");
+  assert.equal((await send(relay,aw,original)).duplicate,true);
+  assert.deepEqual(db.prepare("SELECT operation,accepted FROM mcp_daily_acceptance WHERE guid=? ORDER BY operation").all(ids[a]).map(r=>[r.operation,r.accepted]),[["reply",1],["start",2]]);
+  ctx=mockCtx(db);relay=new TinstringRelay(ctx,env);aw=(await connect(relay,ctx,a,a)).ws;
+  assert.equal((await send(relay,aw,make(b,r1,"Restart cap"))).code,"mcp_quota_exhausted");
+  const pin={participant_guid:ids[a],peer:c,peer_guid:ids[c],room:r2,room_epoch:e2};
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"mcp_receipt",message:two,mcp_expect:{...pin,peer_guid:ids[b]}}));
+  assert.equal(aw.take("error").code,"mcp_pin_mismatch");
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"mcp_receipt",message:two,mcp_expect:pin}));
+  assert.equal(aw.take("mcp_receipt_result").receipt.seq,second.seq);
+  config({...valid,scopes:[sb,direct]});
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"mcp_receipt",message:two,mcp_expect:pin}));
+  assert.equal(aw.take("error").code,"mcp_scope_denied");
+  pass("v3 restricted grant exact tuple selection, malformed batch denial, per-scope operations, shared legacy counters, aggregate cap, restart and receipt pinning");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

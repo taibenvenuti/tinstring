@@ -2141,7 +2141,37 @@ export class TinstringRelay extends DurableObjectBase {
 
   mcpCapabilityVersion(entry) {
     const grant = entry?.mcp_outbound;
+    if (isObject(grant) && Object.hasOwn(grant,"scopes")) return 3;
     return isObject(grant) && (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch")) ? 2 : 1;
+  }
+
+  // Version 3 enumerates exact peer/room tuples, not a cross product of
+  // separate peer and room lists. Validate the entire grant before use.
+  mcpMultiScopes(grant, handle) {
+    const fields = ["sender_guid","scopes","expires_at","reply_daily","start_daily","total_daily"];
+    if (Object.keys(grant).length !== fields.length ||
+        !fields.every(k => Object.hasOwn(grant,k)) ||
+        !Number.isInteger(grant.total_daily) || grant.total_daily < 1 || grant.total_daily > 1000 ||
+        !Array.isArray(grant.scopes) || !grant.scopes.length || grant.scopes.length > 32) return null;
+    const seen = new Set(), peers = new Map(), guids = new Map(), epochs = new Map();
+    for (const scope of grant.scopes) {
+      if (!isObject(scope)) return null;
+      const roomScoped = Object.hasOwn(scope,"room") || Object.hasOwn(scope,"room_epoch");
+      const keys = ["peer","peer_guid","reply","start",...(roomScoped?["room","room_epoch"]:[])];
+      if (Object.keys(scope).length !== keys.length || !keys.every(k=>Object.hasOwn(scope,k)) ||
+          !isValidHandle(scope.peer) || /\s/.test(scope.peer) || scope.peer === handle ||
+          typeof scope.peer_guid !== "string" || scope.peer_guid.length !== 36 ||
+          !normalizeGuid(scope.peer_guid) || ![scope.reply,scope.start].every(v=>typeof v==="boolean") ||
+          (roomScoped && (typeof scope.room!=="string" || scope.room.match(CHANNEL_RE)?.[0]!==scope.room ||
+            typeof scope.room_epoch!=="string" || scope.room_epoch.length!==32 || !/^[a-f0-9]{32}$/.test(scope.room_epoch)))) return null;
+      const guid=normalizeGuid(scope.peer_guid), key=JSON.stringify([scope.peer,scope.room??null]);
+      if (seen.has(key) || (peers.has(scope.peer)&&peers.get(scope.peer)!==guid) ||
+          (guids.has(guid)&&guids.get(guid)!==scope.peer) ||
+          (roomScoped&&epochs.has(scope.room)&&epochs.get(scope.room)!==scope.room_epoch)) return null;
+      seen.add(key);peers.set(scope.peer,guid);guids.set(guid,scope.peer);
+      if (roomScoped) epochs.set(scope.room,scope.room_epoch);
+    }
+    return grant.scopes;
   }
 
   mcpAcceptance(handle, initial, socketState, envelope, clientExpect = null, lookupOnly = false) {
@@ -2156,19 +2186,32 @@ export class TinstringRelay extends DurableObjectBase {
     }
     if (!restricted) return clientExpect == null ? {} : denied("mcp_not_enrolled", "restricted relay authority required");
     const grant = entry.mcp_outbound;
-    const fields = ["sender_guid", "peer", "peer_guid", "reply", "start", "expires_at", "reply_daily", "start_daily"];
-    const roomScoped = isObject(grant) && (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch"));
-    if (roomScoped) fields.push("room","room_epoch");
-    if (this._participantsSyncFailed || !isObject(grant) || Object.keys(grant).length !== fields.length ||
-        !fields.every(k => Object.hasOwn(grant, k)) || entry.identity_type !== "agent" ||
+    if (this._participantsSyncFailed || !isObject(grant) || entry.identity_type !== "agent" ||
         normalizeGuid(grant.sender_guid) !== entry.guid || !entry.guid ||
         (socketState && socketState.identityType !== "agent") ||
-        !isValidHandle(grant.peer) || grant.peer === handle || !normalizeGuid(grant.peer_guid) ||
-        ![grant.reply, grant.start].every(v => typeof v === "boolean") ||
-        ![grant.reply_daily, grant.start_daily].every(v => Number.isInteger(v) && v >= 1 && v <= 1000)) {
+        ![grant.reply_daily, grant.start_daily].every(v => Number.isInteger(v) && v >= 1 && v <= 1000))
       return denied("mcp_not_enrolled", "valid restricted outbound enrollment required");
+    let scope=grant;
+    const multi=Object.hasOwn(grant,"scopes");
+    if (multi) {
+      if (typeof grant.sender_guid !== "string" || grant.sender_guid.length !== 36)
+        return denied("mcp_not_enrolled","valid restricted outbound enrollment required");
+      const scopes=this.mcpMultiScopes(grant,handle);
+      if (!scopes) return denied("mcp_not_enrolled","invalid multi-scope outbound enrollment");
+      if (envelope.to.length!==1 || !scopes.some(s=>s.peer===envelope.to[0]))
+        return denied("mcp_wrong_peer","recipient is not a pinned counterparty");
+      scope=scopes.find(s=>s.peer===envelope.to[0] && (s.room??null)===envelope.channel);
+      if (!scope) return denied("mcp_scope_denied","peer and room are not a pinned pair");
+    } else {
+      const fields=["sender_guid","peer","peer_guid","reply","start","expires_at","reply_daily","start_daily"];
+      if (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch")) fields.push("room","room_epoch");
+      if (Object.keys(grant).length!==fields.length || !fields.every(k=>Object.hasOwn(grant,k)) ||
+          !isValidHandle(grant.peer) || grant.peer===handle || !normalizeGuid(grant.peer_guid) ||
+          ![grant.reply,grant.start].every(v=>typeof v==="boolean"))
+        return denied("mcp_not_enrolled","valid restricted outbound enrollment required");
     }
-    const room = roomScoped ? grant.room : null, epoch = roomScoped ? grant.room_epoch : null;
+    const roomScoped = Object.hasOwn(scope,"room");
+    const room = roomScoped ? scope.room : null, epoch = roomScoped ? scope.room_epoch : null;
     if (roomScoped && (typeof room !== "string" || room.match(CHANNEL_RE)?.[0] !== room ||
         typeof epoch !== "string" || epoch.length!==32 || !/^[a-f0-9]{32}$/.test(epoch)))
       return denied("mcp_not_enrolled", "valid pinned room incarnation required");
@@ -2178,7 +2221,7 @@ export class TinstringRelay extends DurableObjectBase {
       return denied("mcp_not_enrolled", "valid UTC expiry required");
     const now = Date.now();
     if (!lookupOnly && now >= Date.parse(expiry)) return denied("mcp_expired", "outbound enrollment expired");
-    const peer = grant.peer, peerGuid = normalizeGuid(grant.peer_guid);
+    const peer = scope.peer, peerGuid = normalizeGuid(scope.peer_guid);
     if (clientExpect != null && (!isObject(clientExpect) || Object.keys(clientExpect).length!==pinFields.length ||
         !pinFields.every(k=>Object.hasOwn(clientExpect,k)) ||
         (roomScoped && (clientExpect.room!==room || clientExpect.room_epoch!==epoch)) ||
@@ -2195,7 +2238,7 @@ export class TinstringRelay extends DurableObjectBase {
         return denied("not_member","both pinned participants must be current room members");
     }
     const key = envelope.reply_to, op = key === null ? "start" : "reply";
-    if (!lookupOnly && !grant[op]) return denied("mcp_operation_denied", "operation is not enrolled");
+    if (!lookupOnly && !scope[op]) return denied("mcp_operation_denied", "operation is not enrolled");
     if (key === null) {
       if (envelope.thread !== envelope.id) return denied("mcp_bad_parent", "start must create its own thread");
     } else if (lookupOnly) {
@@ -2213,7 +2256,7 @@ export class TinstringRelay extends DurableObjectBase {
           parentEnvelope.to.length!==1 || parentEnvelope.to[0]!==handle)
         return denied("mcp_bad_parent", "parent is not eligible scoped mail");
     }
-    return { quota: { guid: entry.guid, peerGuid, op, day: Math.floor(now/DAY_MS), cap: grant[op+"_daily"] } };
+    return { quota: { guid: entry.guid, peerGuid, op, day: Math.floor(now/DAY_MS), cap: grant[op+"_daily"], totalCap: multi ? grant.total_daily : null } };
   }
 
   async route(handle, identity, ws, msg, clientExpect = null, lookupOnly = false) {
@@ -2425,6 +2468,11 @@ export class TinstringRelay extends DurableObjectBase {
       if (quota) {
         const count = this.sql.exec("SELECT accepted FROM mcp_daily_acceptance WHERE guid=? AND operation=? AND utc_day=?",quota.guid,quota.op,quota.day).toArray()[0]?.accepted ?? 0;
         if (count>=quota.cap) return { error: { code:"mcp_quota_exhausted", detail:"daily operation limit reached" } };
+        if (quota.totalCap !== null && (this.sql.exec(
+            "SELECT COALESCE(SUM(accepted),0) AS total FROM mcp_daily_acceptance WHERE guid=? AND utc_day=?",
+            quota.guid,quota.day).toArray()[0]?.total ?? 0)>=quota.totalCap)
+          return {error:{code:"mcp_quota_exhausted",detail:"shared daily message limit reached"}};
+
         this.sql.exec("INSERT INTO mcp_daily_acceptance VALUES (?,?,?,1) ON CONFLICT(guid,operation,utc_day) DO UPDATE SET accepted=accepted+1",quota.guid,quota.op,quota.day);
       }
       this.sql.exec(
@@ -3051,7 +3099,29 @@ export class TinstringRelay extends DurableObjectBase {
           "reply; refusing");
       }
     }
+    // A multi-scope hosted reply makes a second, exact-pair lookup
+    // before consulting its durable receipt ledger. This proves current
+    // room/peer pins even on a duplicate receipt; older relays omit the
+    // marker and the new adapter fails closed. New sends also recheck
+    // through adapterPinError at their insert boundary.
+    if (exp.reply_room_epoch) {
+      const pinError=this.adapterPinError(handle,expect);
+      if (pinError) return this.adapterDenied(handle,pinError.code,pinError.detail);
+      if (key.from!==exp.counterparty_handle || row.channel!==exp.reply_room ||
+          this.roomEpoch(exp.reply_room)!==exp.reply_room_epoch ||
+          this.acceptedRoomEpoch(row.seq)!==exp.reply_room_epoch)
+        return this.adapterDenied(handle,"room_identity_mismatch","parent room incarnation differs from the reply pin");
+      if (!this.memberRole(exp.reply_room,handle)||!this.memberRole(exp.reply_room,key.from))
+        return this.adapterDenied(handle,"not_member","both pinned participants must be current room members");
+      if (!fromGuidVerified||fromGuid!==exp.counterparty_guid||
+          !this.acceptedRecipient(row.seq,handle,exp.participant_guid)||
+          !envelope||
+          !Array.isArray(envelope.to)||envelope.to.length!==1||envelope.to[0]!==handle||
+          envelope.requires_human_approval!==false)
+        return this.adapterDenied(handle,"invalid_reply","no eligible verified delivered parent");
+    }
     return { ok: true, participant: handle, found: true, message: {
+      ...(exp.reply_room_epoch?{reply_scope_verified:true}:{}),
       key: { from: key.from, id: key.id },
       seq: row.seq,
       channel: row.channel,

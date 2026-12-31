@@ -502,7 +502,19 @@ policy. For direct scope the exact fields are `sender_guid`, `peer`, `peer_guid`
 and example](adapter/local/README.md#optional-direct-outbound-authority).
 A room scope additionally requires both `room` (valid channel name) and
 `room_epoch` (32 lowercase hex characters). These two fields are all-or-nothing;
-there is one configured scope, not a combination of direct and room routes.
+these are the legacy version 1 (direct) and version 2 (room) single-scope
+formats, unchanged. Version 3 is an alternative exact object with
+`sender_guid`, `scopes`, `expires_at`, `reply_daily`, `start_daily`,
+and `total_daily` (1–1000). The `scopes` array contains 1–32 objects with
+`peer`, `peer_guid`, `reply`, `start`, and optionally the paired
+`room` and `room_epoch`; omitting both selects direct mail. Each object
+grants exactly one peer/room pair, not the Cartesian product of peers and
+rooms. Duplicate pairs, conflicting GUIDs for a handle, reusing a GUID
+for a different handle, inconsistent epochs for the same room, unknown
+fields and invalid pins deny the entire enrollment. Operation switches
+are per pair; the expiry and operation counters are shared by all pairs.
+The total cap counts both replies and starts, including prior legacy
+acceptances in the same UTC day, and never resets on scope changes.
 This restricts the *relay credential*, not just an MCP tool filter. The
 relay persists restricted GUID and credential-digest markers; malformed,
 expired or omitted grants cannot silently restore unrestricted authority.
@@ -510,15 +522,18 @@ Use a new GUID and distinct credential for a different enrollment.
 
 - Authenticated `auth_ok` includes `mcp_outbound: {"version":1,"restricted":true}`
   for a direct restricted enrollment, or the same shape with `version:2`
-  for a room-scoped enrollment. This indicates enforcement support,
+  for a room-scoped enrollment, or `version:3` for the alternative
+  multi-scope format. This indicates enforcement support,
   **not** an available or unexpired send grant. A client must not send using
   the restricted local workflow if that marker is absent.
 - An optional `mcp_expect` member of a `send` frame pins the client owner’s
   `{participant_guid,peer,peer_guid}` for direct, additionally `room,room_epoch`
   for room scope. If supplied, it must exactly match
-  the current restricted enrollment at acceptance. It cannot broaden scope.
-- A restricted send is one ordinary message to the configured peer in the
-  exact configured direct or room scope. The relay validates the current
+  one currently granted exact pair at acceptance. Version 3 still uses
+  a single selected set of pins per request, never a list. It cannot
+  broaden scope.
+- A restricted send is one ordinary message to a single configured peer in
+  an exact configured direct or room scope. The relay validates the current
   sender/peer GUIDs, explicit operation, expiry and daily cap at acceptance.
   Room scope additionally verifies the current incarnation and membership of
   both peers. Room mutation, broadcast, mentions, approval-required mail and
@@ -543,6 +558,8 @@ Use a new GUID and distinct credential for a different enrollment.
   return the original receipt without another charge; conflicts and
   missing current identity proofs are denied. The quota counts by sender
   GUID, operation and UTC day, and survives restarts/config changes.
+  Version 3 applies a shared total limit in the same acceptance
+  transaction using those same counters.
 - `{"kind":"mcp_receipt","message":<exact original envelope>,"mcp_expect":<pins>}`
   queries acceptance without a new send or quota charge. A matching current
   verified acceptance returns `{"kind":"mcp_receipt_result","state":"accepted","receipt":...}`;

@@ -46,6 +46,11 @@ GRANT_EXPIRES_AT = "2027-01-01T00:00:00Z"
 # tinstring_oauth_check (participant_guid) / tinstring_inbox (from_guid).
 # GRANT_PARTICIPANT_GUID = "REPLACE_WITH_PARTICIPANT_GUID"
 # GRANT_COUNTERPARTY_GUID = "REPLACE_WITH_COUNTERPARTY_GUID"
+# Multi-peer alternative: remove every legacy peer/room/start-room pin
+# and set GRANT_SCOPES to a JSON list of exact peer/GUID/room/epoch pairs.
+# See ../README.md. Keep the aggregate cap and expiry above; no new
+# permissions are implied by deploying code that understands this key.
+# GRANT_SCOPES = '[]' # empty list fails closed; replace with approved tuples
 
 # Initiating conversations is a separate, owner-only opt-in. Reply grants
 # never imply initiation permission. Keep this false until explicitly granted.
@@ -55,7 +60,9 @@ STARTS_ENABLED = "false"
 # GRANT_START_EXPIRES_AT = "2027-01-01T00:00:00Z" # no later than reply expiry
 # GRANT_MAX_STARTS_PER_DAY = "3" # explicit owner choice, 0..1000
 # GRANT_START_COOLDOWN_SECONDS = "600" # explicit owner choice, 0..86400
-# Both GRANT_PARTICIPANT_GUID and GRANT_COUNTERPARTY_GUID are required for starts.
+# Legacy start grants require both GRANT_PARTICIPANT_GUID and GRANT_COUNTERPARTY_GUID.
+# GRANT_SCOPES mode requires the participant GUID and the peer/epoch pins
+# in each tuple; do not set legacy counterparty or START_ROOM_EPOCH vars.
 
 [[services]]
 binding = "OAUTH_AUTHORITY"

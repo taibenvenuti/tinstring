@@ -170,3 +170,22 @@ test("start room epochs must match reply room epoch pins where configured",()=>{
     GRANT_START_ROOM_EPOCH:"22222222222222222222222222222222"})
     .error,undefined);
 });
+
+test("v3 initiation explicitly selects a granted peer and room with one immutable request key",()=>{
+  const env={...ENV};for(const k of ["GRANT_ROOM","GRANT_COUNTERPARTY","GRANT_COUNTERPARTY_GUID","GRANT_START_ROOM_EPOCH"])delete env[k];
+  const a={peer:"owner/lodra",peer_guid:"22222222-2222-4222-8222-222222222222",
+    room:"agents-room",room_epoch:"0123456789abcdef0123456789abcdef",reply:true,start:true};
+  const b={peer:"owner/openclaw/1",peer_guid:"33333333-3333-4333-8333-333333333333",
+    room:"tinstring",room_epoch:"1123456789abcdef0123456789abcdef",reply:true,start:true};
+  const c={...b,room:a.room,room_epoch:a.room_epoch,start:false};
+  const config=parseStartGrant({...env,GRANT_SCOPES:JSON.stringify([a,b,c])}).config;
+  assert.equal(config.maxStartsPerDay,4);assert.equal(config.maxPerDay,10);
+  assert.equal(attempt({config}).code,"invalid_start");
+  assert.equal(attempt({config,args:{...args,peer:b.peer,room:a.room}}).code,"wrong_room");
+  const aa={...args,peer:a.peer,room:a.room},bb={...args,peer:b.peer,room:b.room};
+  assert.equal(attempt({config,args:aa}).allow,true);assert.equal(attempt({config,args:bb}).allow,true);
+  const x=startClaimMaterial(config,aa),y=startClaimMaterial(config,bb);
+  assert.equal(x.key,y.key);assert.notEqual(x.fingerprint,y.fingerprint);
+  const envB=buildStartEnvelope({config,args:bb,outgoingId:ulid(NOW),envelopeCreated:new Date(NOW).toISOString()});
+  assert.deepEqual(envB.to,[b.peer]);assert.equal(envB.channel,b.room);
+});

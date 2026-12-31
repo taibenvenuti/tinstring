@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from outbound import outbound_config, submit, outcome, exchange
+from outbound import outbound_config, outbound_scopes, submit, outcome, exchange
 from local_sync import (binding, dedicated_path, sync_pending, list_local,
                         read_local_message, mark_local_read, LocalBoundaryError,
                         client)
@@ -26,7 +26,7 @@ def load_config():
         raise LocalBoundaryError("TINSTRING_LOCAL_CONFIG is required")
     path = Path(value).expanduser()
     try:
-        cfg = client.read_owner_config(path, limit=8192)
+        cfg = client.read_owner_config(path, limit=16384)
     except client.ConfigFileError as exc:
         raise LocalBoundaryError(str(exc)) from None
     required = {"handle", "token", "relay_url", "expected_guid", "inbox_db"}
@@ -44,6 +44,9 @@ def load_config():
 def create_server(cfg):
     mcp = FastMCP("tinstring-local")
     grant = outbound_config(cfg)
+    scopes = outbound_scopes(grant)
+    reply_enabled = any(s["reply"] for s in scopes)
+    start_enabled = any(s["start"] for s in scopes)
     ro = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                          idempotentHint=True, openWorldHint=False)
     local_write = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
@@ -54,13 +57,17 @@ def create_server(cfg):
     @mcp.tool(annotations=ro)
     def tinstring_local_status() -> dict:
         """Report configured local participant; no network or data change."""
-        result = {"participant": cfg["handle"], "send_enabled": bool(grant and (grant["reply"] or grant["start"])),
+        result = {"participant": cfg["handle"], "send_enabled": reply_enabled or start_enabled,
                   "network_checked": False}
         if grant is not None:
-            result.update({"outbound_peer": grant["peer"], "reply_configured": grant["reply"],
-                           "start_configured": grant["start"], "relay_authority_verified": False})
-            if "room" in grant:
-                result.update(outbound_room=grant["room"], outbound_room_epoch=grant["room_epoch"])
+            result.update({"reply_configured": reply_enabled,
+                           "start_configured": start_enabled, "relay_authority_verified": False})
+            if "scopes" in grant:
+                result["outbound_scopes"] = scopes
+            else:
+                result["outbound_peer"] = grant["peer"]
+                if "room" in grant:
+                    result.update(outbound_room=grant["room"], outbound_room_epoch=grant["room_epoch"])
         return result
 
     @mcp.tool(annotations=network_write)
@@ -117,7 +124,7 @@ def create_server(cfg):
         Body = Annotated[str, Field(max_length=20000)]
         random_id = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                     idempotentHint=False, openWorldHint=False)
-        if grant["reply"] or grant["start"]:
+        if reply_enabled or start_enabled:
             @mcp.tool(annotations=random_id)
             def tinstring_local_new_request_id() -> dict:
                 """Generate one fresh request ID for a new intentional send. Keep
@@ -125,24 +132,36 @@ def create_server(cfg):
                 for an uncertain outcome."""
                 return {"request_id": client.new_id()}
 
-        if grant["start"]:
-            @mcp.tool(annotations=network_write)
-            async def tinstring_local_start(request_id: RequestId, subject: Subject, body: Body) -> dict:
-                """Start one ordinary message within the owner-pinned direct or room scope.
-                Requires matching restricted authority at the relay. The same
-                ID never sends twice; uncertain outcomes require reconcile."""
+        if start_enabled:
+            async def start_request(request_id, subject, body, **selection):
                 try:
-                    return await submit(cfg, request_id, "start", subject, body)
+                    return await submit(cfg, request_id, "start", subject, body, **selection)
                 except LocalBoundaryError as exc:
                     return {"error": "local_boundary", "detail": str(exc), "automatic_retry": False}
                 except Exception:
                     return {"error": "outbound_unavailable", "automatic_retry": False}
 
-        if grant["reply"]:
+            if "scopes" in grant:
+                @mcp.tool(annotations=network_write)
+                async def tinstring_local_start(request_id: RequestId, subject: Subject, body: Body,
+                                                peer: str, room: str | None) -> dict:
+                    """Start within an exact owner-pinned pair; explicitly select
+                    peer and room (null for direct). Reuse the same ID and
+                    selectors; uncertain outcomes require reconcile."""
+                    return await start_request(request_id, subject, body, peer=peer, room=room)
+            else:
+                @mcp.tool(annotations=network_write)
+                async def tinstring_local_start(request_id: RequestId, subject: Subject, body: Body) -> dict:
+                    """Start within the owner's single pinned direct or room
+                    scope. Requires matching restricted authority at the
+                    relay; uncertain outcomes require reconcile."""
+                    return await start_request(request_id, subject, body)
+
+        if reply_enabled:
             @mcp.tool(annotations=network_write)
             async def tinstring_local_reply(request_id: RequestId, key: ScopedKey, subject: Subject, body: Body) -> dict:
                 """Reply to one verified scoped message from the owner-pinned
-                peer. Recipient, channel and thread are not caller-selected; the
+                peer. Recipient, channel and thread come from the parent, not caller selection; the
                 relay independently verifies the accepted parent and grant."""
                 try:
                     return await submit(cfg, request_id, "reply", subject, body, key.model_dump(by_alias=True))

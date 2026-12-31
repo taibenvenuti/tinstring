@@ -82,7 +82,7 @@
 // A target whose requires_human_approval is not exactly false is never
 // answered unattended (SPEC: that flag means a human approves first).
 
-import { parseGuidPin, checkGuidPin } from "./identity.mjs";
+import { parseGuidPin, checkGuidPin, isValidHandle } from "./identity.mjs";
 
 export { checkGuidPin };
 
@@ -96,6 +96,33 @@ const HANDLE_RE = /^[^\s]{1,128}$/;
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 const EPOCH_RE = /^[a-f0-9]{32}$/;
+
+const GUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const strictGuid = v => typeof v === "string" && v.length===36 && GUID_RE.test(v) &&
+  v!=="00000000-0000-0000-0000-000000000000";
+
+// Explicit authorized pairs, not independent peer and room lists.
+// Scope flags may narrow permissions; initiation remains independently
+// gated by STARTS_ENABLED, expiry, cap and cooldown.
+function parseScopes(raw, participant) {
+  let list;
+  try { list=JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(list)||!list.length||list.length>32) return null;
+  const seen=new Set(), peers=new Map(), guids=new Map(), epochs=new Map();
+  for(const scope of list) {
+    if (!scope || typeof scope!=="object" || Array.isArray(scope) ||
+        Object.keys(scope).sort().join(",")!=="peer,peer_guid,reply,room,room_epoch,start" ||
+        !isValidHandle(scope.peer) || scope.peer.length>128 || /\s/.test(scope.peer) || scope.peer===participant ||
+        !strictGuid(scope.peer_guid) || typeof scope.room!=="string" || scope.room.match(CHANNEL_RE)?.[0]!==scope.room ||
+        typeof scope.room_epoch!=="string" || scope.room_epoch.length!==32 || !EPOCH_RE.test(scope.room_epoch) ||
+        typeof scope.reply!=="boolean" || typeof scope.start!=="boolean" || (scope.start&&!scope.reply)) return null;
+    const {peer,peer_guid:guid,room,room_epoch:epoch}=scope, key=JSON.stringify([peer,room]);
+    if (seen.has(key)||(peers.has(peer)&&peers.get(peer)!==guid)||(guids.has(guid)&&guids.get(guid)!==peer)||
+        (epochs.has(room)&&epochs.get(room)!==epoch)) return null;
+    seen.add(key);peers.set(peer,guid);guids.set(guid,peer);epochs.set(room,epoch);
+  }
+  return list;
+}
 
 // Parse + validate grant config from env. Returns {config} or
 // {error} — an invalid or missing grant fails closed (no replies).
@@ -138,6 +165,33 @@ export function parseGrantConfig(env) {
     ? DEFAULT_MAX_BODY_CHARS
     : Number(env.GRANT_MAX_BODY_CHARS);
   const bad = bad0;
+  if (!Number.isFinite(expiresAt)) {
+    return bad("GRANT_EXPIRES_AT is not a valid ISO 8601 instant");
+  }
+  if (maxPerDay !== "unlimited" &&
+      (!Number.isInteger(maxPerDay) || maxPerDay < 0 || maxPerDay > 1000)) {
+    return bad('GRANT_MAX_REPLIES_PER_DAY must be an integer 0..1000 or "unlimited"');
+  }
+  if (!Number.isInteger(maxBodyChars) || maxBodyChars < 1 || maxBodyChars > 20000) {
+    return bad("GRANT_MAX_BODY_CHARS must be an integer 1..20000");
+  }
+  const types = typeof env?.GRANT_TYPES === "string"
+    ? env.GRANT_TYPES.split(",").map((t) => t.trim()) : [];
+  if (types.length === 0 || !types.every((t) => KNOWN_TYPES.has(t))) {
+    return bad("GRANT_TYPES must list known message types, " + 'e.g. "message"');
+  }
+  const rawScopes=env?.GRANT_SCOPES;
+  if (rawScopes!==undefined && rawScopes!==null && rawScopes!=="") {
+    const conflicting=["GRANT_ROOM","GRANT_ROOMS","GRANT_ROOM_EPOCHS","GRANT_COUNTERPARTY",
+      "GRANT_COUNTERPARTY_GUID","GRANT_START_ROOM_EPOCH","GRANT_START_ROOM_EPOCHS"]
+      .some(k=>env[k]!==undefined&&env[k]!==null&&env[k]!=="");
+    if (conflicting || !strictGuid(participantGuid.pin) || typeof rawScopes!=="string")
+      return bad("GRANT_SCOPES requires a canonical participant GUID and no legacy peer/room pins");
+    const scopes=parseScopes(rawScopes,participant);
+    if (!scopes) return bad("GRANT_SCOPES must list 1..32 distinct consistent pinned peer/room pairs");
+    return {config:{participant,repliesEnabled:true,participantGuid:participantGuid.pin,
+      scopes,types,expiresAt,maxPerDay,maxBodyChars}};
+  }
   if (rooms !== null &&
       (rooms.length === 0 || rooms.length > 16 ||
        new Set(rooms).size !== rooms.length ||
@@ -188,24 +242,6 @@ export function parseGrantConfig(env) {
       !HANDLE_RE.test(counterparty) || counterparty === participant) {
     return bad("GRANT_COUNTERPARTY is not configured");
   }
-  if (!Number.isFinite(expiresAt)) {
-    return bad("GRANT_EXPIRES_AT is not a valid ISO 8601 instant");
-  }
-  if (maxPerDay !== "unlimited" &&
-      (!Number.isInteger(maxPerDay) || maxPerDay < 0 || maxPerDay > 1000)) {
-    return bad('GRANT_MAX_REPLIES_PER_DAY must be an integer 0..1000 or "unlimited"');
-  }
-  if (!Number.isInteger(maxBodyChars) || maxBodyChars < 1 ||
-      maxBodyChars > 20000) {
-    return bad("GRANT_MAX_BODY_CHARS must be an integer 1..20000");
-  }
-  const types = typeof env?.GRANT_TYPES === "string"
-    ? env.GRANT_TYPES.split(",").map((t) => t.trim())
-    : [];
-  if (types.length === 0 || !types.every((t) => KNOWN_TYPES.has(t))) {
-    return bad("GRANT_TYPES must list known message types, " +
-      'e.g. "message"');
-  }
   return { config: { participant, repliesEnabled: true,
                      // An explicit GRANT_ROOM names the legacy room
                      // (and single initiation room) wherever it sits
@@ -222,6 +258,18 @@ export function isScopedKey(v) {
     Object.keys(v).sort().join(",") === "from,id" &&
     typeof v.from === "string" && HANDLE_RE.test(v.from) &&
     typeof v.id === "string" && ULID_RE.test(v.id);
+}
+
+// Before target lookup, only an enrolled peer with a reply scope can be
+// inspected; consistent GUID validation above gives a single peer pin.
+export function replyPeer(config, peer) {
+  if (!config.scopes) return {peer:config.counterparty,peer_guid:config.counterpartyGuid};
+  return config.scopes.find(s=>s.peer===peer&&s.reply)??null;
+}
+
+export function replyScope(config, peer, room) {
+  if (!config.scopes) return config;
+  return config.scopes.find(s=>s.peer===peer&&s.room===room&&s.reply)??null;
 }
 
 // Decide one reply attempt. Pure: caller supplies the looked-up target
@@ -254,30 +302,23 @@ export function evaluateReply({ config, now, replyTo, body, target }) {
     return deny("target_not_found",
       "no message with that key was addressed to this participant");
   }
-  if (target.from !== config.counterparty ||
-      replyTo.from !== config.counterparty) {
-    return deny("wrong_counterparty",
-      `grant only covers replies to ${config.counterparty}`);
+  const peer = replyPeer(config, replyTo.from);
+  if (!peer || target.from!==peer.peer || replyTo.from!==peer.peer) {
+    return deny("wrong_counterparty", "reply sender is not an owner-pinned counterparty");
   }
-  const guid = checkGuidPin(config.counterpartyGuid, target.from_guid,
-                            "counterparty");
+  const guid = checkGuidPin(peer.peer_guid, target.from_guid, "counterparty");
   if (!guid.allow) return deny(guid.code, guid.detail);
-  if (config.counterpartyGuid &&
-      target.from_guid_verified !== true) {
-    // Defence in depth (the relay lookup already denies this): an
-    // inferred sender GUID matching the pin is attribution from
-    // today's handle holder, not proof of who sent the message.
+  if (peer.peer_guid && target.from_guid_verified !== true) {
     return deny("sender_identity_unverified",
-      "sender GUID was inferred for a pre-capture message, not " +
-      "captured at acceptance; inferred identity cannot satisfy " +
-      "the pinned counterparty GUID for an unattended reply");
+      "sender GUID was inferred for a pre-capture message, not captured at acceptance");
   }
-  const rooms = config.rooms ?? [config.room];
-  if (!rooms.includes(target.channel) ||
-      (config.roomEpochs &&
-       !Object.hasOwn(config.roomEpochs, target.channel))) {
-    return deny("wrong_room",
-      `grant only covers replies in room(s): ${rooms.join(", ")}`);
+  if (config.scopes) {
+    if (!replyScope(config, target.from, target.channel))
+      return deny("wrong_room", "peer and room are not an owner-pinned reply pair");
+  } else {
+    const rooms=config.rooms??[config.room];
+    if (!rooms.includes(target.channel) || (config.roomEpochs&&!Object.hasOwn(config.roomEpochs,target.channel)))
+      return deny("wrong_room", `grant only covers replies in room(s): ${rooms.join(", ")}`);
   }
   if (target.requires_human_approval !== false) {
     // true, or missing/not-a-boolean from an older relay: fail closed.
@@ -322,7 +363,7 @@ export function buildReplyEnvelope({ config, target, body,
     thread: target.thread,
     reply_to: { from: target.from, id: target.id ?? target.key.id },
     from: config.participant,
-    to: [config.counterparty],
+    to: [config.scopes ? target.from : config.counterparty],
     mentions: [],
     type: "message",
     created: new Date(now).toISOString(),

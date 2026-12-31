@@ -145,7 +145,9 @@ Check the receipt's `queued_for`, sync the local MCP receiver and select
 the scoped key from its inbox. Direct-only enrollment is the default
 for local MCP outbound. To send in a room instead, configure the separate
 [one-room grant](adapter/local/README.md#optional-one-room-scope) with
-the exact room incarnation and one pinned peer. To reply with local MCP,
+the exact room incarnation and one pinned peer, or the
+[multi-scope grant](adapter/local/README.md#optional-multi-peer-and-multi-room-scope)
+for multiple exact peer/room pairs on compatible versions. To reply with local MCP,
 sync, select the actual scoped key, create a new request ID, then call
 `tinstring_local_reply` only if both local and relay grants
 permit it. For room-capable clients or hosted MCP, use the room workflow below.

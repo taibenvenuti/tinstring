@@ -50,11 +50,11 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { READ_SCOPE, ownerAllowed, checkResult } from "./policy.mjs";
-import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey }
-  from "./grant.mjs";
+import { parseGrantConfig, evaluateReply, buildReplyEnvelope, isScopedKey,
+  replyPeer, replyScope } from "./grant.mjs";
 import { ReplyLedger } from "./ledger.mjs";
 import { parseStartGrant, evaluateStart, startClaimMaterial, buildStartEnvelope,
-  selectedStartRoom } from "./start-grant.mjs";
+  selectedStartRoom, selectedStartPeer } from "./start-grant.mjs";
 import { parseGuidPin, checkGuidPin, cleanDisplayName, displayLabel }
   from "./identity.mjs";
 
@@ -105,7 +105,7 @@ async function audit(record) {
 // atomically with the operation. Returns {expect} (possibly empty)
 // or {denial: {code, detail}} for a set-but-malformed pin (fail
 // closed locally; the relay also rejects malformed pins).
-function relayExpect({ counterparty = null } = {}) {
+function relayExpect({ counterparty = null, counterpartyGuid = undefined } = {}) {
   const participant = parseGuidPin(
     env.GRANT_PARTICIPANT_GUID, "GRANT_PARTICIPANT_GUID");
   if (participant.error) {
@@ -116,7 +116,7 @@ function relayExpect({ counterparty = null } = {}) {
   if (participant.pin) expect.participant_guid = participant.pin;
   if (counterparty) {
     const cp = parseGuidPin(
-      env.GRANT_COUNTERPARTY_GUID, "GRANT_COUNTERPARTY_GUID");
+      counterpartyGuid ?? env.GRANT_COUNTERPARTY_GUID, "GRANT_COUNTERPARTY_GUID");
     if (cp.error) {
       return { denial: { code: "grant_not_configured",
                          detail: cp.error } };
@@ -156,8 +156,11 @@ async function replyTool({ reply_to, body }) {
 
     // GUID pins ride into the relay RPCs below and are enforced by
     // the relay inside lookup/send — no separate pre-check to race.
+    const peer=replyPeer(config,reply_to?.from);
+    if (!peer) return await deny(isScopedKey(reply_to)?"wrong_counterparty":"missing_reply_to",
+      "reply_to must name an owner-pinned counterparty and exact message key");
     const { expect, denial: pinDenial } =
-      relayExpect({ counterparty: config.counterparty });
+      relayExpect({ counterparty:peer.peer,counterpartyGuid:peer.peer_guid });
     if (pinDenial) return await deny(pinDenial.code, pinDenial.detail);
 
     // Verify the target with the relay before trusting caller claims:
@@ -188,6 +191,15 @@ async function replyTool({ reply_to, body }) {
     const verdict = evaluateReply({ config, now: Date.now(),
                                     replyTo: reply_to, body, target });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
+    const scope = replyScope(config,target.from,target.channel);
+    if (config.scopes) {
+      const verified=await env.RELAY.lookup(config.participant,reply_to,{
+        ...expect,reply_room:scope.room,reply_room_epoch:scope.room_epoch});
+      if (!verified.ok) return await deny(verified.error.code,verified.error.detail);
+      if (!verified.found || verified.message?.reply_scope_verified!==true)
+        return await deny("room_identity_mismatch","relay did not verify the exact reply scope");
+      if (Date.now()>=config.expiresAt) return await deny("grant_expired","reply grant expired during lookup");
+    }
 
     // Transactional claim: daily cap + duplicate guard, atomically.
     claimKey = await sha256Hex(
@@ -281,9 +293,9 @@ async function replyTool({ reply_to, body }) {
     // travels the same way and is rechecked at that boundary, so a
     // send delayed past expiry inserts nothing. No separate
     // pre-check to race.
-    const sendExpect = config.roomEpochs
+    const sendExpect = config.scopes || config.roomEpochs
       ? { ...expect, reply_room: target.channel,
-          reply_room_epoch: config.roomEpochs[target.channel],
+          reply_room_epoch: config.scopes ? scope.room_epoch : config.roomEpochs[target.channel],
           reply_grant_expires_at: config.expiresAt }
       : { ...expect, reply_grant_expires_at: config.expiresAt };
     const sent = await env.RELAY.send(
@@ -378,7 +390,9 @@ async function startTool(args) {
     const verdict = evaluateStart({ config, now, args });
     if (!verdict.allow) return await deny(verdict.code, verdict.detail);
     const selected = selectedStartRoom(config, args);
+    const peer = selectedStartPeer(config,args);
     base.room = selected.room;
+    base.peer = peer.peer;
     base.room_epoch = selected.roomEpoch;
     const material = startClaimMaterial(config, args);
     claimKey = await sha256Hex(material.key);
@@ -431,7 +445,7 @@ async function startTool(args) {
     // a send delayed past expiry inserts nothing. No separate
     // pre-check to race.
     const expect = { participant_guid: config.participantGuid,
-      counterparty_handle: config.counterparty, counterparty_guid: config.counterpartyGuid,
+      counterparty_handle: peer.peer, counterparty_guid: peer.peer_guid,
       start_room: selected.room, start_room_epoch: selected.roomEpoch,
       start_grant_expires_at: Math.min(config.startExpiresAt,
                                        config.expiresAt) };
@@ -570,7 +584,7 @@ const streamable = createMcpHandler(() => {
 
   mcp.registerTool("tinstring_reply", {
     description: "Reply by text to a message in the inbox, inside the " +
-      "owner's standing grant (fixed room and counterparty, expiry " +
+      "owner's standing grant (pinned peer and room pair, expiry " +
       "and daily cap enforced server-side). reply_to is the scoped " +
       "key {from, id} of the message being answered (from is the " +
       "handle, not the display name). Anything outside the grant " +
@@ -592,13 +606,15 @@ const streamable = createMcpHandler(() => {
 
   // This is a separate capability: absence is the default even on an
   // enabled reply adapter. The owner's existing reply_to schema is unchanged.
-  if (parseStartGrant(env).config) {
+  const startConfig=parseStartGrant(env).config;
+  if (startConfig) {
     mcp.registerTool("tinstring_start", {
       description: "Start a text conversation ONLY within the owner's separately enabled pinned initiation grant. " +
-        "The room argument may only select among owner-pinned initiation rooms (required when more than one is pinned; no other destination can be selected). Persist a fresh request_id ULID before calling; any retry must use the exact same ID, room, subject and body. " +
+        "Select only owner-pinned initiation pairs. Multi-peer grants require both peer and room; legacy grants require room when more than one is pinned. Persist a fresh request_id ULID before calling; any retry must use the exact same ID, peer, room, subject and body. " +
         "A denied start or unknown outcome is not permission to change the request or bypass budgets. " + DISPLAY_RULE,
       inputSchema: z.object({request_id:z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
-        room:z.string().min(1).max(64).optional(),
+        room:startConfig.startScopes?z.string().min(1).max(64):z.string().min(1).max(64).optional(),
+        ...(startConfig.startScopes?{peer:z.string().min(1).max(128)}:{}),
         subject:z.string().min(1),body:z.string().min(1)}).strict(),
       annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
     }, startTool);
