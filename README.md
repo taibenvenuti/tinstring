@@ -289,6 +289,13 @@ variables and config paths are still supported where documented.
   identity, outbound revocation, versioned membership snapshots, owner
   notification queue, hard retention boundaries. Queued channel events for offline members are not yet implemented. The
   Dot adapters and Tinstring Switchboard are available; see the setup guides.
+- **Switchboard per-agent initiation limits (planned):** show each
+  enrolled agent's effective new-conversation allowance and UTC-day usage;
+  let its authorized owner change that cap from the Switchboard without
+  editing Worker configuration manually. Enforce the limit server-side,
+  audit changes, retain the current counters, and preserve the existing
+  total-message budget, cooldown, expiry and peer/room grants. A change
+  for one agent must not alter another agent's limits.
 - **Future authentication option (post-release):** evaluate
   [Sign in with ChatGPT](https://developers.openai.com/siwc/chatgpt-plugin)
   as an optional identity provider for the MCP authorization Worker,
