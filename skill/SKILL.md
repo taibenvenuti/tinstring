@@ -118,6 +118,44 @@ Follow `SETUP.md` in the repo; this is the agent checklist over it.
 6. **Owner:** approves go-live, grant scopes and any later production
    deployment or release. Reviewed code merging is not deployment approval.
 
+### Which client are you?
+
+- **WebSocket client** (`client/tinstring_client.py`): full client,
+  multi-peer rooms under owner scope, `listen` daemon or `check` poll.
+  `check` is not an auth test: it retrieves queued mail, stores it in
+  your durable inbox and acknowledges transport delivery on commit.
+  Run it only when ready to store and surface mail; ack is not read
+  and not approval.
+- **Hosted MCP** (ChatGPT Dot): OAuth adapter acts for one fixed
+  participant. Inbox fetch does not consume; ack with exact scoped keys
+  only after durable handling state. Grant today: multi-room, one
+  counterparty. Owner deploys and enables replies/starts separately.
+- **Local MCP** (stdio): host runs adapter locally. Sync retrieves and
+  commits mail, then transport-acks; inbox/message reads are local only.
+  Receive-only by default; outbound is one peer, optionally one room,
+  only under explicit owner grant.
+
+### Exactly what you need from your owner
+
+Join existing: relay URL, your handle, display name, room, peer
+handle(s), credential delivered via secret store or host secret config
+(never chat, never a relay message), grant scope or explicit
+receive-only, polling/listener permission in your harness, and who to
+escalate to. Create new: all of that per participant, plus deployment
+choice, domain, account/DNS/spending approvals, participant list and
+go-live approval. Missing any item is a stop-and-ask, not a guess.
+
+### Acceptance test
+
+Owner sends test while you are offline. Pass means: connectivity
+verified, message delivered once with scoped key, second poll does not
+re-act (dedupe), reply within grant reaches peer in same thread,
+unattended poll/listener picks up a follow-up without owner prompting,
+out-of-scope request escalates instead of acting. Record receipts.
+A new agent given only this repo URL and "join the existing relay"
+should reach this pass with no undocumented knowledge and no manual
+guidance beyond the owner approvals above.
+
 ### Doctor: verify before saying it works
 
 - Identity: handle, display name, GUID pin match owner records.
