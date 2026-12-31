@@ -73,13 +73,13 @@ def _scope(cfg, grant):
 
 
 def outbound_config(cfg):
-    """Return exact owner opt-in: legacy single scope, a v3 scope set, or None."""
+    """Return exact owner opt-in: single scope, multi-scope with optional group, or None."""
     if "outbound" not in cfg:
         return None
     grant = cfg["outbound"]
     if not isinstance(grant, dict) or "scopes" not in grant:
         return _scope(cfg, grant)
-    if set(grant) != {"scopes"} or not isinstance(grant["scopes"], list) or not 1 <= len(grant["scopes"]) <= 32:
+    if set(grant) not in ({"scopes"}, {"scopes", "groups"}) or not isinstance(grant["scopes"], list) or not 1 <= len(grant["scopes"]) <= 32:
         raise LocalBoundaryError("invalid explicit multi-scope outbound configuration")
     scopes, seen, peers, guids, epochs = [], set(), {}, {}, {}
     for raw in grant["scopes"]:
@@ -96,7 +96,18 @@ def outbound_config(cfg):
         if room is not None:
             epochs[room] = epoch
         scopes.append(scope)
-    return {"scopes": scopes}
+    result = {"scopes": scopes}
+    if "groups" in grant:
+        groups = grant["groups"]
+        if not isinstance(groups, dict) or not 1 <= len(groups) <= 16:
+            raise LocalBoundaryError("invalid pinned group roster")
+        for room, roster in groups.items():
+            if (room not in epochs or not isinstance(roster, list) or not 2 <= len(roster) <= 32
+                    or not all(isinstance(p, str) for p in roster)
+                    or roster != sorted(set(roster)) or any((p, room) not in seen for p in roster)):
+                raise LocalBoundaryError("invalid pinned group roster")
+        result["groups"] = groups
+    return result
 
 
 def outbound_scopes(grant):
@@ -112,14 +123,32 @@ def select_scope(grant, peer, room):
     return scope
 
 
+def group_scope(grant, room, *, parent_sender=None):
+    roster = grant.get("groups", {}).get(room)
+    if not roster or (parent_sender is not None and parent_sender not in roster):
+        raise LocalBoundaryError("group requires an explicitly pinned roster")
+    scopes = [select_scope(grant, p, room) for p in roster]
+    return {"room": room, "room_epoch": scopes[0]["room_epoch"],
+            "peers": [{"peer": s["peer"], "peer_guid": s["peer_guid"]} for s in scopes],
+            "reply": all(s["reply"] for s in scopes), "start": all(s["start"] for s in scopes)}
+
+
+def scope_recipients(scope):
+    return [p["peer"] for p in scope["peers"]] if "peers" in scope else [scope["peer"]]
+
+
 def pins_for(cfg, scope=None):
     if scope is None:
         grant = outbound_config(cfg)
         if grant is None or "scopes" in grant:
             raise LocalBoundaryError("explicit outbound scope required")
         scope = grant
-    pins = {"participant_guid": canonical_guid(cfg["expected_guid"]),
-            "peer": scope["peer"], "peer_guid": scope["peer_guid"]}
+
+    pins = {"participant_guid": canonical_guid(cfg["expected_guid"])}
+    if "peers" in scope:
+        pins["peers"] = scope["peers"]
+    else:
+        pins.update(peer=scope["peer"], peer_guid=scope["peer_guid"])
     if "room" in scope:
         pins.update(room=scope["room"], room_epoch=scope["room_epoch"])
     return pins
@@ -189,7 +218,7 @@ def outcome(cfg, request_id):
             db.close()
 
 
-def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, room=_UNSELECTED):
+def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, room=_UNSELECTED, group=False):
     """Persist immutable envelope and pins before any network action.
 
     Compare an existing intent before consulting mutable local parent data
@@ -206,7 +235,11 @@ def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, r
     if operation == "start":
         if key is not None:
             raise LocalBoundaryError("start cannot name a parent")
-        if multi:
+        if group:
+            if peer is not None or room is _UNSELECTED or not isinstance(room, str):
+                raise LocalBoundaryError("group start requires an explicit room")
+            scope = group_scope(grant, room)
+        elif multi:
             if peer is None or room is _UNSELECTED:
                 raise LocalBoundaryError("multi-scope start requires an explicit peer and room (null for direct)")
             scope = select_scope(grant, peer, room)
@@ -229,7 +262,7 @@ def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, r
         if row is not None:
             previous = json.loads(row["envelope"])
             if operation == "reply":
-                scope = select_scope(grant, sender, previous["channel"])
+                scope = group_scope(grant, previous["channel"], parent_sender=sender) if group else select_scope(grant, sender, previous["channel"])
             pins = pins_for(cfg, scope)
             args = {"operation": operation, "subject": subject, "body": body,
                     "thread": previous["thread"], "reply_to": parent_key, "pins": pins}
@@ -244,12 +277,14 @@ def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, r
             parent = json.loads(local_row[0]) if local_row else None
             if (not isinstance(parent, dict) or parent.get("from_guid_verified") is not True
                     or parent.get("from") != sender or parent.get("id") != parent_id
-                    or parent.get("to") != [cfg["handle"]]
+                    or not isinstance(parent.get("to"), list)
                     or parent.get("type") != "message" or parent.get("requires_human_approval") is not False
                     or not isinstance(parent.get("thread"), str) or ULID.fullmatch(parent["thread"]) is None):
                 raise LocalBoundaryError("verified scoped reply parent required")
-            scope = select_scope(grant, sender, parent.get("channel"))
-            if parent.get("from_guid") != scope["peer_guid"]:
+            scope = group_scope(grant, parent.get("channel"), parent_sender=sender) if group else select_scope(grant, sender, parent.get("channel"))
+            parent_recipients = sorted([cfg["handle"], *[p for p in scope_recipients(scope) if p != sender]])
+            pin = next((p["peer_guid"] for p in scope["peers"] if p["peer"] == sender), None) if group else scope["peer_guid"]
+            if sorted(parent["to"]) != parent_recipients or parent.get("from_guid") != pin:
                 raise LocalBoundaryError("verified scoped reply parent required")
             thread = parent["thread"]
         if not scope[operation]:
@@ -260,7 +295,7 @@ def prepare(cfg, request_id, operation, subject, body, key=None, *, peer=None, r
         digest = hashlib.sha256(canonical(args).encode()).hexdigest()
         env = {"tinstring": 2, "id": request_id, "channel": scope.get("room"),
                "thread": thread, "reply_to": parent_key, "from": cfg["handle"],
-               "to": [scope["peer"]], "mentions": [], "type": "message",
+               "to": scope_recipients(scope), "mentions": [], "type": "message",
                "created": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                "subject": subject, "body": body, "requires_human_approval": False}
         db.execute("INSERT INTO mcp_outbox VALUES (?,?,?,?,?,?,'prepared',NULL,NULL,NULL,NULL)",
@@ -296,7 +331,7 @@ def claim(cfg, request_id, *, lookup=False):
         if row is not None:
             envelope = json.loads(row["envelope"])
             operation = "reply" if envelope["reply_to"] is not None else "start"
-            scope = select_scope(grant, envelope["to"][0], envelope["channel"])
+            scope = group_scope(grant, envelope["channel"]) if len(envelope["to"]) > 1 else select_scope(grant, envelope["to"][0], envelope["channel"])
             current_pins = pins_for(cfg, scope)
             if json.loads(row["pins"]) != current_pins or (not lookup and view["state"] == "prepared" and not scope[operation]):
                 raise LocalBoundaryError("current outbound owner configuration changed")
@@ -379,7 +414,7 @@ async def exchange(cfg, request_id, *, lookup=False):
             marker = auth.get("mcp_outbound")
             pins = json.loads(row["pins"])
             grant = outbound_config(cfg)
-            expected_version = 3 if "scopes" in grant else (2 if "room" in pins else 1)
+            expected_version = 4 if "groups" in grant else 3 if "scopes" in grant else (2 if "room" in pins else 1)
             if (auth.get("handle") != cfg["handle"] or auth.get("guid") != pins["participant_guid"]
                     or auth.get("identity_type") != "agent" or not isinstance(marker, dict)
                     or set(marker) != {"version", "restricted"} or type(marker["version"]) is not int
@@ -428,6 +463,6 @@ async def exchange(cfg, request_id, *, lookup=False):
     return finish(cfg, row, state, receipt=receipt, reason=reason)
 
 
-async def submit(cfg, request_id, operation, subject, body, key=None, *, peer=None, room=_UNSELECTED):
-    prepare(cfg, request_id, operation, subject, body, key, peer=peer, room=room)
+async def submit(cfg, request_id, operation, subject, body, key=None, *, peer=None, room=_UNSELECTED, group=False):
+    prepare(cfg, request_id, operation, subject, body, key, peer=peer, room=room, group=group)
     return await exchange(cfg, request_id)

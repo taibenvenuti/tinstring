@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from outbound import outbound_config, outbound_scopes, submit, outcome, exchange
+from outbound import outbound_config, outbound_scopes, group_scope, submit, outcome, exchange
 from local_sync import (binding, dedicated_path, sync_pending, list_local,
                         read_local_message, mark_local_read, LocalBoundaryError,
                         client)
@@ -64,6 +64,8 @@ def create_server(cfg):
                            "start_configured": start_enabled, "relay_authority_verified": False})
             if "scopes" in grant:
                 result["outbound_scopes"] = scopes
+                if "groups" in grant:
+                    result["outbound_groups"] = grant["groups"]
             else:
                 result["outbound_peer"] = grant["peer"]
                 if "room" in grant:
@@ -165,6 +167,25 @@ def create_server(cfg):
                 relay independently verifies the accepted parent and grant."""
                 try:
                     return await submit(cfg, request_id, "reply", subject, body, key.model_dump(by_alias=True))
+                except LocalBoundaryError as exc:
+                    return {"error": "local_boundary", "detail": str(exc), "automatic_retry": False}
+                except Exception:
+                    return {"error": "outbound_unavailable", "automatic_retry": False}
+
+        if any(group_scope(grant, room)["start"] for room in grant.get("groups", {})):
+            @mcp.tool(annotations=network_write)
+            async def tinstring_local_group_start(request_id: RequestId, subject: Subject, body: Body, room: str) -> dict:
+                """One group message to the exact owner-pinned roster in room.
+                Future room members are not included. No dynamic broadcast."""
+                return await start_request(request_id, subject, body, room=room, group=True)
+
+        if any(group_scope(grant, room)["reply"] for room in grant.get("groups", {})):
+            @mcp.tool(annotations=network_write)
+            async def tinstring_local_group_reply(request_id: RequestId, key: ScopedKey, subject: Subject, body: Body) -> dict:
+                """Reply to a verified group parent in its original thread, to
+                the same pinned participant roster excluding this sender."""
+                try:
+                    return await submit(cfg, request_id, "reply", subject, body, key.model_dump(by_alias=True), group=True)
                 except LocalBoundaryError as exc:
                     return {"error": "local_boundary", "detail": str(exc), "automatic_retry": False}
                 except Exception:

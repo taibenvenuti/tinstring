@@ -124,6 +124,29 @@ function parseScopes(raw, participant) {
   return list;
 }
 
+// A group is independent owner opt-in: named peers only, each with a
+// validated pair in this room. Adding a pair alone never extends a roster.
+function parseGroups(raw, scopes) {
+  let groups;
+  try { groups=JSON.parse(raw); } catch { return null; }
+  if (!groups || typeof groups!=="object" || Array.isArray(groups) ||
+      !Object.keys(groups).length || Object.keys(groups).length>16) return null;
+  for (const [room,roster] of Object.entries(groups)) {
+    if (!Array.isArray(roster) || roster.length<2 || roster.length>32 ||
+        !roster.every(p=>typeof p==="string"&&scopes.some(s=>s.peer===p&&s.room===room)) ||
+        JSON.stringify(roster)!==JSON.stringify([...new Set(roster)].sort())) return null;
+  }
+  return groups;
+}
+export function groupScope(config, room, operation) {
+  const roster=config?.groups && Object.hasOwn(config.groups,room) ? config.groups[room] : null;
+  if (!roster) return null;
+  const scopes=roster.map(p=>config.scopes.find(s=>s.peer===p && s.room===room));
+  if (!scopes.every(s=>s?.[operation])) return null;
+  return { room,room_epoch:scopes[0].room_epoch,
+    peers:scopes.map(({peer,peer_guid})=>({peer,peer_guid})) };
+}
+
 // Parse + validate grant config from env. Returns {config} or
 // {error} — an invalid or missing grant fails closed (no replies).
 export function parseGrantConfig(env) {
@@ -181,6 +204,8 @@ export function parseGrantConfig(env) {
     return bad("GRANT_TYPES must list known message types, " + 'e.g. "message"');
   }
   const rawScopes=env?.GRANT_SCOPES;
+  const rawGroups=env?.GRANT_GROUPS;
+  const groupConfigured=rawGroups!==undefined&&rawGroups!==null&&rawGroups!=="";
   if (rawScopes!==undefined && rawScopes!==null && rawScopes!=="") {
     const conflicting=["GRANT_ROOM","GRANT_ROOMS","GRANT_ROOM_EPOCHS","GRANT_COUNTERPARTY",
       "GRANT_COUNTERPARTY_GUID","GRANT_START_ROOM_EPOCH","GRANT_START_ROOM_EPOCHS"]
@@ -189,9 +214,12 @@ export function parseGrantConfig(env) {
       return bad("GRANT_SCOPES requires a canonical participant GUID and no legacy peer/room pins");
     const scopes=parseScopes(rawScopes,participant);
     if (!scopes) return bad("GRANT_SCOPES must list 1..32 distinct consistent pinned peer/room pairs");
+    const groups=groupConfigured ? parseGroups(rawGroups,scopes) : null;
+    if (groupConfigured && !groups) return bad("GRANT_GROUPS must name exact pinned room rosters");
     return {config:{participant,repliesEnabled:true,participantGuid:participantGuid.pin,
-      scopes,types,expiresAt,maxPerDay,maxBodyChars}};
+      scopes,types,expiresAt,maxPerDay,maxBodyChars,...(groups?{groups}:{})}};
   }
+  if (groupConfigured) return bad("GRANT_GROUPS requires GRANT_SCOPES");
   if (rooms !== null &&
       (rooms.length === 0 || rooms.length > 16 ||
        new Set(rooms).size !== rooms.length ||
@@ -349,7 +377,7 @@ export function ulid(now = Date.now()) {
 // Build the relay envelope for an allowed reply. Text-only, type
 // "message", addressed to the counterparty in the grant room, threaded
 // onto the target. The caller cannot influence any other field.
-export function buildReplyEnvelope({ config, target, body,
+export function buildReplyEnvelope({ config, target, body, group=null,
                                      now = Date.now(), id = null }) {
   const subject = target.subject
     ? ("Re: " + target.subject).slice(0, 200)
@@ -363,7 +391,7 @@ export function buildReplyEnvelope({ config, target, body,
     thread: target.thread,
     reply_to: { from: target.from, id: target.id ?? target.key.id },
     from: config.participant,
-    to: [config.scopes ? target.from : config.counterparty],
+    to: group ? group.peers.map(p=>p.peer) : [config.scopes ? target.from : config.counterparty],
     mentions: [],
     type: "message",
     created: new Date(now).toISOString(),

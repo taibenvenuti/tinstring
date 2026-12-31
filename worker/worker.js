@@ -2117,16 +2117,21 @@ export class TinstringRelay extends DurableObjectBase {
 
   restrictedRecipientOk(seq, guid, handle = null) {
     // Direct scoped mail pins identity; room scoped mail also pins the
-    // original incarnation, actual delivery and current membership.
+    // original incarnation, actual delivery and current membership. Group
+    // mail also binds each recipient handle/GUID pair at delivery/ack.
+    // Preserve the single-peer historical GUID rename semantics.
     return this.sql.exec(`SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?)
       OR EXISTS (
         SELECT 1 FROM acceptance_recipients a JOIN messages m ON m.seq=a.message_seq
-        WHERE a.message_seq=? AND a.guid=? AND (m.channel IS NULL OR EXISTS (
+        WHERE a.message_seq=? AND a.guid=?
+          AND (a.recipient=? OR CASE WHEN json_valid(m.recipients)
+            THEN json_array_length(m.recipients)=1 ELSE 0 END)
+          AND (m.channel IS NULL OR EXISTS (
           SELECT 1 FROM acceptance_rooms ar
           JOIN room_epochs re ON re.channel=m.channel AND re.epoch=ar.epoch
           JOIN channel_members cm ON cm.channel=m.channel AND cm.handle=?
           JOIN deliveries d ON d.message_seq=m.seq AND d.recipient=cm.handle
-          WHERE ar.message_seq=m.seq)))`,seq,seq,guid ?? null,handle).toArray().length > 0;
+          WHERE ar.message_seq=m.seq)))`,seq,seq,guid ?? null,handle,handle).toArray().length > 0;
   }
 
   acceptedRoomEpoch(seq) {
@@ -2141,14 +2146,14 @@ export class TinstringRelay extends DurableObjectBase {
 
   mcpCapabilityVersion(entry) {
     const grant = entry?.mcp_outbound;
-    if (isObject(grant) && Object.hasOwn(grant,"scopes")) return 3;
+    if (isObject(grant) && Object.hasOwn(grant,"scopes")) return Object.hasOwn(grant,"groups") ? 4 : 3;
     return isObject(grant) && (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch")) ? 2 : 1;
   }
 
   // Version 3 enumerates exact peer/room tuples, not a cross product of
   // separate peer and room lists. Validate the entire grant before use.
   mcpMultiScopes(grant, handle) {
-    const fields = ["sender_guid","scopes","expires_at","reply_daily","start_daily","total_daily"];
+    const fields = ["sender_guid","scopes","expires_at","reply_daily","start_daily","total_daily",...(Object.hasOwn(grant,"groups")?["groups"]:[])];
     if (Object.keys(grant).length !== fields.length ||
         !fields.every(k => Object.hasOwn(grant,k)) ||
         !Number.isInteger(grant.total_daily) || grant.total_daily < 1 || grant.total_daily > 1000 ||
@@ -2171,6 +2176,14 @@ export class TinstringRelay extends DurableObjectBase {
       seen.add(key);peers.set(scope.peer,guid);guids.set(guid,scope.peer);
       if (roomScoped) epochs.set(scope.room,scope.room_epoch);
     }
+    if (Object.hasOwn(grant,"groups")) {
+      if (!isObject(grant.groups) || !Object.keys(grant.groups).length || Object.keys(grant.groups).length>16) return null;
+      for (const [room,roster] of Object.entries(grant.groups)) {
+        if (!epochs.has(room) || !Array.isArray(roster) || roster.length<2 || roster.length>32 ||
+            !roster.every(p=>typeof p==="string" && seen.has(JSON.stringify([p,room]))) ||
+            JSON.stringify(roster)!==JSON.stringify([...new Set(roster)].sort())) return null;
+      }
+    }
     return grant.scopes;
   }
 
@@ -2191,17 +2204,26 @@ export class TinstringRelay extends DurableObjectBase {
         (socketState && socketState.identityType !== "agent") ||
         ![grant.reply_daily, grant.start_daily].every(v => Number.isInteger(v) && v >= 1 && v <= 1000))
       return denied("mcp_not_enrolled", "valid restricted outbound enrollment required");
-    let scope=grant;
+    let scope=grant, groupScopes=null;
     const multi=Object.hasOwn(grant,"scopes");
     if (multi) {
       if (typeof grant.sender_guid !== "string" || grant.sender_guid.length !== 36)
         return denied("mcp_not_enrolled","valid restricted outbound enrollment required");
       const scopes=this.mcpMultiScopes(grant,handle);
       if (!scopes) return denied("mcp_not_enrolled","invalid multi-scope outbound enrollment");
-      if (envelope.to.length!==1 || !scopes.some(s=>s.peer===envelope.to[0]))
-        return denied("mcp_wrong_peer","recipient is not a pinned counterparty");
-      scope=scopes.find(s=>s.peer===envelope.to[0] && (s.room??null)===envelope.channel);
-      if (!scope) return denied("mcp_scope_denied","peer and room are not a pinned pair");
+      if (envelope.to.length>1) {
+        if (!Object.hasOwn(grant,"groups")) return denied("mcp_wrong_peer","recipient is not a pinned counterparty");
+        const roster=grant.groups && Object.hasOwn(grant.groups,envelope.channel) ? grant.groups[envelope.channel] : null;
+        if (!roster || JSON.stringify(roster)!==JSON.stringify(envelope.to))
+          return denied("mcp_scope_denied","group requires the exact owner-pinned roster");
+        groupScopes=roster.map(p=>scopes.find(s=>s.peer===p && s.room===envelope.channel));
+        scope=groupScopes[0];
+      } else {
+        if (envelope.to.length!==1 || !scopes.some(s=>s.peer===envelope.to[0]))
+          return denied("mcp_wrong_peer","recipient is not a pinned counterparty");
+        scope=scopes.find(s=>s.peer===envelope.to[0] && (s.room??null)===envelope.channel);
+        if (!scope) return denied("mcp_scope_denied","peer and room are not a pinned pair");
+      }
     } else {
       const fields=["sender_guid","peer","peer_guid","reply","start","expires_at","reply_daily","start_daily"];
       if (Object.hasOwn(grant,"room") || Object.hasOwn(grant,"room_epoch")) fields.push("room","room_epoch");
@@ -2215,48 +2237,58 @@ export class TinstringRelay extends DurableObjectBase {
     if (roomScoped && (typeof room !== "string" || room.match(CHANNEL_RE)?.[0] !== room ||
         typeof epoch !== "string" || epoch.length!==32 || !/^[a-f0-9]{32}$/.test(epoch)))
       return denied("mcp_not_enrolled", "valid pinned room incarnation required");
-    const pinFields = ["participant_guid","peer","peer_guid",...(roomScoped?["room","room_epoch"]:[])];
+    const pinFields = groupScopes ? ["participant_guid","room","room_epoch","peers"] : ["participant_guid","peer","peer_guid",...(roomScoped?["room","room_epoch"]:[])];
     const expiry = grant.expires_at;
     if (typeof expiry !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(expiry) || expiry.startsWith("0000") || !Number.isFinite(Date.parse(expiry)) || new Date(expiry).toISOString() !== expiry.replace("Z", ".000Z"))
       return denied("mcp_not_enrolled", "valid UTC expiry required");
     const now = Date.now();
     if (!lookupOnly && now >= Date.parse(expiry)) return denied("mcp_expired", "outbound enrollment expired");
-    const peer = scope.peer, peerGuid = normalizeGuid(scope.peer_guid);
+    const selected=groupScopes??[scope];
+    const peerPins=new Map(selected.map(s=>[s.peer,normalizeGuid(s.peer_guid)]));
+    const peer=scope.peer, peerGuid=peerPins.get(peer);
+    const expectedPeers=[...peerPins].map(([peer,peer_guid])=>({peer,peer_guid}));
+    const matchesPeers=pins=>Array.isArray(pins) && pins.length===expectedPeers.length &&
+      pins.every((p,i)=>isObject(p) && Object.keys(p).length===2 &&
+        p.peer===expectedPeers[i].peer && p.peer_guid===expectedPeers[i].peer_guid);
     if (clientExpect != null && (!isObject(clientExpect) || Object.keys(clientExpect).length!==pinFields.length ||
         !pinFields.every(k=>Object.hasOwn(clientExpect,k)) ||
         (roomScoped && (clientExpect.room!==room || clientExpect.room_epoch!==epoch)) ||
-        normalizeGuid(clientExpect.participant_guid)!==entry.guid || clientExpect.peer!==peer ||
-        normalizeGuid(clientExpect.peer_guid)!==peerGuid))
+        normalizeGuid(clientExpect.participant_guid)!==entry.guid ||
+        (groupScopes ? !matchesPeers(clientExpect.peers) : clientExpect.peer!==peer ||
+         normalizeGuid(clientExpect.peer_guid)!==peerGuid)))
       return denied("mcp_pin_mismatch", "owner-supplied current identity pins do not match enrollment");
-    if (envelope.to.length !== 1 || envelope.to[0] !== peer || participants.get(peer)?.guid !== peerGuid)
+    if (JSON.stringify(envelope.to)!==JSON.stringify([...peerPins.keys()]) ||
+        [...peerPins].some(([h,g])=>participants.get(h)?.guid!==g))
       return denied("mcp_wrong_peer", "recipient is not the pinned counterparty");
     if (envelope.channel !== room || envelope.type !== "message" || envelope.requires_human_approval || envelope.mentions.length)
       return denied("mcp_scope_denied", "only ordinary messages within the pinned scope are enrolled");
     if (roomScoped) {
       if (this.roomEpoch(room)!==epoch) return denied("mcp_room_mismatch","current room incarnation does not match enrollment");
-      if (!this.memberRole(room,handle) || !this.memberRole(room,peer))
-        return denied("not_member","both pinned participants must be current room members");
+      if ([handle,...peerPins.keys()].some(h=>!this.memberRole(room,h)))
+        return denied("not_member","all pinned participants must be current room members");
     }
     const key = envelope.reply_to, op = key === null ? "start" : "reply";
-    if (!lookupOnly && !scope[op]) return denied("mcp_operation_denied", "operation is not enrolled");
+    if (!lookupOnly && !selected.every(s=>s[op])) return denied("mcp_operation_denied", "operation is not enrolled");
     if (key === null) {
       if (envelope.thread !== envelope.id) return denied("mcp_bad_parent", "start must create its own thread");
     } else if (lookupOnly) {
-      if (key.from !== peer) return denied("mcp_bad_parent", "reply receipt must name the pinned peer");
+      if (!peerPins.has(key.from)) return denied("mcp_bad_parent", "reply receipt must name a pinned peer");
     } else {
-      const parent = key.from === peer ? this.sql.exec(
-        "SELECT seq, payload, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?", peer,key.id).toArray()[0]:null;
+      const parent = peerPins.has(key.from) ? this.sql.exec(
+        "SELECT seq, payload, channel, thread, sender_guid, sender_guid_verified FROM messages WHERE sender=? AND id=?", key.from,key.id).toArray()[0]:null;
+      const parentRecipients=new Map([[handle,entry.guid],...[...peerPins].filter(([h])=>h!==key.from)]);
       if (!parent || parent.payload === null || parent.channel !== room || parent.thread !== envelope.thread ||
           (roomScoped && this.acceptedRoomEpoch(parent.seq)!==epoch) ||
-          Number(parent.sender_guid_verified)!==1 || parent.sender_guid !== peerGuid || !this.acceptedRecipient(parent.seq,handle,entry.guid))
+          Number(parent.sender_guid_verified)!==1 || parent.sender_guid !== peerPins.get(key.from) ||
+          [...parentRecipients].some(([h,g])=>!this.acceptedRecipient(parent.seq,h,g)))
         return denied("mcp_bad_parent", "no eligible verified delivered parent");
       let parentEnvelope;
       try { parentEnvelope = JSON.parse(parent.payload); } catch { return denied("mcp_bad_parent", "invalid parent"); }
       if (parentEnvelope.type !== "message" || parentEnvelope.requires_human_approval || !Array.isArray(parentEnvelope.to) ||
-          parentEnvelope.to.length!==1 || parentEnvelope.to[0]!==handle)
+          JSON.stringify([...parentEnvelope.to].sort())!==JSON.stringify([...parentRecipients.keys()].sort()))
         return denied("mcp_bad_parent", "parent is not eligible scoped mail");
     }
-    return { quota: { guid: entry.guid, peerGuid, op, day: Math.floor(now/DAY_MS), cap: grant[op+"_daily"], totalCap: multi ? grant.total_daily : null } };
+    return { quota: { guid: entry.guid, peerPins, op, day: Math.floor(now/DAY_MS), cap: grant[op+"_daily"], totalCap: multi ? grant.total_daily : null } };
   }
 
   async route(handle, identity, ws, msg, clientExpect = null, lookupOnly = false) {
@@ -2308,13 +2340,19 @@ export class TinstringRelay extends DurableObjectBase {
       if (dupPinError) return { error: dupPinError };
       authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
       if (authority.error) return authority;
+      if (isObject(expect) && Object.hasOwn(expect,"group_peers") &&
+          (!this.sql.exec("SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?",prior.seq).toArray().length ||
+           this.acceptedRoomEpoch(prior.seq)!==expect.group_room_epoch ||
+           Number(prior.sender_guid_verified)!==1 || prior.sender_guid!==normalizeGuid(expect.participant_guid) ||
+           expect.group_peers.some(p=>!this.acceptedRecipient(prior.seq,p.peer,normalizeGuid(p.peer_guid)))))
+        return {error:{code:"guid_mismatch",detail:"group receipt is not pinned to current identities and room"}};
       const scopedRoom=authority.quota && envelope.channel!==null;
       if (scopedRoom && this.acceptedRoomEpoch(prior.seq)!==this.roomEpoch(envelope.channel))
         return {error:{code:"mcp_room_mismatch",detail:"receipt is not from the pinned room incarnation"}};
       if ((lookupOnly || scopedRoom) && !this.sql.exec("SELECT 1 FROM restricted_mcp_messages WHERE message_seq=?",prior.seq).toArray().length)
         return {error:{code:"mcp_replay_identity",detail:"existing receipt is not a restricted acceptance"}};
       if (authority.quota && (Number(prior.sender_guid_verified)!==1 || prior.sender_guid!==authority.quota.guid ||
-          !this.acceptedRecipient(prior.seq,envelope.to[0],authority.quota.peerGuid)))
+          [...authority.quota.peerPins].some(([h,g])=>!this.acceptedRecipient(prior.seq,h,g))))
         return { error: { code:"mcp_replay_identity", detail:"existing receipt cannot be pinned to current identities" } };
       let receipt;
       try { receipt = JSON.parse(prior.receipt); } catch { receipt = null; }
@@ -2436,7 +2474,8 @@ export class TinstringRelay extends DurableObjectBase {
     authority = this.mcpAcceptance(handle, initial, socketState, envelope, clientExpect, lookupOnly);
     if (authority.error) return authority;
     const quota = authority.quota;
-    if (quota && (recipients.length!==1 || recipients[0]!==envelope.to[0]))
+    const pinnedDelivery=!!quota || (isObject(expect)&&Object.hasOwn(expect,"group_peers"));
+    if (pinnedDelivery && JSON.stringify(recipients)!==JSON.stringify(envelope.to))
       return {error:{code:"mcp_scope_denied",detail:"pinned recipient is unavailable"}};
     // The durable receipt describes the online snapshot at acceptance, as
     // in the Python relay. Every delivery is durable before live push.
@@ -2446,9 +2485,9 @@ export class TinstringRelay extends DurableObjectBase {
     const recipientGuids = new Map(recipients.map(r => [r,currentParticipants.get(r)?.guid]));
     const queuedFor = recipients.filter(r => !this.ctx.getWebSockets().some(ws => {
       const state=ws.deserializeAttachment() ?? {};
-      return state.handle===r && this.socketCredentialOk(state) && (!quota || state.guid===recipientGuids.get(r));
+      return state.handle===r && this.socketCredentialOk(state) && (!pinnedDelivery || state.guid===recipientGuids.get(r));
     }));
-    if (quota && typeof this.ctx?.storage?.transactionSync !== "function")
+    if (pinnedDelivery && typeof this.ctx?.storage?.transactionSync !== "function")
       return { error: { code:"mcp_not_enrolled", detail:"atomic acceptance storage required" } };
     const acceptedRoomEpoch = envelope.channel === null ? null : this.roomEpoch(envelope.channel);
     const result = this.inTransaction(() => {
@@ -2481,7 +2520,7 @@ export class TinstringRelay extends DurableObjectBase {
          VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
         envelope.id,handle,identity,senderGuid,envelope.channel,envelope.thread,canonicalJson,JSON.stringify(recipients),Date.now());
       const seq = this.sql.exec("SELECT last_insert_rowid() AS seq").toArray()[0].seq;
-      if (quota) this.sql.exec("INSERT INTO restricted_mcp_messages VALUES (?)",seq);
+      if (pinnedDelivery) this.sql.exec("INSERT INTO restricted_mcp_messages VALUES (?)",seq);
       if (acceptedRoomEpoch !== null)
         this.sql.exec("INSERT INTO acceptance_rooms VALUES (?,?)",seq,acceptedRoomEpoch);
       for (const r of recipients) {
@@ -2829,11 +2868,84 @@ export class TinstringRelay extends DurableObjectBase {
     return out;
   }
 
+  // Explicit group RPC: older relays do not expose these methods. Never
+  // send a group through a legacy RPC which could ignore unknown pins.
+  adapterGroupPinError(handle, expect, envelope = null, key = null, enforceExpiry = false) {
+    const bad=(code,detail)=>({code,detail});
+    const fields=["participant_guid","group_room","group_room_epoch","group_peers",
+      "group_operation","group_grant_expires_at"];
+    if (!isObject(expect) || Object.keys(expect).length!==fields.length ||
+        !fields.every(k=>Object.hasOwn(expect,k)) || !normalizeGuid(expect.participant_guid) ||
+        typeof expect.group_room!=="string" || !CHANNEL_RE.test(expect.group_room) ||
+        typeof expect.group_room_epoch!=="string" || !/^[a-f0-9]{32}$/.test(expect.group_room_epoch) ||
+        !["start","reply"].includes(expect.group_operation) || !Number.isSafeInteger(expect.group_grant_expires_at) ||
+        expect.group_grant_expires_at<=0 || !Array.isArray(expect.group_peers) ||
+        expect.group_peers.length<2 || expect.group_peers.length>32)
+      return bad("guid_mismatch","malformed pinned group expectation");
+    const pins=new Map(), guids=new Set([normalizeGuid(expect.participant_guid)]);
+    for (const p of expect.group_peers) {
+      if (!isObject(p) || Object.keys(p).length!==2 || !isValidHandle(p.peer) || p.peer===handle ||
+          !normalizeGuid(p.peer_guid) || pins.has(p.peer) || guids.has(normalizeGuid(p.peer_guid)))
+        return bad("guid_mismatch","malformed or conflicting group peer pins");
+      pins.set(p.peer,normalizeGuid(p.peer_guid));guids.add(normalizeGuid(p.peer_guid));
+    }
+    const roster=[...pins.keys()];
+    if (JSON.stringify(roster)!==JSON.stringify([...roster].sort()))
+      return bad("guid_mismatch","group pins must be in canonical roster order");
+    const enrolled=this.adapterEnrolled(handle);
+    if (!enrolled || enrolled.guid!==normalizeGuid(expect.participant_guid) ||
+        [...pins].some(([h,g])=>this.adapterEnrolled(h)?.guid!==g))
+      return bad("guid_mismatch","group identity does not match the pinned roster");
+    const room=expect.group_room, epoch=expect.group_room_epoch, op=expect.group_operation;
+    if (this.roomEpoch(room)!==epoch) return bad("room_identity_mismatch","group room incarnation differs");
+    if ([handle,...roster].some(h=>!this.memberRole(room,h))) return bad("not_member","all pinned group identities must be current room members");
+    if (enforceExpiry && Date.now()>=expect.group_grant_expires_at) return bad("grant_expired","group grant expired before relay acceptance");
+    if (envelope) {
+      if (envelope.channel!==room || !Array.isArray(envelope.to) || JSON.stringify(envelope.to)!==JSON.stringify(roster) ||
+          envelope.type!=="message" || envelope.requires_human_approval!==false || envelope.mentions?.length)
+        return bad("invalid_"+op,"envelope outside the exact pinned group");
+      if (op==="start") {
+        if (envelope.reply_to!=null || envelope.thread!==envelope.id) return bad("invalid_start","group start must create its own thread");
+        return null;
+      }
+      key=envelope.reply_to;
+    }
+    if (op==="start") return key===null ? null : bad("invalid_start","group start cannot name a parent");
+    if (!isObject(key) || !pins.has(key.from) || typeof key.id!=="string" || !ULID_RE.test(key.id))
+      return bad("invalid_reply","group reply must name a pinned peer's delivered parent");
+    const row=this.sql.exec("SELECT seq,payload,channel,thread,sender_guid,sender_guid_verified FROM messages WHERE sender=? AND id=?",
+      key.from,key.id).toArray()[0];
+    const parentRecipients=new Map([[handle,enrolled.guid],...[...pins].filter(([h])=>h!==key.from)]);
+    if (!row || row.payload===null || row.channel!==room || (envelope && row.thread!==envelope.thread) ||
+        this.acceptedRoomEpoch(row.seq)!==epoch || Number(row.sender_guid_verified)!==1 ||
+        row.sender_guid!==pins.get(key.from) ||
+        [...parentRecipients].some(([h,g])=>!this.acceptedRecipient(row.seq,h,g)))
+      return bad("invalid_reply","group parent has no verified delivery to the same pinned roster");
+    let parent;try {parent=JSON.parse(row.payload)}catch{return bad("invalid_reply","invalid group parent")}
+    if (parent.type!=="message" || parent.requires_human_approval!==false || !Array.isArray(parent.to) ||
+        JSON.stringify([...parent.to].sort())!==JSON.stringify([...parentRecipients.keys()].sort()))
+      return bad("invalid_reply","group reply cannot widen or change the parent roster");
+    return null;
+  }
+
+  async adapterGroupCheck(handle, expect, key=null) {
+    const error=this.adapterGroupPinError(handle,expect,null,key,true);
+    return error ? {ok:false,error} : {ok:true,group_scope_verified:true};
+  }
+
+  async adapterGroupSend(handle, msg, expect) {
+    const error=this.adapterGroupPinError(handle,expect,msg);
+    if (error) return {ok:false,error};
+    return this.adapterSend(handle,msg,expect);
+  }
+
   // Pin check for an operation by `handle`. `envelope` (send only)
   // scopes the counterparty pin to messages actually addressed to
   // the pinned counterparty. Returns an error object or null.
   adapterPinError(handle, expect, envelope = null,
                   { enforceGrantExpiry = false } = {}) {
+    if (isObject(expect) && Object.hasOwn(expect,"group_peers"))
+      return this.adapterGroupPinError(handle,expect,envelope,null,enforceGrantExpiry);
     const exp = this.adapterExpect(expect);
     if (exp.error) {
       return { code: "guid_mismatch",
@@ -4203,5 +4315,11 @@ export class RelayAdapter extends WorkerEntrypointBase {
   }
   async send(participant, message, expect) {
     return this.stub().adapterSend(participant, message, expect);
+  }
+  async groupCheck(participant, expect, key) {
+    return this.stub().adapterGroupCheck(participant, expect, key);
+  }
+  async groupSend(participant, message, expect) {
+    return this.stub().adapterGroupSend(participant, message, expect);
   }
 }

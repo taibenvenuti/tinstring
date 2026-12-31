@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
 from test_local_mcp import fixture, client, sync_pending
 from relay import Store, Relay
 from test_local_mcp_outbound import host, grant, local
@@ -339,6 +340,99 @@ async def multi_peer_room():
         print("PASS actual SDK multi-peer scope select, no cross-pair, shared legacy counters, aggregate cap and durable intent; raw concurrent cross-peer cap")
 
 
+async def pinned_group_room():
+    async with fixture(4, rate_burst=20) as (d, (a,b,c,admin)):
+        # Admin is an extra room member, deliberately not enrolled in the roster.
+        epoch=await setup_room(admin,a,b)
+        assert (await client.channel_command(admin,"channel_invite",ROOM,handle=c["handle"]))["kind"]=="channel_ok"
+        def group(owner, peers):
+            scopes=[{"peer":p["handle"],"peer_guid":p["expected_guid"],"room":ROOM,
+                     "room_epoch":epoch,"reply":True,"start":True} for p in peers]
+            return {"scopes":scopes,"groups":{ROOM:sorted(p["handle"] for p in peers)}}
+        ga,gb=group(a,[b,c]),group(b,[a,c])
+        def enrolled(p,g,**limits):
+            return {"sender_guid":p["expected_guid"], "expires_at":"2099-01-01T00:00:00Z",
+                    "reply_daily":2,"start_daily":2,"total_daily":2,**g,**limits}
+        update(d,a,enrolled(a,ga))
+        update(d,b,enrolled(b,gb))
+        ac={**a,"outbound":ga}
+        bc={**b,"outbound":gb}
+        group_args={"request_id":client.new_id(),"subject":"Group start","body":"Fixture","room":ROOM}
+        raw=client.make_message(a,ga["groups"][ROOM],channel=ROOM,subject="Raw",body="Fixture")
+        # Groups are independently opted in; merely granting both pairs
+        # and a third pair to a room member must not extend or enable a group.
+        update(d,a,enrolled(a,{"scopes":ga["scopes"]}))
+        assert (await execute(a,raw))["code"]=="mcp_wrong_peer"
+        update(d,a,enrolled(a,{**ga,"groups":{ROOM:[admin["handle"],*ga["groups"][ROOM]]}}))
+        assert (await execute(a,raw))["code"]=="mcp_not_enrolled"
+        update(d,a,enrolled(a,{**ga,"scopes":[ga["scopes"][0],{**ga["scopes"][1],"start":False}]}))
+        assert (await execute(a,raw))["code"]=="mcp_operation_denied"
+        extra={**ga["scopes"][0],"peer":admin["handle"],"peer_guid":admin["expected_guid"]}
+        update(d,a,enrolled(a,{**ga,"scopes":[*ga["scopes"],extra]}))
+        # Fail the second recipient proof after the first insertion. The
+        # entire message, quota and both deliveries must roll back.
+        with sqlite3.connect(d/"relay.db") as db:
+            db.execute("CREATE TRIGGER test_fail_group_proof BEFORE INSERT ON acceptance_recipients "
+                       "WHEN NEW.recipient='"+c["handle"]+"' BEGIN SELECT RAISE(ABORT,'synthetic second proof failure'); END")
+        assert (await execute(a,raw))["kind"]=="error"
+        with sqlite3.connect(d/"relay.db") as db:
+            for table in ("messages","deliveries","acceptance_rooms","acceptance_recipients",
+                          "restricted_mcp_messages","mcp_daily_acceptance"):
+                assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]==0,table
+            db.execute("DROP TRIGGER test_fail_group_proof")
+        # Raw WS named recipients can never become dynamic broadcast.
+        assert (await execute(a,{**raw,"to":["all"]}))["code"]=="mcp_wrong_peer"
+        assert (await execute(a,{**raw,"to":sorted([*raw["to"],admin["handle"]])}))["code"]=="mcp_scope_denied"
+        async with host(d,ac,"-group") as (tools,call):
+            assert "tinstring_local_group_start" in tools
+            assert (await call("status"))["outbound_groups"]==ga["groups"]
+            start=await call("group_start",group_args)
+            assert start["state"]=="accepted",start
+            assert start["receipt"]["recipients"]==ga["groups"][ROOM]
+            assert await call("group_start",group_args)==start
+            assert (await call("start",{**group_args,"peer":b["handle"]}))["detail"]=="request_id_conflict"
+        with sqlite3.connect(d/"relay.db") as db:
+            assert db.execute("SELECT COUNT(*) FROM deliveries WHERE recipient=?", (admin["handle"],)).fetchone()==(0,)
+        async with host(d,bc,"-group-b") as (_,call):
+            assert (await call("sync"))["ack_frames_submitted"]==1
+            reply_args={"request_id":client.new_id(),"key":{"from":a["handle"],"id":group_args["request_id"]},
+                        "subject":"Group reply","body":"Fixture"}
+            assert (await call("reply",reply_args))["error"]=="local_boundary"
+            reply=await call("group_reply",reply_args)
+            assert reply["state"]=="accepted",reply
+            assert reply["receipt"]["recipients"]==gb["groups"][ROOM]
+        assert (await sync_pending(c))["ack_frames_submitted"]==2
+        # A private parent cannot be widened into a group reply.
+        private=message(c,a,"Private parent")
+        assert (await execute(c,private))["kind"]=="sent"
+        async with host(d,ac,"-group-a") as (_,call):
+            assert (await call("sync"))["ack_frames_submitted"]==2
+            key={"from":c["handle"],"id":private["id"]}
+            bad=await call("group_reply",{"request_id":client.new_id(),"key":key,"subject":"No","body":"Fixture"})
+            assert bad["error"]=="local_boundary",bad
+            raw_reply={**message(a,c,"Private widened",private),"to":ga["groups"][ROOM]}
+            assert (await execute(a,raw_reply))["code"]=="mcp_bad_parent"
+        # Group send is one shared quota/receipt, one row with two deliveries.
+        with sqlite3.connect(d/"relay.db") as db:
+            assert db.execute("SELECT accepted FROM mcp_daily_acceptance WHERE guid=?",(a["expected_guid"],)).fetchone()==(1,)
+            assert db.execute("SELECT COUNT(*) FROM deliveries WHERE seq=?",(start["receipt"]["seq"],)).fetchone()==(2,)
+            seq=start["receipt"]["seq"]
+            # Even another accepted roster GUID cannot authorize this
+            # specific recipient's pending delivery. Legacy single-peer
+            # GUID-only rename behavior is not used for multi-recipient mail.
+            assert Store.restricted_recipient_ok(SimpleNamespace(db=db),seq,b["expected_guid"],b["handle"])
+            assert not Store.restricted_recipient_ok(SimpleNamespace(db=db),seq,c["expected_guid"],b["handle"])
+            db.execute("DELETE FROM acceptance_recipients WHERE seq=? AND recipient=?",(seq,b["handle"]))
+            assert not Store.restricted_recipient_ok(SimpleNamespace(db=db),seq,c["expected_guid"],b["handle"])
+            db.rollback()  # restore fixture's proof
+        assert (await client.channel_command(admin,"channel_remove",ROOM,handle=c["handle"]))["kind"]=="channel_ok"
+        r=await execute(a,raw)
+        assert r["code"]=="not_member",r
+        with sqlite3.connect(d/"relay.db") as db:
+            assert db.execute("SELECT accepted FROM mcp_daily_acceptance WHERE guid=?",(a["expected_guid"],)).fetchone()==(1,)
+        print("PASS actual SDK pinned group start/reply, one receipt two deliveries, no future member, no private widening or partial send")
+
+
 async def main():
     await actual_room()
     await room_recreation()
@@ -348,6 +442,7 @@ async def main():
     await late_membership()
     storage_provenance()
     await multi_peer_room()
+    await pinned_group_room()
 
 
 if __name__=="__main__":

@@ -515,6 +515,30 @@ fields and invalid pins deny the entire enrollment. Operation switches
 are per pair; the expiry and operation counters are shared by all pairs.
 The total cap counts both replies and starts, including prior legacy
 acceptances in the same UTC day, and never resets on scope changes.
+Version 4 adds the optional exact field `groups` to version 3. It is
+a JSON object of 1–16 room names mapping to a canonically sorted array of
+2–32 distinct peer handles. Every named peer must have a consistent
+explicit room/epoch pair in `scopes`; its GUID and operation switches
+come from that pair. Adding a pair or a new room member alone does not
+extend a group roster. An invalid roster invalidates the entire grant.
+One group envelope names every exact roster peer in sorted order
+(`to:["all"]` is never permitted for restricted credentials). A start
+requires every pair's start switch; a group reply requires every
+pair's reply switch and a verified parent in the current room
+incarnation with the same set of participants (including the current
+sender and original sender). The relay proves acceptance-time sender
+GUID and actual accepted recipients/delivery rows for **every** original
+participant other than the original sender. A private parent is never
+widened into group mail; group reply remains in the original thread.
+There is no partial delivery: if one pin, membership or operation
+fails, the entire new send is rejected. One accepted envelope and
+receipt count as one operation and one shared daily message, regardless
+of roster size. Restricted group mail (including hosted group sends)
+pins the accepted handle and GUID to each delivery/ack; a different
+roster member's GUID cannot authorize that handle's pending delivery.
+Group mail does not transfer on handle rename. Single-peer historical
+rename semantics are unchanged.
+
 This restricts the *relay credential*, not just an MCP tool filter. The
 relay persists restricted GUID and credential-digest markers; malformed,
 expired or omitted grants cannot silently restore unrestricted authority.
@@ -523,7 +547,7 @@ Use a new GUID and distinct credential for a different enrollment.
 - Authenticated `auth_ok` includes `mcp_outbound: {"version":1,"restricted":true}`
   for a direct restricted enrollment, or the same shape with `version:2`
   for a room-scoped enrollment, or `version:3` for the alternative
-  multi-scope format. This indicates enforcement support,
+  multi-scope format, or `version:4` when `groups` is present. This indicates enforcement support,
   **not** an available or unexpired send grant. A client must not send using
   the restricted local workflow if that marker is absent.
 - An optional `mcp_expect` member of a `send` frame pins the client owner’s
@@ -531,12 +555,15 @@ Use a new GUID and distinct credential for a different enrollment.
   for room scope. If supplied, it must exactly match
   one currently granted exact pair at acceptance. Version 3 still uses
   a single selected set of pins per request, never a list. It cannot
-  broaden scope.
-- A restricted send is one ordinary message to a single configured peer in
+  broaden scope. For a version 4 group send the exact expectation is
+  `{participant_guid,room,room_epoch,peers:[{peer,peer_guid},...]}`,
+  with the full roster in canonical order. Single-recipient pins remain
+  valid in version 4.
+- A restricted single-recipient send is one ordinary message to a configured peer in
   an exact configured direct or room scope. The relay validates the current
   sender/peer GUIDs, explicit operation, expiry and daily cap at acceptance.
   Room scope additionally verifies the current incarnation and membership of
-  both peers. Room mutation, broadcast, mentions, approval-required mail and
+  both peers. Room mutation, dynamic broadcast, mentions, approval-required mail and
   non-message types are denied. Existing membership-gated room reads,
   human-admin-only audit and the auth snapshot remain as before. Scoped
   accepted room mail has the additional release boundary described below.
@@ -558,7 +585,7 @@ Use a new GUID and distinct credential for a different enrollment.
   return the original receipt without another charge; conflicts and
   missing current identity proofs are denied. The quota counts by sender
   GUID, operation and UTC day, and survives restarts/config changes.
-  Version 3 applies a shared total limit in the same acceptance
+  Versions 3 and 4 apply a shared total limit in the same acceptance
   transaction using those same counters.
 - `{"kind":"mcp_receipt","message":<exact original envelope>,"mcp_expect":<pins>}`
   queries acceptance without a new send or quota charge. A matching current

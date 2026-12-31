@@ -185,6 +185,7 @@ in `tinstring/grant.mjs` before anything reaches the relay:
 | `GRANT_ROOM_EPOCHS` | comma-separated `room:epoch` pins, one for every reply room. Required when `GRANT_ROOMS` lists more than one room, together with both GUID pins. The relay checks the pinned epoch against the parent acceptance epoch and the current room epoch, plus both memberships, at the reply insert boundary; a recreated room denies `room_identity_mismatch`. Optional for a single-room grant. Absent or empty optional list vars mean unset; a nonempty list with an empty segment is malformed and fails closed |
 | `GRANT_COUNTERPARTY` | only handle replies may answer (legacy single-peer format) |
 | `GRANT_SCOPES` | alternative JSON array, 1–32 exact peer/GUID/room/epoch pairs with per-pair reply/start switches; requires canonical participant GUID, cannot be mixed with legacy peer/room pins |
+| `GRANT_GROUPS` | optional JSON map of room names to exact sorted 2–32 peer handle rosters; every handle requires a corresponding room pair in GRANT_SCOPES; no automatic room-member inclusion |
 | `GRANT_TYPES` | comma-separated target types covered, e.g. `message` (required when replies are enabled) |
 | `GRANT_EXPIRES_AT` | ISO instant the grant stops working |
 | `GRANT_MAX_REPLIES_PER_DAY` | daily cap, UTC day (integer 0–1000, default 10; `0` blocks new replies). Set the exact value `unlimited` to disable only the daily quota. |
@@ -229,6 +230,32 @@ access to another pair's room just because it is a member. Deploy the
 compatible relay and resource code first, verify the existing grant,
 then separately ask the owner to approve the exact new scope map
 and limits; code support itself grants nothing.
+
+### Optional pinned group messages
+
+On compatible resource and relay Workers, separately set
+`GRANT_GROUPS` to a JSON object such as
+`{"project-one":["demo/agent/1","demo/agent/3"]}`.
+Both peers must have explicit `GRANT_SCOPES` entries for project-one
+with the same current room epoch. Only the exact named roster can
+receive a group message. A new room member or pair alone never expands it.
+Existing pair tools do not change.
+
+`tinstring_group_start` takes request ID, room, subject and body; it
+requires each peer's start switch and the existing start opt-in, expiry,
+cap and cooldown. `tinstring_group_reply` takes exact parent key and body;
+it requires each peer's reply switch. The group parent must have
+acceptance-proven sender and actual recipients matching the same set of
+participants; private replies cannot be widened. The distinct relay
+group verification and send RPCs fail closed on older relays and check
+all current GUIDs, memberships, room epoch and parent proof at
+acceptance. Every group envelope consumes one message and operation
+slot from the existing participant ledger, and one atomic acceptance
+receipt lists every recipient. Delivery and acknowledgements stay bound
+to each accepted handle/GUID pair and room incarnation. No partial send
+or dynamic broadcast.
+Redeploying the resource Worker requires preserving the explicit roster,
+pins and all existing limits, not using the legacy configuration example.
 
 A reply must reference (`reply_to`) a real message from the
 counterparty in that room, of a granted type — verified against the

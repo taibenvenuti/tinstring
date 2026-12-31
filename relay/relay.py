@@ -1078,19 +1078,25 @@ class Store:
 
         A direct receipt pins the current recipient identity. A room receipt
         also pins the accepted room incarnation and actual current delivery
-        and membership, never a new room reusing its name.
+        and membership, never a new room reusing its name. Group mail also
+        binds the specific accepted handle to its GUID, so another roster
+        member’s GUID cannot authorize this delivery. Single-peer historical
+        rename semantics remain unchanged.
         """
         return self.db.execute(
             """SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM restricted_mcp_messages WHERE seq=?)
                OR EXISTS (
                  SELECT 1 FROM acceptance_recipients a JOIN messages m ON m.seq=a.seq
-                 WHERE a.seq=? AND a.guid=? AND (m.channel IS NULL OR EXISTS (
+                 WHERE a.seq=? AND a.guid=?
+                   AND (a.recipient=? OR CASE WHEN json_valid(m.receipt)
+                     THEN json_array_length(m.receipt, '$.recipients')=1 ELSE 0 END)
+                   AND (m.channel IS NULL OR EXISTS (
                    SELECT 1 FROM acceptance_rooms ar
                    JOIN room_epochs re ON re.channel=m.channel AND re.epoch=ar.epoch
                    JOIN channel_members cm ON cm.channel=m.channel AND cm.handle=?
                    JOIN deliveries d ON d.seq=m.seq AND d.recipient=cm.handle
                    WHERE ar.seq=m.seq)))""",
-            (seq, seq, guid, handle)).fetchone() is not None
+            (seq, seq, guid, handle, handle)).fetchone() is not None
 
     def queued_for(self, handle, recipient_guid=None):
         rows = self.db.execute(
@@ -2532,12 +2538,12 @@ class Relay:
     def _mcp_capability_version(self, handle):
         grant = self.participants.current.get(handle, {}).get("mcp_outbound")
         if isinstance(grant, dict) and "scopes" in grant:
-            return 3
+            return 4 if "groups" in grant else 3
         return 2 if isinstance(grant, dict) and ("room" in grant or "room_epoch" in grant) else 1
 
     def _mcp_multi_scopes(self, grant, handle):
         fields = {"sender_guid", "scopes", "expires_at", "reply_daily", "start_daily", "total_daily"}
-        if (set(grant) != fields or type(grant["total_daily"]) is not int
+        if (set(grant) not in (fields, fields | {"groups"}) or type(grant["total_daily"]) is not int
                 or not 1 <= grant["total_daily"] <= 1000 or not isinstance(grant["scopes"], list)
                 or not 1 <= len(grant["scopes"]) <= 32):
             return None
@@ -2565,6 +2571,15 @@ class Relay:
             guids[guid] = peer
             if room is not None:
                 epochs[room] = epoch
+        if "groups" in grant:
+            groups = grant["groups"]
+            if not isinstance(groups, dict) or not 1 <= len(groups) <= 16:
+                return None
+            for room, roster in groups.items():
+                if (room not in epochs or not isinstance(roster, list) or not 2 <= len(roster) <= 32
+                        or not all(isinstance(p, str) for p in roster)
+                        or roster != sorted(set(roster)) or any((p, room) not in seen for p in roster)):
+                    return None
         return grant["scopes"]
 
     def _mcp_acceptance(self, handle, ws, envelope, expect=None, *, lookup_only=False):
@@ -2583,18 +2598,29 @@ class Relay:
             raise Reject("mcp_not_enrolled", "valid restricted outbound enrollment required")
         multi = "scopes" in grant
         scope = grant
+        group_scopes = None
         if multi:
             if not isinstance(grant.get("sender_guid"), str) or len(grant["sender_guid"]) != 36:
                 raise Reject("mcp_not_enrolled", "valid restricted outbound enrollment required")
             scopes = self._mcp_multi_scopes(grant, handle)
             if scopes is None:
                 raise Reject("mcp_not_enrolled", "invalid multi-scope outbound enrollment")
-            if len(envelope["to"]) != 1 or not any(s["peer"] == envelope["to"][0] for s in scopes):
-                raise Reject("mcp_wrong_peer", "recipient is not a pinned counterparty")
-            scope = next((s for s in scopes if s["peer"] == envelope["to"][0]
-                          and s.get("room") == envelope["channel"]), None)
-            if scope is None:
-                raise Reject("mcp_scope_denied", "peer and room are not a pinned pair")
+            if len(envelope["to"]) > 1:
+                if "groups" not in grant:
+                    raise Reject("mcp_wrong_peer", "recipient is not a pinned counterparty")
+                roster = grant.get("groups", {}).get(envelope["channel"])
+                if roster != envelope["to"]:
+                    raise Reject("mcp_scope_denied", "group requires the exact owner-pinned roster")
+                group_scopes = [next(s for s in scopes if s["peer"] == p
+                                     and s.get("room") == envelope["channel"]) for p in roster]
+                scope = group_scopes[0]
+            else:
+                if len(envelope["to"]) != 1 or not any(s["peer"] == envelope["to"][0] for s in scopes):
+                    raise Reject("mcp_wrong_peer", "recipient is not a pinned counterparty")
+                scope = next((s for s in scopes if s["peer"] == envelope["to"][0]
+                              and s.get("room") == envelope["channel"]), None)
+                if scope is None:
+                    raise Reject("mcp_scope_denied", "peer and room are not a pinned pair")
         else:
             fields = {"sender_guid","peer","peer_guid","reply","start","expires_at","reply_daily","start_daily"}
             if (set(grant) not in (fields, fields | {"room", "room_epoch"})
@@ -2621,15 +2647,21 @@ class Relay:
         now = time.time()
         if not lookup_only and now >= expires:
             raise Reject("mcp_expired", "outbound enrollment expired")
+        selected = group_scopes or [scope]
+        peer_pins = {s["peer"]: normalize_guid(s["peer_guid"]) for s in selected}
         peer = scope["peer"]
+        if group_scopes:
+            pin_fields = {"participant_guid", "room", "room_epoch", "peers"}
+            expected_peers = [{"peer": h, "peer_guid": guid} for h, guid in peer_pins.items()]
         if expect is not None and (not isinstance(expect, dict) or
                 set(expect) != pin_fields or
                 (room_scoped and (expect.get("room") != room or expect.get("room_epoch") != epoch)) or
                 normalize_guid(expect.get("participant_guid")) != entry["guid"] or
-                expect.get("peer") != peer or normalize_guid(expect.get("peer_guid")) != normalize_guid(scope["peer_guid"])):
+                (expect.get("peers") != expected_peers if group_scopes else
+                 expect.get("peer") != peer or normalize_guid(expect.get("peer_guid")) != peer_pins[peer])):
             raise Reject("mcp_pin_mismatch", "owner-supplied current identity pins do not match enrollment")
-        if (envelope["to"] != [peer] or
-                self.participants.current.get(peer, {}).get("guid") != normalize_guid(scope["peer_guid"])):
+        if (envelope["to"] != list(peer_pins) or any(
+                self.participants.current.get(h, {}).get("guid") != guid for h, guid in peer_pins.items())):
             raise Reject("mcp_wrong_peer", "recipient is not the pinned counterparty")
         if (envelope["channel"] != room or envelope["type"] != "message" or
                 envelope["requires_human_approval"] or envelope["mentions"]):
@@ -2637,29 +2669,31 @@ class Relay:
         if room_scoped:
             if self.store.room_epoch(room) != epoch:
                 raise Reject("mcp_room_mismatch", "current room incarnation does not match enrollment")
-            if self.store.member(room, handle) is None or self.store.member(room, peer) is None:
-                raise Reject("not_member", "both pinned participants must be current room members")
+            if any(self.store.member(room, h) is None for h in [handle, *peer_pins]):
+                raise Reject("not_member", "all pinned participants must be current room members")
         key = envelope["reply_to"]
         op = "reply" if key is not None else "start"
-        if not lookup_only and not scope[op]:
+        if not lookup_only and not all(s[op] for s in selected):
             raise Reject("mcp_operation_denied", "operation is not enrolled")
         if key is None:
             if envelope["thread"] != envelope["id"]:
                 raise Reject("mcp_bad_parent", "start must create its own thread")
         elif lookup_only:
-            if key["from"] != peer:
-                raise Reject("mcp_bad_parent", "reply receipt must name the pinned peer")
+            if key["from"] not in peer_pins:
+                raise Reject("mcp_bad_parent", "reply receipt must name a pinned peer")
         else:
-            parent = self.store.find(peer, key["id"]) if key["from"] == peer else None
+            parent_sender = key["from"]
+            parent = self.store.find(parent_sender, key["id"]) if parent_sender in peer_pins else None
+            parent_recipients = {handle: entry["guid"], **{h: g for h, g in peer_pins.items() if h != parent_sender}}
             if (parent is None or parent["envelope"] is None or parent["channel"] != room or
                     (room_scoped and self.store.accepted_room_epoch(parent["seq"]) != epoch) or
                     parent["thread"] != envelope["thread"] or parent["sender_guid_verified"] != 1 or
-                    parent["sender_guid"] != normalize_guid(scope["peer_guid"]) or
-                    not self.store.accepted_recipient(parent["seq"], handle, entry["guid"])):
+                    parent["sender_guid"] != peer_pins[parent_sender] or
+                    any(not self.store.accepted_recipient(parent["seq"], h, g) for h, g in parent_recipients.items())):
                 raise Reject("mcp_bad_parent", "no eligible verified delivered parent")
             parent_env = json.loads(parent["envelope"])
             if (parent_env["type"] != "message" or parent_env["requires_human_approval"] or
-                    parent_env["to"] != [handle]):
+                    sorted(parent_env["to"]) != sorted(parent_recipients)):
                 raise Reject("mcp_bad_parent", "parent is not eligible scoped mail")
         return (entry["guid"], op, int(now // 86400), grant[op + "_daily"], grant["total_daily"] if multi else None)
 
@@ -2686,8 +2720,8 @@ class Relay:
                             "SELECT 1 FROM restricted_mcp_messages WHERE seq=?", (existing["seq"],)).fetchone():
                         raise Reject("mcp_replay_identity", "existing receipt is not a restricted acceptance")
                     if quota is not None and (existing["sender_guid_verified"] != 1 or
-                            existing["sender_guid"] != quota[0] or not self.store.accepted_recipient(
-                                existing["seq"], envelope["to"][0], self.identity_for(envelope["to"][0])["guid"])):
+                            existing["sender_guid"] != quota[0] or any(not self.store.accepted_recipient(
+                                existing["seq"], h, self.identity_for(h)["guid"]) for h in envelope["to"])):
                         raise Reject("mcp_replay_identity", "existing receipt cannot be pinned to current identities")
                     receipt = json.loads(existing["receipt"])
                     receipt["duplicate"] = True

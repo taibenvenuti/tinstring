@@ -19,6 +19,7 @@ const dot = "owner/dot", lodra = "owner/lodra", sancho = "owner/openclaw/1";
 const G1 = "11111111-1111-4111-8111-111111111111";
 const G2 = "22222222-2222-4222-8222-222222222222";
 const G3 = "33333333-3333-4333-8333-333333333333";
+const outsider="owner/outsider",G4="44444444-4444-4444-8444-444444444444";
 const persist = mkdtempSync(join(tmpdir(), "tinstring-multi-room-"));
 const authorityScript = `import {WorkerEntrypoint} from "cloudflare:workers";
 export class Authority extends WorkerEntrypoint { async validateToken(resource,token){
@@ -27,15 +28,20 @@ export default{fetch:()=>new Response(null,{status:404})};`;
 const proxyScript = `import {WorkerEntrypoint} from "cloudflare:workers";
 export class RelayProxy extends WorkerEntrypoint {
  ping(p,e){return this.env.REAL_RELAY.ping(p,e)} inbox(p,e){return this.env.REAL_RELAY.inbox(p,e)} ack(p,d,e){return this.env.REAL_RELAY.ack(p,d,e)} lookup(p,k,e){return this.env.REAL_RELAY.lookup(p,k,e)}
- send(p,m,e){return this.env.REAL_RELAY.send(p,m,e)}}
+ send(p,m,e){return this.env.REAL_RELAY.send(p,m,e)}
+ groupCheck(p,e,k){return this.env.REAL_RELAY.groupCheck(p,e,k)} groupSend(p,m,e){return this.env.REAL_RELAY.groupSend(p,m,e)}}
 export default{async fetch(req,env){const u=new URL(req.url);
  if(u.pathname==="/inbox")return Response.json(await env.REAL_RELAY.inbox(u.searchParams.get("participant")));
+ if(u.pathname==="/group-rpc"){
+   const {participant,expect,key,message}=await req.json();
+   return Response.json(message?await env.REAL_RELAY.groupSend(participant,message,expect):await env.REAL_RELAY.groupCheck(participant,expect,key));}
  return new Response(null,{status:404})}};`;
-function opts(epochs, scopes=null, cap="10", maxStarts="1") {
+function opts(epochs, scopes=null, cap="10", maxStarts="1",groups=null,groupRpc=true) {
   const relay = relayWorker();
   const entries = JSON.parse(relay.bindings.PARTICIPANTS);
   entries[dot].guid = G1; entries[lodra].guid = G2;
   entries[sancho]={guid:G3,identity_type:"agent",token_sha256:createHash("sha256").update("sancho-token").digest("hex")};
+  entries[outsider]={guid:G4,identity_type:"agent",token_sha256:createHash("sha256").update("outsider-token").digest("hex")};
   relay.bindings.PARTICIPANTS = JSON.stringify(entries);
   return convertV4MiniflareOptions({
     resourcePersistencePath: persist,
@@ -43,7 +49,7 @@ function opts(epochs, scopes=null, cap="10", maxStarts="1") {
       { name: "authority", modules: true, script: authorityScript,
         compatibilityDate: "2026-12-20",
         compatibilityFlags: ["nodejs_compat"] },
-      { name: "proxy", modules: true, script: proxyScript,
+      { name: "proxy", modules: true, script: groupRpc?proxyScript:proxyScript.replace(/\n groupCheck[^\n]*?groupSend[^\n]*?\}\}/,"}"),
         compatibilityDate: "2026-12-20",
         compatibilityFlags: ["nodejs_compat"],
         serviceBindings: { REAL_RELAY: { name: "relay",
@@ -61,6 +67,7 @@ function opts(epochs, scopes=null, cap="10", maxStarts="1") {
             {GRANT_COUNTERPARTY_GUID:G2, GRANT_ROOM:"agents-room",
               GRANT_ROOMS:"tinstring,agents-room", GRANT_ROOM_EPOCHS:epochs,
               GRANT_COUNTERPARTY:lodra}),
+          ...(groups?{GRANT_GROUPS:JSON.stringify(groups)}:{}),
           GRANT_TYPES:"message",GRANT_EXPIRES_AT:"2999-01-01T00:00:00Z",
           GRANT_MAX_REPLIES_PER_DAY:cap, REPLIES_ENABLED:"true" },
         serviceBindings: {
@@ -135,12 +142,12 @@ async function makeRoom(channel, members=[dot]) {
   assert.match(epoch, /^[a-f0-9]{32}$/);
   return epoch;
 }
-async function parent(channel, subject, peer=lodra) {
+async function parent(channel, subject, peer=lodra, recipients=[dot]) {
   const p = await connect(peer, peer===lodra?"lodra-token":"sancho-token");
   const id = ulid();
   p.send({ kind: "send", message: {
     tinstring: 2, id, channel, thread: id, reply_to: null,
-    from: peer, to: [dot], mentions: [], type: "message",
+    from: peer, to: recipients, mentions: [], type: "message",
     created: new Date().toISOString(), subject,
     body: "please reply in " + channel,
     requires_human_approval: false } });
@@ -289,6 +296,81 @@ try {
     assert.equal(row.peer,request.peer,"same-room audit must identify selected peer");
   }
   console.log("PASS multi-peer start audit identifies the selected recipient in the same room");
+
+  // The actual hosted MCP group tools use distinct group RPCs. The
+  // roster does not include an additional current room member.
+  const groupRoom="pinned-group";
+  const groupEpoch=await makeRoom(groupRoom,[dot,sancho,outsider]);
+  const groupScopes=[scope(lodra,G2,groupRoom,groupEpoch),scope(sancho,G3,groupRoom,groupEpoch),scope(outsider,G4,groupRoom,groupEpoch)];
+  const roster=[lodra,sancho].sort();
+  const groupStart=args=>call("tinstring_group_start",args);
+  const groupReply=(reply_to,body)=>call("tinstring_group_reply",{reply_to,body});
+  await mf.setOptions(opts(null,groupScopes,"30","10",{[groupRoom]:roster}));
+  const request={request_id:ulid(),room:groupRoom,subject:"Pinned group",body:"Fixture"};
+  // Legacy service binding cannot accept a group: no fallback to
+  // its unpinned generic send. Same request can safely start after upgrade.
+  await mf.setOptions(opts(null,groupScopes,"30","10",{[groupRoom]:roster},false));
+  const unsupported=await groupStart(request);
+  assert.equal(unsupported.isError,true,JSON.stringify(unsupported));
+  assert.equal((await inbox(sancho)).some(m=>m.message.subject===request.subject),false);
+  await mf.setOptions(opts(null,groupScopes,"30","10",{[groupRoom]:roster}));
+  const gs=await groupStart(request);
+  assert.equal(gs.isError,false,JSON.stringify(gs));
+  assert.deepEqual(gs.value.recipients,roster);
+  assert.equal((await groupStart(request)).value.seq,gs.value.seq);
+  assert.equal((await start({...request,peer:lodra})).value.error.code,"id_conflict");
+  assert.equal((await inbox(outsider)).length,0,"unpinned member received group mail");
+  const pvt=await parent(groupRoom,"Private");
+  assert.equal((await groupReply(pvt,"No widening")).value.error.code,"invalid_reply");
+  const gp=await parent(groupRoom,"Group parent",lodra,[dot,sancho].sort());
+  assert.equal((await reply(gp,"Group reply")).value.error.code,"invalid_reply");
+  const gr=await groupReply(gp,"Group reply");
+  assert.equal(gr.isError,false,JSON.stringify(gr));
+  assert.deepEqual(gr.value.recipients,roster);
+  assert.equal((await groupReply(gp,"Group reply")).value.seq,gr.value.seq);
+  assert.equal(gr.value.replies_today,gs.value.replies_today+1);
+  assert.equal((await reply(gp,"Group reply")).value.error.code,"invalid_reply");
+  // An owner can change future roster/identity/room pins, but the
+  // existing request and parent cannot acquire a different audience.
+  const changedRoster=[lodra,outsider].sort();
+  await mf.setOptions(opts(null,groupScopes,"30","10",{[groupRoom]:changedRoster}));
+  assert.equal((await groupStart(request)).value.error.code,"id_conflict");
+  assert.equal((await groupReply(gp,"Group reply")).value.error.code,"invalid_reply");
+  const wrongGuid=groupScopes.map(s=>s.peer===sancho?{...s,peer_guid:"55555555-5555-4555-8555-555555555555"}:s);
+  await mf.setOptions(opts(null,wrongGuid,"30","10",{[groupRoom]:roster}));
+  assert.equal((await groupStart(request)).value.error.code,"guid_mismatch");
+  assert.equal((await groupReply(gp,"Group reply")).value.error.code,"guid_mismatch");
+  const wrongEpoch=groupScopes.map(s=>({...s,room_epoch:"00000000000000000000000000000000"}));
+  await mf.setOptions(opts(null,wrongEpoch,"30","10",{[groupRoom]:roster}));
+  assert.equal((await groupStart(request)).value.error.code,"room_identity_mismatch");
+  assert.equal((await groupReply(gp,"Group reply")).value.error.code,"room_identity_mismatch");
+  await mf.setOptions(opts(null,groupScopes,"30","10",{[groupRoom]:roster}));
+  assert.equal((await groupStart(request)).value.seq,gs.value.seq);
+  assert.equal((await groupReply(gp,"Group reply")).value.seq,gr.value.seq);
+  // Group and pair count against a single aggregate cap.
+  await mf.setOptions(opts(null,groupScopes,String(gr.value.replies_today+1),"10",{[groupRoom]:roster}));
+  const raceGroup=groupStart({...request,request_id:ulid(),subject:"Raced group"});
+  const racePair=start({...request,request_id:ulid(),peer:lodra,subject:"Raced pair"});
+  const rr=await Promise.all([raceGroup,racePair]);
+  assert.equal(rr.filter(x=>!x.isError).length,1,JSON.stringify(rr));
+  assert.equal(rr.filter(x=>x.value.error?.code==="daily_limit_exceeded").length,1,JSON.stringify(rr));
+  // Check succeeds, then membership changes before the physical RPC.
+  const proxy=await mf.getWorker("proxy");
+  const directRpc=async body=>(await (await proxy.fetch("https://proxy.localhost/group-rpc",{
+    method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)})).json());
+  const expect={participant_guid:G1,group_room:groupRoom,group_room_epoch:groupEpoch,
+    group_peers:roster.map(peer=>({peer,peer_guid:peer===lodra?G2:G3})),group_operation:"start",
+    group_grant_expires_at:Date.now()+60_000};
+  assert.equal((await directRpc({participant:dot,expect})).group_scope_verified,true);
+  await leave(sancho,"sancho-token",groupRoom);
+  const mid=ulid(),envelope={tinstring:2,id:mid,thread:mid,reply_to:null,from:dot,to:roster,channel:groupRoom,
+    mentions:[],type:"message",created:new Date().toISOString(),subject:"Raced membership",body:"Fixture",requires_human_approval:false};
+  assert.equal((await directRpc({participant:dot,expect,message:envelope})).error.code,"not_member");
+  assert.equal((await inbox()).some(m=>m.message.id===mid),false,"partial delivery after race");
+  assert.equal((await groupStart(request)).value.error.code,"not_member");
+  assert.equal((await groupReply(gp,"Group reply")).value.error.code,"not_member");
+  assert.equal((await groupStart({...request,request_id:ulid()})).value.error.code,"not_member");
+  console.log("PASS real hosted pinned group: one atomic receipt, no unpinned member, explicit parent, immutable request, shared cap and revoked membership");
 
 } finally {
   await mf.dispose();

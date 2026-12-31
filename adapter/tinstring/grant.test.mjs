@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseGrantConfig, evaluateReply, buildReplyEnvelope, ulid }
+import { parseGrantConfig, evaluateReply, buildReplyEnvelope, ulid, groupScope }
   from "./grant.mjs";
 
 const ENV = {
@@ -374,4 +374,21 @@ test("explicit v3 hosted pairs fail closed on ambiguous pins or mixed legacy fie
   assert.equal(attempt({config:cfg,target:{...target,channel:a.room},replyTo:target.key}).code,"wrong_room");
   assert.equal(attempt({config:cfg,target:{...target,from_guid_verified:false},replyTo:target.key}).code,"sender_identity_unverified");
   assert.equal(attempt({config:cfg,target:{...target,from_guid:a.peer_guid},replyTo:target.key}).code,"guid_mismatch");
+});
+
+test("group rosters are separate, exact, canonical and deny malformed grant",()=>{
+  const base={...ENV,GRANT_ROOM:"",GRANT_COUNTERPARTY:"",
+    GRANT_PARTICIPANT_GUID:"11111111-1111-4111-8111-111111111111"};
+  const a={peer:"owner/agent1",peer_guid:"22222222-2222-4222-8222-222222222222",room:"project",room_epoch:"0123456789abcdef0123456789abcdef",reply:true,start:true};
+  const b={...a,peer:"owner/agent2",peer_guid:"33333333-3333-4333-8333-333333333333",start:false};
+  const c={...a,peer:"owner/agent3",peer_guid:"44444444-4444-4444-8444-444444444444"};
+  const pairEnv={...base,GRANT_SCOPES:JSON.stringify([a,b,c])};
+  assert.equal(groupScope(parseGrantConfig(pairEnv).config,"project","reply"),null);
+  for(const bad of [{},{project:[a.peer]},{project:[a.peer,a.peer]},
+    {project:[b.peer,a.peer]},{other:[a.peer,b.peer]},{project:[a.peer,"owner/unknown"]}])
+    assert.equal(parseGrantConfig({...pairEnv,GRANT_GROUPS:JSON.stringify(bad)}).error.code,"grant_not_configured");
+  const {config,error}=parseGrantConfig({...pairEnv,GRANT_GROUPS:JSON.stringify({project:[a.peer,b.peer]})});
+  assert.equal(error,undefined);
+  assert.deepEqual(groupScope(config,"project","reply").peers.map(p=>p.peer),[a.peer,b.peer]);
+  assert.equal(groupScope(config,"project","start"),null);
 });
