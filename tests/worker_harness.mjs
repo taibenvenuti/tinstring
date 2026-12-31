@@ -2919,4 +2919,161 @@ pass("identical retry after restart");
   pass("room invitations: legacy, owner-approved, GUID/epoch, malformed, sticky, delegated");
 }
 
+// Add enrollment without reading/replacing the primary secret. Exercise
+// actual auth, delivery, invitations, scoped sends, cleanup and restart.
+{
+  const a="existing/muse/1", b="existing/dot/1", old="existing/old",
+    gone="existing/removed", c="joining/openclaw/1", d="joining/agent/2";
+  const gb=crypto.randomUUID(), gold=crypto.randomUUID(),
+    gg=crypto.randomUUID(), gc=crypto.randomUUID(), gd=crypto.randomUUID();
+  const entry=(h,guid)=>({token_sha256:sha256(h),identity_type:"agent",guid,display_name:h});
+  const base={
+    [a]:sha256(a), [b]:entry(b,gb), [old]:{retired:true,guid:gold},
+    [gone]:entry(gone,gg),
+  };
+  const env={...makeEnv(), PARTICIPANTS:JSON.stringify({participants:base})};
+  const db=new DatabaseSync(":memory:");
+  let ctx=mockCtx(db), relay=new TinstringRelay(ctx,env);
+  let aw=(await connect(relay,ctx,a,a)).ws, bw=(await connect(relay,ctx,b,b)).ws;
+  const ga=(await relay.adapterPing(a)).guid;
+  const room="additive-fixture";
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"channel_create",channel:room,members:[b]}));
+  aw.take("channel_ok");
+  const originalEpoch=relay.roomEpoch(room);
+  base[b].mcp_outbound={sender_guid:gb,peer:a,peer_guid:ga,reply:true,start:true,
+    expires_at:"2099-01-01T00:00:00Z",reply_daily:3,start_daily:3,room,room_epoch:originalEpoch};
+  delete base[gone];
+  env.PARTICIPANTS=JSON.stringify({participants:base});
+  const primarySecret=env.PARTICIPANTS;
+  const existingMail=message(b,a,"queued before addition",{channel:room});
+  assert.equal((await send(relay,bw,existingMail)).kind,"sent");
+  const primaryBefore=db.prepare("SELECT * FROM identity_registry ORDER BY handle").all();
+  const memberBefore=db.prepare("SELECT * FROM channel_members ORDER BY handle").all();
+  const assertPrimary=async()=>{
+    assert.equal(env.PARTICIPANTS,primarySecret);
+    assert.equal((await relay.adapterPing(a)).guid,ga);
+    assert.equal((await relay.adapterPing(b)).guid,gb);
+    assert.deepEqual(relay.participants().get(b).mcp_outbound,base[b].mcp_outbound);
+    assert.equal(relay.roomEpoch(room),originalEpoch);
+    assert.deepEqual(db.prepare("SELECT * FROM channel_members WHERE handle IN (?,?) ORDER BY handle").all(a,b),memberBefore);
+    for(const row of primaryBefore)
+      assert.deepEqual(db.prepare("SELECT * FROM identity_registry WHERE handle=?").get(row.handle),row);
+    assert((await relay.adapterInbox(a)).messages.some(m=>m.key.id===existingMail.id));
+  };
+  const ce=entry(c,gc), de=entry(d,gd);
+  const invalid=[
+    "{", "null", JSON.stringify({[c]:{...ce,guid:null}}),
+    JSON.stringify({[c]:{...ce,token_sha256:"not-a-hash"}}),
+    JSON.stringify({[c]:{...ce,guid:gc+"\n"}}),
+    JSON.stringify({[c]:{...ce,token_sha256:ce.token_sha256+"\n"}}),
+    JSON.stringify({[c+"\n"]:ce}),
+    JSON.stringify({[c]:{...ce,identity_type:"human"}}),
+    JSON.stringify({[a]:{...ce,guid:ga}}),
+    JSON.stringify({[c]:{...ce,guid:ga.toUpperCase()}}),
+    JSON.stringify({[c]:{...ce,token_sha256:sha256(a).toUpperCase()}}),
+    JSON.stringify({[old]:{...ce,guid:gold}}),
+    JSON.stringify({[c]:{...ce,guid:gold}}),
+    JSON.stringify({[gone]:{...ce,guid:gg}}),
+    JSON.stringify({[c]:{...ce,guid:gg}}),
+    JSON.stringify({[c]:ce,[d]:{...de,guid:gc}}),
+    JSON.stringify({[c]:ce,[d]:{...de,token_sha256:ce.token_sha256}}),
+    JSON.stringify({[c]:{...ce,retired:true}}),
+  ];
+  for (const raw of invalid) {
+    env.PARTICIPANTS_ADDITIONAL=raw;
+    assert.equal((await relay.adapterPing(c)).enrolled,false);
+    assert.equal((await relay.adapterPing(d)).enrolled,false);
+    await assertPrimary();
+  }
+  env.IDENTITY_RENAMES=JSON.stringify({[a]:{handle:c,guid:crypto.randomUUID()}});
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:ce});
+  assert.equal((await relay.adapterPing(c)).enrolled,false,"rename destination must stay reserved");
+  delete env.PARTICIPANTS_ADDITIONAL;
+  delete env.IDENTITY_RENAMES;
+  await assertPrimary();
+  assert.equal(db.prepare("SELECT count(*) n FROM additional_participant_identities").get().n,0);
+  pass("additive enrollment rejects malformed, base, generated GUID, historical, tombstone, rename and batch collisions without changing primary");
+  const valid=JSON.stringify({[c]:ce});
+  env.PARTICIPANTS_ADDITIONAL=valid;
+  let cw=(await connect(relay,ctx,c,c)).ws;
+  assert.equal((await relay.adapterPing(c)).guid,gc);
+  assert.equal((await relay.adapterPing(c)).display_name,c);
+  assert.equal((await relay.adapterPing(c)).identity_type,"agent");
+  assert.equal((await relay.adapterPing(a)).guid,ga);
+  assert.equal(relay.snapshot(c).channels.length,0);
+  assert.equal((await send(relay,cw,message(c,a,"no grant"))).code,"mcp_not_enrolled");
+  assert.equal((await relay.adapterSend(c,message(c,a,"no adapter grant"))).error.code,"mcp_not_enrolled");
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"channel_create",channel:"forbidden"}));
+  assert.equal(cw.take("error").code,"mcp_scope_denied");
+  env.ROOM_INVITATIONS=JSON.stringify({[room]:{mode:"owner_approved",room_epoch:originalEpoch,approved_guids:[gc]}});
+  await relay.webSocketMessage(aw,JSON.stringify({kind:"channel_invite",channel:room,handle:c}));
+  assert.equal(aw.take("channel_ok").handle,c);
+  assert.equal(relay.memberRole(room,c),"member");
+  const queued=message(a,c,"unacked supplemental",{channel:room});
+  const sent=await send(relay,aw,queued);
+  assert.equal(sent.kind,"sent");
+  assert.equal(cw.take("message").message.id,queued.id);
+  // Add-only identity persistence survives an eviction/restart.
+  ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
+  aw=(await connect(relay,ctx,a,a)).ws;
+  bw=(await connect(relay,ctx,b,b)).ws;
+  cw=(await connect(relay,ctx,c,c)).ws;
+  assert.equal(cw.take("message").message.id,queued.id);
+  assert.equal(relay.memberRole(room,c),"member");
+  await assertPrimary();
+  const next=await send(relay,bw,message(b,a,"existing grant still works",{channel:room}));
+  assert.equal(next.kind,"sent");
+  pass("additive enrollment authenticates, remains receive-only, honors room invitation and preserves primary state/grant after restart");
+  // A malformed/colliding follow-on map must not remove stored memberships
+  // or pending deliveries, even though its supplemental credentials deny.
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:ce,[d]:{...de,guid:gc}});
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"ping"}));
+  assert.equal(cw.closedWith,4403);
+  assert.equal((await relay.adapterPing(c)).enrolled,false);
+  await assertPrimary();
+  assert.equal(relay.memberRole(room,c),"member");
+  assert.equal(db.prepare("SELECT count(*) n FROM deliveries WHERE recipient=? AND acked_at IS NULL").get(c).n,1);
+  ctx=mockCtx(db); relay=new TinstringRelay(ctx,env);
+  await assertPrimary();
+  assert.equal(relay.memberRole(room,c),"member");
+  env.PARTICIPANTS_ADDITIONAL=valid;
+  cw=(await connect(relay,ctx,c,c)).ws;
+  assert.equal(cw.take("message").message.id,queued.id);
+  assert.equal((await relay.adapterAck(c,[sent.key])).acked,1);
+  assert.equal((await relay.adapterAck(c,[sent.key])).acked,0);
+  assert.equal((await relay.adapterInbox(c)).messages.length,0);
+  pass("invalid supplemental update denies credentials but preserves members and queue through restart; recovery deduplicates ack");
+  const explicit={...ce,mcp_outbound:{sender_guid:gc,peer:a,peer_guid:ga,
+    reply:true,start:true,expires_at:"2099-01-01T00:00:00Z",
+    reply_daily:1,start_daily:1,room,room_epoch:originalEpoch}};
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:explicit});
+  assert.equal((await send(relay,cw,message(c,b,"wrong peer",{channel:room}))).code,"mcp_wrong_peer");
+  assert.equal((await send(relay,cw,message(c,a,"explicit grant",{channel:room}))).kind,"sent");
+  assert.equal((await send(relay,cw,message(c,a,"cap",{channel:room}))).code,"mcp_quota_exhausted");
+  env.PARTICIPANTS_ADDITIONAL=valid;
+  assert.equal((await send(relay,cw,message(c,a,"grant withdrawn",{channel:room}))).code,"mcp_not_enrolled");
+  pass("supplemental outbound requires separate explicit GUID/room grant and respects peer/cap/revocation");
+  // Explicit valid removal is revocation; rotation only changes credential.
+  const rotated={...ce,token_sha256:sha256(c+"-rotated")};
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:rotated});
+  await relay.webSocketMessage(cw,JSON.stringify({kind:"ping"}));
+  assert.equal(cw.closedWith,4403);
+  cw=(await connect(relay,ctx,c,c+"-rotated")).ws;
+  assert.equal(relay.memberRole(room,c),"member");
+  await assertPrimary();
+  env.PARTICIPANTS_ADDITIONAL="{}";
+  assert.equal((await relay.adapterPing(c)).enrolled,false);
+  await assertPrimary();
+  assert.equal(relay.memberRole(room,c),null);
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[d]:{...de,guid:gc}});
+  assert.equal((await relay.adapterPing(d)).enrolled,false,"historical supplemental GUID cannot move");
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:{...rotated,guid:gd}});
+  assert.equal((await relay.adapterPing(c)).enrolled,false,"historical supplemental handle cannot change identity");
+  env.PARTICIPANTS_ADDITIONAL=JSON.stringify({[c]:rotated});
+  cw=(await connect(relay,ctx,c,c+"-rotated")).ws;
+  assert.equal(relay.memberRole(room,c),null,"re-enrollment does not restore removed membership");
+  await assertPrimary();
+  pass("supplemental rotation, deliberate removal, historical identity reservation and re-enrollment preserve primary");
+}
+
 console.log(`\nALL WORKER HARNESS TESTS PASSED (${passed})`);

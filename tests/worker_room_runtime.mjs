@@ -11,7 +11,7 @@ const cfg=[1,2,3].map(i=>({handle:`fixture/agent/${i}`,token:randomBytes(32).toS
 const [a,b,c]=cfg;
 const entries=Object.fromEntries(cfg.map(x=>[x.handle,{token_sha256:createHash('sha256').update(x.token).digest('hex'),identity_type:'agent',guid:x.guid}]));
 const dataDir=await mkdtemp(join(tmpdir(),'actual-worker-scope-'));
-const makeRuntime=(persistence=dataDir)=>new Miniflare(convertV4MiniflareOptions({modules:true,scriptPath:fileURLToPath(new URL('../worker/worker.js',import.meta.url)),compatibilityDate:'2026-12-01',bindings:{PARTICIPANTS:JSON.stringify(entries),TINSTRING_DEV_ALLOW_HTTP:'1',RATE_PER_HOUR:'10000',RATE_BURST:'1000'},durableObjects:{RELAY:{className:'TinstringRelay',useSQLite:true}},resourcePersistencePath:persistence,port:0}));
+const makeRuntime=(persistence=dataDir,overrides={})=>new Miniflare(convertV4MiniflareOptions({modules:true,scriptPath:fileURLToPath(new URL('../worker/worker.js',import.meta.url)),compatibilityDate:'2026-12-01',bindings:{PARTICIPANTS:JSON.stringify(entries),TINSTRING_DEV_ALLOW_HTTP:'1',RATE_PER_HOUR:'10000',RATE_BURST:'1000',...overrides},durableObjects:{RELAY:{className:'TinstringRelay',useSQLite:true}},resourcePersistencePath:persistence,port:0}));
 let mf=makeRuntime();
 const assert=(v,m)=>{if(!v)throw Error(m)};
 function timed(p,t=10000){return Promise.race([p,new Promise((_,fail)=>setTimeout(()=>fail(new Error('timeout')),t).unref())])}
@@ -91,6 +91,50 @@ try{
  assert((await send(aw,{...envelope(a,b,'Removed'),channel:room},'send',p2)).code==='not_member','removed peer accepted');
  [aw,bw,cw].forEach(w=>w.ws.close());
  console.log('PASS actual Worker scoped room start/reply, direct/third-peer denial, exact receipt and cap, recreate/repin denies old receipt and parent, current fresh parent succeeds, member removal denies');
+ // Actual Worker + persistent DO, with primary secret kept unchanged.
+ await mf.dispose();
+ const addData=await mkdtemp(join(tmpdir(),'actual-worker-additive-'));
+ try {
+   const identity=x=>({token_sha256:createHash('sha256').update(x.token).digest('hex'),
+     identity_type:'agent',guid:x.guid});
+   const primary=JSON.stringify({[a.handle]:identity(a),[b.handle]:identity(b)});
+   const extra=JSON.stringify({[c.handle]:identity(c)});
+   const runtime=(additional)=>makeRuntime(addData,{PARTICIPANTS:primary,
+     ...(additional===undefined?{}:{PARTICIPANTS_ADDITIONAL:additional})});
+   mf=runtime();await timed(mf.ready);
+   aw=await open(a);bw=await open(b);
+   assert((await roomOp(aw,'channel_create',{members:[b.handle]})).kind==='channel_ok','additive room create');
+   const epoch=(await roomOp(aw,'channel_list')).channels.find(x=>x.channel===room).room_epoch;
+   const before={...envelope(a,b,'Primary queue'),channel:room};
+   assert((await send(aw,before)).kind==='sent','primary queue accepted');
+   aw.ws.close();bw.ws.close();await mf.dispose();
+   mf=runtime(extra);await timed(mf.ready);
+   aw=await open(a);bw=await open(b);cw=await open(c);
+   assert((await roomOp(cw,'channel_list')).channels.length===0,'enrollment granted membership');
+   assert((await send(cw,envelope(c,a,'Unapproved send'))).code==='mcp_not_enrolled','new credential sent without grant');
+   assert((await roomOp(aw,'channel_invite',{handle:c.handle})).kind==='channel_ok','authorized admin invite');
+   const queued={...envelope(a,c,'Supplemental queue'),channel:room};
+   const receipt=await send(aw,queued);
+   assert(receipt.kind==='sent','supplemental queue accepted');
+   aw.ws.close();bw.ws.close();cw.ws.close();await mf.dispose();
+   // An attempted override denies the whole supplementary map, but
+   // neither original room membership nor the pending message is removed.
+   mf=runtime(JSON.stringify({[c.handle]:{...identity(c),token_sha256:identity(a).token_sha256}}));
+   await timed(mf.ready);aw=await open(a);bw=await open(b);
+   const still=(await roomOp(aw,'channel_list')).channels.find(x=>x.channel===room);
+   assert(still.room_epoch===epoch&&still.members.length===3,'invalid addition changed room');
+   assert((await roomOp(aw,'channel_invite',{handle:c.handle})).code==='unknown_handle','colliding addition enrolled');
+   aw.ws.close();bw.ws.close();await mf.dispose();
+   mf=runtime(extra);await timed(mf.ready);
+   aw=await open(a);bw=await open(b);cw=await open(c);
+   while(true){const f=await bw.recv();if(f.kind==='message'&&f.message.id===before.id)break}
+   while(true){const f=await cw.recv();if(f.kind==='message'&&f.message.id===queued.id)break}
+   cw.ws.send(JSON.stringify({kind:'ack',v:2,deliveries:[{from:a.handle,id:queued.id}]}));
+   assert((await roomOp(cw,'channel_list')).channels.find(x=>x.channel===room).room_epoch===epoch,'additional room epoch changed');
+   assert((await send(aw,queued)).duplicate,'additional duplicate receipt not preserved');
+   aw.ws.close();bw.ws.close();cw.ws.close();
+   console.log('PASS actual Worker additive secret: primary identity/queue survives; receive-only, authorized invite, collision denial, restart recovery and duplicate receipt');
+ }finally{await mf.dispose();await rm(addData,{recursive:true,force:true})}
  // Independent fresh fixture for actual SDK stdio transport, not reused
  // room data or credentials. The environment selects the configured test Python.
  if (process.env.TINSTRING_TEST_PYTHON) {

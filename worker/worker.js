@@ -34,6 +34,11 @@
 //                     ignored and an auth-frame display_name is only a
 //                     descriptive fallback when no enrolled name exists;
 //                     it never updates the registry.
+//   PARTICIPANTS_ADDITIONAL  optional operator-only secret, disjoint
+//                     agent enrollment map. Explicit GUID and unique
+//                     token hash required; no implicit outbound grant.
+//                     Invalid/colliding additions are denied without
+//                     replacing or reinterpreting PARTICIPANTS.
 //   IDENTITY_RENAMES  optional JSON {"old/handle": {"handle":
 //                     "new/handle", "display_name": "Name",
 //                     "guid": "<optional uuid>"}} applied idempotently
@@ -124,13 +129,18 @@ const AVATAR_IDS = new Set(["fox", "owl", "robot", "star"]);
 // Parse PARTICIPANTS into entries (active + retired tombstones), in
 // config order. Invalid handles/guids and later duplicate-guid entries
 // are ignored; a non-retired entry needs a valid token hash.
+function participantMap(raw) {
+  if (!raw) return null;
+  let data;
+  try { data = JSON.parse(raw); } catch { return null; }
+  const map = isObject(data) ? (data.participants ?? data) : null;
+  return isObject(map) ? map : null;
+}
+
 function parseParticipantEntries(raw) {
   const out = new Map();
-  if (!raw) return out;
-  let data;
-  try { data = JSON.parse(raw); } catch { return out; }
-  const map = isObject(data) ? (data.participants ?? data) : null;
-  if (!isObject(map)) return out;
+  const map = participantMap(raw);
+  if (!map) return out;
   const seenGuids = new Set();
   for (const [handle, value] of Object.entries(map)) {
     if (!isValidHandle(handle)) continue;
@@ -511,10 +521,12 @@ export class TinstringRelay extends DurableObjectBase {
     this.env = env;
     this.sql = ctx.storage.sql;
     this._participantsRaw = undefined;
+    this._additionalRaw = undefined;
     this._renamesRaw = undefined;
     this._participants = new Map();  // effective (active, non-blocked)
     this._identityRows = new Map();  // registry cache: handle -> row
     this._configNonEmpty = false;
+    this._protectedAdditionalHandles = [];
     this._participantsSyncFailed = false;
     this._invitePoliciesRaw = Symbol();
     try {
@@ -528,7 +540,7 @@ export class TinstringRelay extends DurableObjectBase {
     // Pin configured names even before the first invitation attempt.
     this.loadInvitePolicies();
     // Seed the identity registry / apply renames on init (idempotent;
-    // also re-applied whenever PARTICIPANTS/IDENTITY_RENAMES change).
+    // also re-applied whenever an enrollment binding or rename changes).
     try { this.participants(); } catch (e) {
       console.error("Tinstring identity sync failed", e);
     }
@@ -585,6 +597,10 @@ export class TinstringRelay extends DurableObjectBase {
         recipient TEXT NOT NULL,
         acked_at INTEGER,
         PRIMARY KEY (message_seq, recipient)
+      );
+      CREATE TABLE IF NOT EXISTS additional_participant_identities (
+        handle TEXT PRIMARY KEY, guid TEXT NOT NULL UNIQUE,
+        token_sha256 TEXT NOT NULL UNIQUE
       );
       CREATE TABLE IF NOT EXISTS restricted_mcp_identities (guid TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS restricted_mcp_credentials (token_sha256 TEXT PRIMARY KEY);
@@ -1072,15 +1088,18 @@ export class TinstringRelay extends DurableObjectBase {
   // Effective participants: active entries only (retired tombstones and
   // tombstone-blocked re-enrolments excluded), each with a resolved
   // guid. Recomputed — with identity-registry seeding and rename
-  // migration — whenever PARTICIPANTS or IDENTITY_RENAMES changes.
+  // migration — whenever enrollment or IDENTITY_RENAMES changes.
   participants() {
     const raw = this.env?.PARTICIPANTS;
+    const additionalRaw = this.env?.PARTICIPANTS_ADDITIONAL;
     const renamesRaw = this.env?.IDENTITY_RENAMES;
-    if (raw !== this._participantsRaw || renamesRaw !== this._renamesRaw) {
+    if (raw !== this._participantsRaw || additionalRaw !== this._additionalRaw ||
+        renamesRaw !== this._renamesRaw) {
       try {
-        this.syncIdentity(raw, renamesRaw);
+        this.syncIdentity(raw, renamesRaw, additionalRaw);
         this._participantsSyncFailed = false;
         this._participantsRaw = raw;
+        this._additionalRaw = additionalRaw;
         this._renamesRaw = renamesRaw;
       } catch (e) {
         // Keep serving the last good config; retry on the next call
@@ -1201,7 +1220,84 @@ export class TinstringRelay extends DurableObjectBase {
     return fn();
   }
 
-  syncIdentity(raw, renamesRaw) {
+  // Additional enrollment is evaluated only after the primary map/renames
+  // are resolved. It cannot participate in legacy handle migration or
+  // replace a primary or historical identity. A registry row alone does
+  // not prove an identity originally came from the additional secret.
+  additionalParticipants(raw, baseRaw, entries, effective, rows, renames) {
+    if (raw === undefined) return new Map();
+    const base = participantMap(baseRaw);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    const fail = () => {
+      // Never log enrollment values, including hashes.
+      console.error("Tinstring additional enrollment rejected");
+      return null;
+    };
+    if (!base || !parseParticipantEntries(baseRaw).size || !isObject(parsed))
+      return fail();
+    const baseHandles = new Set(Object.keys(base));
+    const baseGuids = new Set(), baseHashes = new Set();
+    for (const value of Object.values(base)) {
+      const guid = normalizeGuid(value?.guid);
+      const hash = typeof value === "string" ? value : value?.token_sha256;
+      if (guid) baseGuids.add(guid);
+      if (typeof hash === "string" && /^[0-9a-fA-F]{64}$/.test(hash))
+        baseHashes.add(hash.toLowerCase());
+    }
+    for (const [handle, entry] of [...entries, ...effective]) {
+      baseHandles.add(handle);
+      if (entry.guid) baseGuids.add(entry.guid);
+      if (entry.token_sha256) baseHashes.add(entry.token_sha256);
+    }
+    for (const rename of renames) {
+      baseHandles.add(rename.from);
+      baseHandles.add(rename.to);
+      if (rename.guid) baseGuids.add(rename.guid);
+    }
+    const reservations = new Map(this.sql.exec(
+      "SELECT handle, guid, token_sha256 FROM additional_participant_identities"
+    ).toArray().map(r => [r.handle, r]));
+    const out = new Map(), guids = new Set(), hashes = new Set();
+    for (const [handle, value] of Object.entries(parsed)) {
+      if (!isValidHandle(handle) || /\s/.test(handle) || !isObject(value) ||
+          Object.keys(value).some(k => !["token_sha256", "guid", "identity_type",
+            "display_name", "avatar_id", "mcp_outbound"].includes(k)) ||
+          value.identity_type !== "agent" ||
+          (Object.hasOwn(value, "display_name") && !enrolledDisplayName(value.display_name)) ||
+          (Object.hasOwn(value, "avatar_id") && !AVATAR_IDS.has(value.avatar_id)))
+        return fail();
+      const guid = typeof value.guid === "string" && value.guid.length === 36
+        ? normalizeGuid(value.guid) : null;
+      const hash = typeof value.token_sha256 === "string" &&
+        value.token_sha256.length === 64 && /^[0-9a-fA-F]{64}$/.test(value.token_sha256)
+        ? value.token_sha256.toLowerCase() : null;
+      if (!guid || !hash || baseHandles.has(handle) || baseGuids.has(guid) ||
+          baseHashes.has(hash) || guids.has(guid) || hashes.has(hash)) return fail();
+      const prior = reservations.get(handle), row = rows.get(handle);
+      if (prior ? prior.guid !== guid || !row || row.retired || row.guid !== guid
+                : !!row) return fail();
+      if ([...rows.values()].some(r => r.guid === guid && r.handle !== handle) ||
+          [...reservations.values()].some(r => r.handle !== handle &&
+            (r.guid === guid || r.token_sha256 === hash))) return fail();
+      if (prior?.token_sha256 !== hash && this.sql.exec(
+          "SELECT 1 FROM restricted_mcp_credentials WHERE token_sha256=?",
+          hash).toArray().length) return fail();
+      guids.add(guid);
+      hashes.add(hash);
+      out.set(handle, {
+        token_sha256: hash, guid, identity_type: "agent",
+        display_name: enrolledDisplayName(value.display_name),
+        ...(value.avatar_id === undefined ? {} : { avatar_id: value.avatar_id }),
+        // Restricted by default. A separate explicit owner grant must
+        // pass the existing mcpAcceptance boundary, including room pins.
+        mcp_outbound: value.mcp_outbound ?? null, retired: false,
+      });
+    }
+    return out;
+  }
+
+  syncIdentity(raw, renamesRaw, additionalRaw) {
     const rawEntries = parseParticipantEntries(raw);
     const renames = parseIdentityRenames(renamesRaw);
     this.ensureIdentityTable();
@@ -1269,6 +1365,22 @@ export class TinstringRelay extends DurableObjectBase {
       effective.set(handle, { ...entry, guid, retired: false });
     }
 
+    const additional = this.additionalParticipants(
+      additionalRaw, raw, entries, effective, rows, renames);
+    // An invalid update denies all supplemental authentication, but is
+    // not an intentional deprovisioning instruction. Keep previously
+    // enrolled supplemental membership and pending delivery rows until
+    // a valid map (or removal of the binding) supplies that instruction.
+    const protectedAdditional = additional === null ? this.sql.exec(
+      "SELECT handle,guid FROM additional_participant_identities"
+    ).toArray().filter(r => rows.get(r.handle)?.guid === r.guid &&
+      !rows.get(r.handle)?.retired).map(r => r.handle) : [];
+    const additions = additional ?? new Map();
+    for (const [handle, entry] of additions) {
+      claimed.set(entry.guid, handle);
+      effective.set(handle, entry);
+    }
+
     // Commit everything — row migrations, registry seeding,
     // tombstones — in ONE transaction. A failure anywhere rolls the
     // whole sync back: both identities keep their prior state, and
@@ -1283,6 +1395,12 @@ export class TinstringRelay extends DurableObjectBase {
       for (const [handle, entry] of effective) {
         this.writeIdentity(rowsWork, handle, entry.guid,
           entry.display_name, false);
+      }
+      for (const [handle, entry] of additions) {
+        this.sql.exec(
+          "INSERT INTO additional_participant_identities VALUES (?,?,?) " +
+          "ON CONFLICT(handle) DO UPDATE SET token_sha256=excluded.token_sha256",
+          handle, entry.guid, entry.token_sha256);
       }
       // Retired tombstones from config (no token needed). An
       // existing registry guid for the handle is kept on conflict.
@@ -1318,6 +1436,7 @@ export class TinstringRelay extends DurableObjectBase {
     this._participants = effective;
     this._identityRows = rowsWork;
     this._configNonEmpty = rawEntries.size > 0;
+    this._protectedAdditionalHandles = protectedAdditional;
   }
 
   // Resolve guid + display name for a handle (enrolled, historical, or
@@ -1412,7 +1531,7 @@ export class TinstringRelay extends DurableObjectBase {
     // Empty/unparseable config never wipes memberships; a config whose
     // entries are all retired tombstones does deprovision.
     if (!this._configNonEmpty) return;
-    const enrolled = [...participants.keys()];
+    const enrolled = [...new Set([...participants.keys(), ...this._protectedAdditionalHandles])];
     const stale = enrolled.length
       ? this.sql.exec(
           `SELECT DISTINCT handle FROM channel_members
@@ -2476,7 +2595,7 @@ export class TinstringRelay extends DurableObjectBase {
     try {
       const participants = this.participants();
       if (this._configNonEmpty) {
-        const enrolled = [...participants.keys()];
+        const enrolled = [...new Set([...participants.keys(), ...this._protectedAdditionalHandles])];
         if (enrolled.length) {
           this.sql.exec(
             `DELETE FROM deliveries WHERE acked_at IS NULL
