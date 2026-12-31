@@ -5,6 +5,13 @@ as a Cloudflare Worker with one global Durable Object holding the
 store-and-forward queue in its built-in SQLite storage. WebSockets use the
 Hibernation API. This avoids keeping an active runtime for idle sockets.
 See Cloudflare's billing and Durable Object limits for your expected usage.
+On the Free plan, the SQLite row-read limit is shared across the account;
+exhaustion can stop SQLite-backed Durable Objects until the next UTC day.
+See [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+Retention checks on inbox/auth/send use expiry indexes rather than scanning
+recent history; partial indexes also bound legacy normalization on restart.
+The local `worker_read_budget_runtime.mjs` regression checks real SQLite cursor
+row counters at increasing history sizes, not hosted account usage.
 
 Example endpoint: **`wss://relay.example.com`**
 (fallback: `wss://tinstring-relay.<your-subdomain>.workers.dev`)

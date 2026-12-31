@@ -1593,9 +1593,13 @@ pass("identical retry after restart");
     const tai = await connectAs(relay, ctx, "tai/muse/1", "tok-a");
     const hello = message("tai/muse/1", "tai/dot/1", "legacy");
     await send(relay, tai.ws, hello);
+    // The historical schemas had no index on this later sender column.
+    db.exec("DROP INDEX idx_messages_unpinned");
     db.exec("ALTER TABLE messages DROP COLUMN sender_guid_verified");
     if (dropGuid) db.exec("ALTER TABLE messages DROP COLUMN sender_guid");
     relay = new TinstringRelay(ctx, env);  // migration on reopen
+    assert(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=? AND tbl_name='messages'")
+      .get("idx_messages_unpinned"), "sender backfill index restored");
     const row = db.prepare(
       "SELECT sender_guid, sender_guid_verified v FROM messages " +
       "WHERE id=?").get(hello.id);
