@@ -206,6 +206,38 @@ async def test_stdio():
                 print("PASS actual MCP SDK stdio and synthetic relay", info.protocolVersion)
 
 
+async def test_twolt_instructions():
+    expected = (ROOT / "skill" / "twolt" / "SKILL.md").read_text(
+        encoding="utf-8").split("\n---\n", 1)[1].strip()
+    async with fixture() as (directory, (a, b)):
+        config = directory / "twolt-config.json"
+        for outbound in ({}, {"outbound": {"peer": a["handle"], "peer_guid": a["expected_guid"],
+                                            "reply": True, "start": True}}):
+            baseline = None
+            for extra in ({}, {"twolt": False}, {"twolt": True}):
+                config.write_text(json.dumps({**b, **outbound, **extra}), encoding="utf-8")
+                config.chmod(0o600)
+                params = StdioServerParameters(command=PYTHON, args=[str(LOCAL / "server.py")],
+                    env={**CHILD_ENV, "TINSTRING_LOCAL_CONFIG": str(config)})
+                async with stdio_client(params) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        info = await session.initialize()
+                        assert info.instructions == (expected if extra.get("twolt") else None)
+                        tools = (await session.list_tools()).model_dump()
+                        if baseline is None:
+                            baseline = tools
+                        assert tools == baseline, "TWOLT must not change tool schemas or availability"
+                        status = await session.call_tool("tinstring_local_status", {})
+                        assert not status.isError, status
+                        assert (status.structuredContent or json.loads(status.content[0].text))["send_enabled"] == bool(outbound)
+                        assert not Path(b["inbox_db"]).exists()
+        for invalid in (1, "true", None, {"enabled": True}):
+            config.write_text(json.dumps({**b, "twolt": invalid}), encoding="utf-8")
+            with patch.dict(os.environ, {"TINSTRING_LOCAL_CONFIG": str(config)}, clear=True):
+                require_denial(load_config)
+        print("PASS SDK stdio TWOLT absent/false/true, strict boolean opt-in, unchanged tools and no mailbox initialization")
+
+
 async def test_malformed():
     with tempfile.TemporaryDirectory(prefix="tinstring-local-malformed-") as temp:
         target, sender = "fixture/agent/2", "fixture/agent/1"
@@ -357,6 +389,7 @@ async def main():
     await test_delivery()
     await test_concurrency()
     await test_stdio()
+    await test_twolt_instructions()
     await test_malformed()
     test_local_storage()
     test_path_trust()

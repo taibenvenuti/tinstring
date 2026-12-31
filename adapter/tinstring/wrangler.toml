@@ -26,6 +26,8 @@ OAUTH_ISSUER = "https://auth.example.com"
 # Blank until bootstrap sign-in shows your Google sub; then pin it.
 OWNER_SUBJECT = ""
 FIXTURE_REVISION = "synthetic-v1"
+# Optional TWOLT server instructions; no change to tools or grants.
+TINSTRING_TWOLT = "false"
 # Relay participant this adapter acts for (fixed, not caller-supplied).
 # Handles are <user>/<type>/<instance>; display names (e.g. "Törla")
 # are mutable chat-surface labels, never trusted identity.

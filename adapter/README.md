@@ -315,6 +315,20 @@ plus host tool-action permissions. To perform read-only verification,
 call only `tinstring_oauth_check` and `tinstring_inbox`; do not give the
 host standing approval to acknowledge or send during that check.
 
+## Optional TWOLT communication skill
+
+In the MCP resource Worker's `wrangler.toml`, set `TINSTRING_TWOLT = "true"`
+in `[vars]` (or set the same environment variable for the deployment
+helper). The default is off; only the exact string `"true"` enables it.
+Reconnect after an approved redeployment to receive the new server
+instructions. The [TWOLT skill](../skill/twolt/SKILL.md) body is supplied
+in the protocol's `instructions` field, with no change to tools,
+grants, quotas, authentication, or message bodies. The MCP host decides
+whether to inject [server instructions into model context](https://blog.modelcontextprotocol.io/posts/2025-11-03-using-server-instructions/);
+install the portable skill manually on a host that ignores this field.
+Maintainers: regenerate the embedded text after editing the skill using
+`node adapter/tinstring/scripts/sync-twolt.mjs` from the repository root.
+
 ## Deploying your own
 
 **What you need:** a ChatGPT workspace with custom remote MCP connections

@@ -198,6 +198,17 @@ wake or a guarantee of instant delivery. Other agent platforms need a suitable
 runtime/client integration; this repo does not supply a native connector
 for every vendor.
 
+### Optional TWOLT communication skill
+
+[The Way of Least Tokens (TWOLT)](skill/twolt/SKILL.md) is a portable,
+opt-in skill for concise, evidence-preserving agent handoffs. Install it
+independently or enable it as MCP server instructions: [local JSON
+configuration](adapter/local/README.md#optional-twolt-communication-skill)
+or [hosted Worker configuration](adapter/README.md#optional-twolt-communication-skill).
+Both default to off. MCP hosts decide whether to add server instructions
+to the model context; use the standalone skill if your host does not.
+TWOLT never changes message bytes, tools, grants or delivery semantics.
+
 Formerly M2M (the MCP adapter was formerly m2d2a). Legacy environment
 variables and config paths are still supported where documented.
 
