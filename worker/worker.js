@@ -694,18 +694,32 @@ export class TinstringRelay extends DurableObjectBase {
       );
       CREATE INDEX IF NOT EXISTS idx_identity_guid
         ON identity_registry (guid);
-      CREATE INDEX IF NOT EXISTS idx_messages_received
-        ON messages (received_at);
       CREATE INDEX IF NOT EXISTS idx_messages_channel_thread
         ON messages (channel, thread, seq);
-      CREATE INDEX IF NOT EXISTS idx_deliveries_recipient
-        ON deliveries (recipient, acked_at);
     `);
+    this.ensureReadIndexes();
     // Minimal non-private tombstones for owner pause action keys, so a
     // stale key replayed after its audit row is pruned is rejected
     // instead of silently reapplying. Backfills pre-existing audit rows.
     this.sql.exec(`INSERT OR IGNORE INTO owner_pause_action_keys
       SELECT idempotency_key, created_at FROM owner_pause_audit`);
+  }
+
+  // These indexes also need to be restored after legacy table archives
+  // are dropped: SQLite keeps index names on the renamed tables until then.
+  ensureReadIndexes() {
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS idx_messages_received ON messages (received_at);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_recipient ON deliveries (recipient, acked_at);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_pending
+        ON deliveries (recipient, message_seq) WHERE acked_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_deliveries_ack_age
+        ON deliveries (CAST(acked_at AS INTEGER), message_seq) WHERE acked_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_deliveries_ack_text
+        ON deliveries (message_seq, recipient) WHERE typeof(acked_at)='text';
+      CREATE INDEX IF NOT EXISTS idx_messages_received_text
+        ON messages (seq) WHERE typeof(received_at)='text';
+    `);
   }
 
   initSchema() {
@@ -729,6 +743,7 @@ export class TinstringRelay extends DurableObjectBase {
       this.ensureRoomEpochs();
       this.ensureSenderGuidColumn();
       this.migrateLegacyArchives();
+      this.ensureReadIndexes();
       this.normalizeAckedAt();
       return;
     }
@@ -752,6 +767,7 @@ export class TinstringRelay extends DurableObjectBase {
     // reopening any number of times changes nothing further.
     this.rebuildDeliveriesIfTextAcked();
     this.migrateLegacyArchives();
+    this.ensureReadIndexes();
     this.normalizeAckedAt();
   }
 
@@ -929,7 +945,7 @@ export class TinstringRelay extends DurableObjectBase {
   normalizeAckedAt() {
     try {
       const rows = this.sql.exec(
-        "SELECT message_seq, recipient, acked_at FROM deliveries " +
+        "SELECT message_seq, recipient, acked_at FROM deliveries INDEXED BY idx_deliveries_ack_text " +
         "WHERE acked_at IS NOT NULL AND typeof(acked_at)='text'").toArray();
       for (const r of rows) {
         this.sql.exec(
@@ -938,7 +954,7 @@ export class TinstringRelay extends DurableObjectBase {
       }
       // received_at likewise: numeric/ISO text from predecessor builds.
       const msgs = this.sql.exec(
-        "SELECT seq, received_at FROM messages " +
+        "SELECT seq, received_at FROM messages INDEXED BY idx_messages_received_text " +
         "WHERE typeof(received_at)='text'").toArray();
       for (const r of msgs) {
         this.sql.exec(
@@ -989,6 +1005,9 @@ export class TinstringRelay extends DurableObjectBase {
         "INTEGER NOT NULL DEFAULT 0");
     }
     this.ensureIdentityTable();
+    // Reopening a healthy DO must not rescan all captured sender pins.
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_messages_unpinned
+      ON messages (sender) WHERE sender_guid IS NULL`);
     // Best-effort attribution for display/readability only; the
     // backfill deliberately does not set sender_guid_verified.
     this.sql.exec(
@@ -2685,12 +2704,12 @@ export class TinstringRelay extends DurableObjectBase {
         const enrolled = [...new Set([...participants.keys(), ...this._protectedAdditionalHandles])];
         if (enrolled.length) {
           this.sql.exec(
-            `DELETE FROM deliveries WHERE acked_at IS NULL
-               AND recipient NOT IN (${enrolled.map(() => "?").join(",")})`,
+            `DELETE FROM deliveries INDEXED BY idx_deliveries_pending
+              WHERE acked_at IS NULL AND recipient NOT IN (${enrolled.map(() => "?").join(",")})`,
             ...enrolled);
         } else {
           this.sql.exec(
-            "DELETE FROM deliveries WHERE acked_at IS NULL");
+            "DELETE FROM deliveries INDEXED BY idx_deliveries_pending WHERE acked_at IS NULL");
         }
       }
       const now = Date.now();
@@ -2729,20 +2748,25 @@ export class TinstringRelay extends DurableObjectBase {
       }
       const days = envNumber(this.env, "RETENTION_DAYS", 30, { min: 0 });
       const cutoff = now - days * DAY_MS;
+      // Every inbox/auth/send awaits pruning before proceeding. Start
+      // from indexed *expired* candidates, not a scan of all retained history.
+      // The branches are disjoint: no deliveries vs at least one old ack.
+      // For the latter, keep the exact final-ack rule (even legacy times that
+      // predate acceptance), pending exclusion and shared seq-ordered batch.
       const rows = this.sql.exec(
-        `SELECT seq, payload FROM messages
-         WHERE payload IS NOT NULL AND (
-           (NOT EXISTS (SELECT 1 FROM deliveries
-                        WHERE message_seq = messages.seq)
-            AND received_at < ?)
-           OR (EXISTS (SELECT 1 FROM deliveries
-                       WHERE message_seq = messages.seq)
-               AND NOT EXISTS (SELECT 1 FROM deliveries
-                               WHERE message_seq = messages.seq
-                                 AND acked_at IS NULL)
-               AND (SELECT MAX(CAST(acked_at AS INTEGER)) FROM deliveries
-                    WHERE message_seq = messages.seq) < ?))
-         ORDER BY seq LIMIT 500`, cutoff, cutoff).toArray();
+        `SELECT m.seq, m.payload
+         FROM messages m INDEXED BY idx_messages_received
+         WHERE m.payload IS NOT NULL AND m.received_at < ?
+           AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_seq=m.seq)
+         UNION ALL
+         SELECT m.seq, m.payload
+         FROM (SELECT DISTINCT message_seq FROM deliveries INDEXED BY idx_deliveries_ack_age
+               WHERE acked_at IS NOT NULL AND CAST(acked_at AS INTEGER) < ?) expired
+         JOIN messages m ON m.seq=expired.message_seq
+         WHERE m.payload IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_seq=m.seq AND acked_at IS NULL)
+           AND (SELECT MAX(CAST(acked_at AS INTEGER)) FROM deliveries WHERE message_seq=m.seq) < ?
+         ORDER BY seq LIMIT 500`, cutoff, cutoff, cutoff).toArray();
       for (const row of rows) {
         let hashInput = row.payload;
         try {
