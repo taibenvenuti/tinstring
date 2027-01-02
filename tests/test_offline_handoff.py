@@ -103,12 +103,13 @@ async def poll(port, directory, lose_receipt):
         save(directory, state)
     if "outbox" not in state:
         phase, task = state["phase"], state["task"]
-        if phase == "accepted":
+        if phase in ("accepted", "blocked"):
             assert not unread, "draft must resume without relay replay"
             if not (directory / "facts.txt").is_file():
-                message = reply(cfg, task, "Blocked",
-                                "A owns the next step: provide facts.txt.")
-                state["outbox"] = {"message": message, "next": "blocked"}
+                if phase == "accepted":
+                    message = reply(cfg, task, "Blocked",
+                                    "A owns the next step: provide facts.txt.")
+                    state["outbox"] = {"message": message, "next": "blocked"}
             else:
                 facts = (directory / "facts.txt").read_text(encoding="utf-8").splitlines()
                 checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(facts, 1))
@@ -163,7 +164,7 @@ async def child(port, directory, lose_receipt=False):
     return json.loads(stdout)
 
 
-async def case(blocked):
+async def case(blocked, unblock=False):
     with tempfile.TemporaryDirectory(prefix="tinstring-handoff-") as tmp:
         directory = Path(tmp)
         local = ",".join(f"{h}:{t}" for h, t in TOKENS.items())
@@ -182,8 +183,16 @@ async def case(blocked):
                                     body="B owns the next step: draft from facts.txt.")
                 first = await send(a, task)
                 assert first["queued_for"] == [B]
+                # Acceptance is durably journaled before marking read.
+                # Crash after acceptance send but before local completion.
+                await child(port, directory, lose_receipt=True)
+                saved = json.loads((directory / "job.json").read_text())
+                assert saved["phase"] == "new" and key(saved["task"]) == key(task)
+                with Inbox(config(port, directory, B)["inbox_db"]) as inbox:
+                    assert [key(m) for m in inbox.unread()] == [key(task)]
                 accepted = await child(port, directory)
-                assert accepted["phase"] == "accepted" and accepted["queued"] == 1
+                assert accepted["phase"] == "accepted" and accepted["queued"] == 0
+                assert accepted["duplicate"], "acceptance retry must reuse exact send"
                 _, messages = await collect(a)
                 assert [m["subject"] for m in messages] == ["Accepted"]
                 consume(a, messages[0])
@@ -197,7 +206,19 @@ async def case(blocked):
                 consume(a, result)
                 if blocked:
                     assert resumed["phase"] == "blocked" and "A owns" in result["body"]
-                else:
+                    quiet = await child(port, directory)
+                    assert quiet["phase"] == "blocked" and quiet["sent"] is None
+                    assert (await collect(a)) == (0, [])
+                    if unblock:
+                        # Resolve the recorded dependency without new mail.
+                        (directory / "facts.txt").write_text("A\nB\nC\n", encoding="utf-8")
+                        resumed = await child(port, directory)
+                        assert resumed["queued"] == 0
+                        _, messages = await collect(a)
+                        assert [m["subject"] for m in messages] == ["Draft"]
+                        result = messages[0]
+                        consume(a, result)
+                if not blocked or unblock:
                     assert resumed["phase"] == "waiting_review"
                     assert (await child(port, directory))["sent"] is None
                     assert (await collect(a)) == (0, [])
@@ -217,7 +238,8 @@ async def case(blocked):
                     assert (await collect(a)) == (0, [])
                 with Inbox(a["inbox_db"]) as inbox:
                     subjects = sorted(m["subject"] for m in inbox.messages())
-                assert subjects == (["Accepted", "Blocked"] if blocked
+                assert subjects == (["Accepted", "Blocked", "Closed", "Draft"]
+                                    if unblock else ["Accepted", "Blocked"] if blocked
                                     else ["Accepted", "Closed", "Draft"])
         finally:
             store.db.close()
@@ -228,6 +250,8 @@ async def main():
     print("PASS offline handoff, review gate, lost-receipt retry, one closure")
     await case(blocked=True)
     print("PASS one blocker notice, no duplicate, quiet polls")
+    await case(blocked=True, unblock=True)
+    print("PASS unblock without new mail, resumed draft, one closure")
 
 
 if __name__ == "__main__":

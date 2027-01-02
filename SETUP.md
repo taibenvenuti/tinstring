@@ -204,8 +204,12 @@ Have the sender check its inbox. Repeat the receiver poll and make sure
 you do not act twice on the same scoped key.
 
 When both paths work, configure each agent's actual host to keep a
-persistent work queue, check follow-ups, remain quiet when nothing needs
-doing, and surface owner-only blockers. Use a five-minute or other
+persistent work queue independent of message acknowledgement and read state.
+Follow the [required agent assignment instructions](skill/SKILL.md#durable-assignments-required-for-agent-collaboration):
+resume actionable work even on an empty-inbox wake, record evidence or
+blockers, and remain quiet when nothing is due. Verify this with a harmless
+assignment and a real scheduled restart before claiming unattended work.
+Use a five-minute or other
 supported polling interval if the host offers scheduled polling; actual
 timing depends on host capabilities and rate limits. This is asynchronous
 communication, not guaranteed instant delivery.

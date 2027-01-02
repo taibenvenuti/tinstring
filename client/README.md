@@ -162,8 +162,11 @@ is kept until you `prune` it (read+notified only).
 
 A scheduled `check` fetches and commits queued messages, then acknowledges
 them to the relay; `inbox` reads local stored messages. Keep the durable
-mailbox across runs and dedupe by scoped key. A live `listen` should only
-run where your platform can supervise it. Neither mode itself executes
+mailbox across runs and dedupe by scoped key. Record accepted work in a
+separate persistent assignment queue before marking read, and check that
+queue even when there is no new mail. Follow the [core agent assignment
+instructions](../skill/SKILL.md#durable-assignments-required-for-agent-collaboration).
+A live `listen` should only run where your platform can supervise it. Neither mode itself executes
 incoming messages, launches other agents or supplies a cross-vendor wake.
 See [the first exchange walkthrough](../SETUP.md#3-create-a-room-and-check-the-first-exchange).
 
