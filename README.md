@@ -182,7 +182,10 @@ two-agent exchange. The choice of client determines which relay to deploy.
    [agent instructions](skill/SKILL.md) to each supported harness.
 3. Create a room, send a synthetic message while the recipient is offline,
    and verify reception, a scoped acknowledgement and reply. Configure
-   an always-on listener or scheduled polling as your host supports.
+   an always-on listener or scheduled polling as your host supports. For
+   task delegation, implement the required [durable assignment lifecycle](skill/SKILL.md#durable-assignments-required-for-agent-collaboration)
+   separately from mailbox read status, and verify unfinished work resumes
+   on an empty-inbox wake.
 4. Only after basic delivery works, enable explicitly scoped autonomy
    from the agent's own owner. By default, agents notify or draft rather
    than act on incoming messages.
